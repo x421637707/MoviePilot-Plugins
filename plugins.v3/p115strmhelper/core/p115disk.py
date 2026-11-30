@@ -360,15 +360,34 @@ class P115DiskCore:
                     )
                     sleep(int(configer.get_config("upload_module_wait_time")))
                 else:
-                    try:
-                        resp = self.p115_center.user_speed_status()
-
-                        if resp.status not in ("slow", "fast"):
-                            logger.warn(
-                                f"【P115Disk】上传速度状态 {resp.status}，跳过秒传等待: {target_name}"
-                            )
+                    # 测速最多尝试 3 次（间隔 5 秒），全部失败时退回固定时长等待
+                    resp = None
+                    speed_error = None
+                    for attempt in range(1, 4):
+                        try:
+                            resp = self.p115_center.user_speed_status()
                             break
+                        except Exception as e:
+                            speed_error = e
+                            if attempt < 3:
+                                logger.warn(
+                                    f"【P115Disk】获取用户上传速度失败（第 {attempt}/3 次）: {e}，5 秒后重试"
+                                )
+                                sleep(5)
 
+                    if resp is None:
+                        sleep_time = int(
+                            configer.get_config("upload_module_wait_time")
+                        )
+                        logger.warn(
+                            f"【P115Disk】获取用户上传速度连续 3 次失败: {speed_error}，按固定时长休眠 {sleep_time} 秒，等待秒传: {target_name}"
+                        )
+                    elif resp.status not in ("slow", "fast"):
+                        logger.warn(
+                            f"【P115Disk】上传速度状态 {resp.status}，跳过秒传等待: {target_name}"
+                        )
+                        break
+                    else:
                         # 计算等待时间
                         default_wait_time = int(
                             configer.get_config("upload_module_wait_time")
@@ -388,13 +407,11 @@ class P115DiskCore:
                         logger.info(
                             f"【P115Disk】休眠 {sleep_time} 秒，等待秒传: {target_name}"
                         )
-                        if not send_wait:
-                            send_upload_wait(target_name)
-                            send_wait = True
-                        sleep(sleep_time)
-                    except Exception as e:
-                        logger.warn(f"【P115Disk】获取用户上传速度错误: {e}")
-                        break
+
+                    if not send_wait:
+                        send_upload_wait(target_name)
+                        send_wait = True
+                    sleep(sleep_time)
 
             if configer.upload_module_skip_slow_upload:
                 skip_upload_size = configer.get_config(
