@@ -46,11 +46,14 @@ class PauseManager:
                 log_detail(f"暂停管理：{format_subscribe(subscribe)} 新暂停原因 {record.reason} 优先级低于现有 {current.reason}，不覆盖")
                 return False
 
-        if not record.since:
-            record.since = time.time()
-
         sid = str(subscribe.id)
         is_refresh = current is not None and current.reason == record.reason
+        # 刷新同一暂停原因时沿用首次暂停时间：巡检每轮都会重建 PauseRecord（since 多为 0），
+        # 若直接按当前时间补写，pause_since 会被不断后移，暂停时长与延迟保护窗口一起失真。
+        if is_refresh and current.since:
+            record.since = current.since
+        elif not record.since:
+            record.since = time.time()
         if is_refresh:
             log_detail(
                 f"暂停刷新：{format_subscribe(subscribe)} 暂停原因仍满足，"
@@ -73,11 +76,15 @@ class PauseManager:
 
         self._update("subscribes", updater)
 
-        if self._subscribe_oper and not is_refresh and subscribe.state != "S":
+        # 刷新同一暂停原因时也要确保订阅仍为禁用：用户或外部把状态改回 R 后只刷新归因，
+        # 会留下「插件认为已暂停、主程序继续搜索」的不一致，所以这里按状态补写，而非按 is_refresh 跳过。
+        state_written = False
+        if self._subscribe_oper and subscribe.state != "S":
             update_subscribe(self._subscribe_oper, subscribe.id, {"state": "S"})
+            state_written = True
         if notify and not is_refresh:
             self._notify_pause(subscribe, record)
-        return not is_refresh
+        return (not is_refresh) or state_written
 
     def adopt_external(self, subscribe, detail: str = "外部暂停") -> bool:
         """静默登记外部暂停事实；已有插件暂停记录时保留首次归因。"""
