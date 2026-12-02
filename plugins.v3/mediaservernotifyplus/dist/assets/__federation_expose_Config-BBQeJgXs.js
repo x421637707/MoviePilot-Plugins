@@ -316,7 +316,7 @@ return (_ctx, _cache) => {
     _createElementVNode("header", _hoisted_2, [
       _cache[18] || (_cache[18] = _createElementVNode("div", null, [
         _createElementVNode("div", { class: "eyebrow" }, "MEDIA LIBRARY NOTIFICATIONS"),
-        _createElementVNode("h1", null, "媒体库通知"),
+        _createElementVNode("h1", null, "媒体库通知（X魔改版）"),
         _createElementVNode("p", null, "选择通知类型并调整展示内容。")
       ], -1)),
       _createVNode(_component_VBtn, {

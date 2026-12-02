@@ -1,11 +1,11 @@
-# 媒体库通知
+# 媒体库通知（X魔改版）
 
 面向 MoviePilot V2/V3 的 Emby、Jellyfin、Plex 媒体服务器通知插件。
 
 ## 版本
 
 - MoviePilot V2：`2.1.6`
-- MoviePilot V3：`3.1.6`
+- MoviePilot V3：`3.1.8`
 - 插件 ID：`MediaServerNotifyPlus`
 - MoviePilot 通知类型固定为“媒体服务器”，消息渠道遵循 MoviePilot 全局设置。
 

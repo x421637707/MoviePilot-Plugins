@@ -370,7 +370,7 @@ class MediaServerNotifyCore:
 
     def get_page(self) -> List[dict]:
         # 非空返回值兼容通过页面内容判断插件卡片是否可点击的 V2 前端。
-        return [{"component": "div", "text": "媒体库通知"}]
+        return [{"component": "div", "text": "媒体库通知（X魔改版）"}]
 
     @staticmethod
     def get_render_mode() -> Tuple[str, str]:

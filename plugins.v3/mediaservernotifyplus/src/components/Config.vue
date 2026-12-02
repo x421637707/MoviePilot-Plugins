@@ -104,7 +104,7 @@ function enabledFieldCount(action) {
     <header class="page-header">
       <div>
         <div class="eyebrow">MEDIA LIBRARY NOTIFICATIONS</div>
-        <h1>媒体库通知</h1>
+        <h1>媒体库通知（X魔改版）</h1>
         <p>选择通知类型并调整展示内容。</p>
       </div>
       <VBtn class="settings-button" variant="tonal" prepend-icon="mdi-tune-variant" @click="settingsOpen = true">

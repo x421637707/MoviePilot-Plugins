@@ -19,10 +19,10 @@ from .core import MediaServerNotifyCore, build_library_records, merge_ip_locatio
 class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
     """支持按事件类型自定义字段的媒体服务器通知。"""
 
-    plugin_name = "媒体库通知"
+    plugin_name = "媒体库通知（X魔改版）"
     plugin_desc = "极简配置可自定义的媒体库通知消息"
     plugin_icon = "mediaplay.png"
-    plugin_version = "3.1.7"
+    plugin_version = "3.1.8"
     plugin_author = "changzhanghs"
     author_url = "https://github.com/changzhanghs"
     plugin_config_prefix = "mediaservernotifyplus_"
