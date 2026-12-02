@@ -43,7 +43,7 @@ class EventProxy:
 
     def __init__(self, skip_deletion=True, backfill_enabled=True,
                  pending_download_enabled=True, download_monitor_enabled=True,
-                 plugin_name="订阅助手（增强版）", **modules):
+                 plugin_name="订阅助手（X魔改版）", **modules):
         """保存事件处理依赖；删除指纹过滤和洗版回填默认开启以兼容直接构造场景。"""
         modules["skip_deletion"] = skip_deletion
         modules["backfill_enabled"] = backfill_enabled
@@ -418,7 +418,7 @@ class EventProxy:
             )
             data.updated = True
             data.updated_contexts = kept
-            data.source = "订阅助手（增强版）"
+            data.source = "订阅助手（X魔改版）"
 
     def _filter_pending_serial(self, data, contexts):
         """洗版订阅有下载待定时，根据洗版模式过滤后续候选。
@@ -501,7 +501,7 @@ class EventProxy:
         if not self._is_deleted_resource(data.context, deletes_store, hashes=hashes):
             return
         data.cancel = True
-        data.source = self.get("plugin_name") or "订阅助手（增强版）"
+        data.source = self.get("plugin_name") or "订阅助手（X魔改版）"
         data.reason = "命中近期删除资源指纹"
         torrent_info = getattr(data.context, "torrent_info", None)
         monitor = self.get("download_monitor")

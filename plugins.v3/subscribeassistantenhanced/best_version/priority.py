@@ -19,7 +19,7 @@ class PriorityManager:
     """订阅事实管理，实现 PriorityManagerProtocol。"""
 
     def __init__(self, task_data_read: Callable, task_data_update: Callable,
-                 subscribe_oper=None, plugin_name: str = "订阅助手（增强版）"):
+                 subscribe_oper=None, plugin_name: str = "订阅助手（X魔改版）"):
         self._read = task_data_read
         self._update = task_data_update
         self._subscribe_oper = subscribe_oper

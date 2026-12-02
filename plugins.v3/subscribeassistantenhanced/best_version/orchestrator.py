@@ -22,7 +22,7 @@ class BestVersionOrchestrator:
                  related_downloads_fn: Optional[Callable] = None,
                  best_version_type: str = "no",
                  notification_image_fn: Optional[Callable] = None,
-                 plugin_name: str = "订阅助手（增强版）",
+                 plugin_name: str = "订阅助手（X魔改版）",
                  subscribe_writer=None):
         """注入洗版编排依赖与自动洗版范围。"""
         self._priority = priority_manager

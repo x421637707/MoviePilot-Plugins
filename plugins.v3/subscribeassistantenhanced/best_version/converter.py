@@ -14,7 +14,7 @@ class BestVersionConverter:
     def __init__(self, subscribe_oper=None, clear_tasks_fn=None,
                  notify_fn=None, snapshot_fn=None, format_desc_fn=None,
                  notification_image_fn=None,
-                 plugin_name: str = "订阅助手（增强版）",
+                 plugin_name: str = "订阅助手（X魔改版）",
                  subscribe_history_oper=None, subscription_mutation_scope=None):
         """注入活动订阅、历史归档、事务修改及转换副作用依赖。"""
         self._subscribe_oper = subscribe_oper

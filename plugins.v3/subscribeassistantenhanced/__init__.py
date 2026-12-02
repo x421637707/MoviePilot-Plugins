@@ -96,13 +96,13 @@ class SubscribeAssistantEnhanced(_PluginBase):
     """
 
     # 插件名称
-    plugin_name = "订阅助手（增强版）"
+    plugin_name = "订阅助手（X魔改版）"
     # 插件描述
     plugin_desc = "多场景管理订阅，实现订阅全生命周期管理。"
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     # 插件版本
-    plugin_version = "0.7.19"
+    plugin_version = "0.7.20"
     _site_cache_candidate_helper_warned = False
     # 插件作者
     plugin_author = "InfinityPacer"

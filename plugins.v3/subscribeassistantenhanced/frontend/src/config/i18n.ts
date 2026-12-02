@@ -62,7 +62,7 @@ const messages: Record<SupportedLocale, Record<string, string>> = {
     'config.enabled': '启用',
     'config.off': '关闭',
     'config.cronPlaceholder': '5 位 CRON 表达式',
-    'config.title': '订阅助手（增强版）',
+    'config.title': '订阅助手（X魔改版）',
     'domain.completionGuard': '完结守卫模式',
     'domain.pending': '待定增强',
     'domain.pause': '暂停优化',
