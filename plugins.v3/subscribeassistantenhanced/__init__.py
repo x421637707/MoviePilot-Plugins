@@ -1,4 +1,4 @@
-"""订阅助手（增强版）——完整订阅生命周期管理入口。
+"""订阅助手（X魔改版）——完整订阅生命周期管理入口。
 
 插件入口负责配置解析、事件注册、定时任务和各业务域模块组装；具体业务规则由独立领域模块承载。
 ResourceSelection 链式事件在这里接入候选准入、洗版串行和删除指纹过滤，保持入口只做编排。
@@ -87,7 +87,7 @@ class SummaryPayload(BaseModel):
 
 
 class SubscribeAssistantEnhanced(_PluginBase):
-    """订阅助手增强版——插件入口。
+    """订阅助手（X魔改版）——插件入口。
 
     生命周期：init_plugin → 事件注册 → 定时任务 → stop_service。
     配置界面由 Vue 联邦 Config 渲染，get_form 提供初始模型与默认值；
@@ -102,7 +102,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     # 插件版本
-    plugin_version = "0.7.20"
+    plugin_version = "0.7.21"
     _site_cache_candidate_helper_warned = False
     # 插件作者
     plugin_author = "InfinityPacer"
@@ -1398,7 +1398,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
             "endpoint": self._api_summary_response,
             "methods": ["GET"],
             "auth": "bear",
-            "summary": "订阅助手（增强版）概览",
+            "summary": "订阅助手（X魔改版）概览",
             "description": "返回各业务域启用状态与待定/监控计数",
             "response_model": schemas.Response[SummaryPayload],
         }]
