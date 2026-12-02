@@ -87,10 +87,10 @@ class OptionsData(BaseModel):
 class EmbyMissingEpisodes(_PluginBase):
     """Emby 缺集扫描插件主类：管理配置、定时与手动扫描、报告页和补全接口。"""
 
-    plugin_name = "Emby 缺集扫描（X魔改版）"
+    plugin_name = "Emby缺集扫描（X魔改版）"
     plugin_desc = "扫描已挂载 Emby 媒体库的剧集缺集，报告页可直接搜索或按季订阅补全。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "2.0.5"
+    plugin_version = "2.0.6"
     plugin_label = "媒体库,Emby,检查"
     plugin_author = "x421637707"
     plugin_config_prefix = "embymissingepisodes_"
@@ -190,7 +190,7 @@ class EmbyMissingEpisodes(_PluginBase):
         return [
             {
                 "id": f"{self.__class__.__name__}.Scan",
-                "name": "Emby 缺集扫描",
+                "name": "Emby缺集扫描",
                 "trigger": trigger,
                 "func": self.run_scan,
                 "kwargs": {},
@@ -378,7 +378,7 @@ class EmbyMissingEpisodes(_PluginBase):
                 if text:
                     self.post_message(
                         mtype=MessageType.Plugin,
-                        title="【Emby 缺集扫描】新增待处理",
+                        title="【Emby缺集扫描】新增待处理",
                         text=text,
                     )
                 else:
@@ -395,7 +395,7 @@ class EmbyMissingEpisodes(_PluginBase):
             self.__class__.__name__,
             SCAN_JOB_ID,
             self.run_scan,
-            "Emby 缺集扫描",
+            "Emby缺集扫描",
             delay_seconds=3,
         )
         if not queued:
