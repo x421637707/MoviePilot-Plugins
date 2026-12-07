@@ -1,0 +1,172 @@
+"""媒体库洗版助手的数据模型。"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class ScanTriggerData(BaseModel):
+    """触发扫描接口的业务数据。"""
+
+    queued: bool = Field(description="是否已加入后台扫描队列")
+
+
+class LibraryOption(BaseModel):
+    """媒体库下拉选项。"""
+
+    id: str = Field(description="媒体库 ID")
+    name: str = Field(description="媒体库名称")
+    collection_type: str = Field(default="", description="集合类型，movies 表示电影库")
+
+
+class SpecSummary(BaseModel):
+    """媒体文件的精简规格。"""
+
+    resolution: str = Field(default="", description="分辨率标记")
+    source: str = Field(default="", description="片源类型")
+    video: str = Field(default="", description="视频编码与位深")
+    dynamic_range: str = Field(default="", description="动态范围，如 DoVi / HDR10")
+    audio: str = Field(default="", description="音频编码与声道")
+    cnsub: bool = Field(default=False, description="是否含中文字幕")
+    chs: bool = Field(default=False, description="是否含简体字幕")
+    cht: bool = Field(default=False, description="是否含繁体字幕")
+    specsub: bool = Field(default=False, description="是否含特效字幕")
+    specsub_titles: List[str] = Field(default_factory=list, description="命中的特效字幕标题")
+    size_gb: float = Field(default=0.0, description="文件体积（GB）")
+
+
+class WashItem(BaseModel):
+    """单个媒体文件的体检结果。"""
+
+    id: str = Field(description="媒体服务器条目 ID")
+    title: str = Field(description="媒体标题")
+    year: str = Field(default="", description="年份")
+    library: str = Field(default="", description="所属媒体库")
+    level: int = Field(default=0, description="命中档位分数，最高档等于 max_level，0 表示未命中")
+    max_level: int = Field(default=0, description="规则组最高档位")
+    tier: int = Field(default=0, description="命中层序号，1 为最优档")
+    status: str = Field(default="", description="判定状态：matched / unmatched / unsupported / error")
+    reason: str = Field(default="", description="判定说明")
+    file_name: str = Field(default="", description="文件名")
+    tmdb_id: str = Field(default="", description="TMDB 标识，用于按 ID 搜索洗版资源")
+    media_type: str = Field(default="movie", description="媒体类型：movie 或 tv")
+    season: int = Field(default=0, description="季号，剧集条目使用")
+    episode: int = Field(default=0, description="集号，剧集条目使用")
+    spec: SpecSummary = Field(default_factory=SpecSummary, description="规格摘要")
+
+
+class WashReport(BaseModel):
+    """一次体检的完整结果。"""
+
+    scanned_at: str = Field(default="", description="扫描完成时间")
+    duration_seconds: float = Field(default=0.0, description="扫描耗时")
+    libraries: List[str] = Field(default_factory=list, description="参与扫描的媒体库")
+    rule_group: str = Field(default="", description="使用的过滤规则组")
+    max_level: int = Field(default=0, description="规则组最高档位")
+    item_types: str = Field(default="Movie", description="扫描的条目类型")
+    submit_mode: str = Field(default="confirm", description="提交模式：confirm 确认后直接提交 / manual 仅出候选")
+    total: int = Field(default=0, description="扫描条目数")
+    specsub_count: int = Field(default=0, description="含特效字幕的条目数")
+    below_top: int = Field(default=0, description="低于最高档位的条目数")
+    no_specsub: int = Field(default=0, description="不含特效字幕的条目数")
+    unknown: int = Field(default=0, description="无法判定的条目数")
+    errors: List[str] = Field(default_factory=list, description="扫描过程中的错误")
+    items: List[WashItem] = Field(default_factory=list, description="按档位从低到高排序的条目")
+
+
+class ReportView(BaseModel):
+    """报告查询接口的业务数据。"""
+
+    running: bool = Field(default=False, description="是否正在扫描")
+    progress: str = Field(default="", description="当前扫描进度")
+    report: Optional[WashReport] = Field(default=None, description="最近一次体检结果")
+
+
+class ConfigView(BaseModel):
+    """配置查询接口的业务数据。"""
+
+    config: Dict[str, Any] = Field(default_factory=dict, description="当前插件配置")
+    libraries: List[LibraryOption] = Field(default_factory=list, description="媒体库列表")
+    servers: List[str] = Field(default_factory=list, description="MoviePilot 已连接的媒体服务器")
+    rule_groups: List[str] = Field(default_factory=list, description="可用过滤规则组")
+    error: str = Field(default="", description="读取服务器或规则时的错误信息")
+
+
+class CandidateRequest(BaseModel):
+    """候选搜索请求。"""
+
+    item_ids: List[str] = Field(default_factory=list, description="需要搜索候选的体检条目 ID")
+
+
+class CandidateEntry(BaseModel):
+    """单个洗版候选资源。"""
+
+    id: str = Field(description="候选标识，提交时原样传回")
+    site_name: str = Field(default="", description="站点名称")
+    title: str = Field(default="", description="种子标题")
+    description: str = Field(default="", description="种子副标题")
+    size_gb: float = Field(default=0.0, description="种子体积（GB）")
+    seeders: int = Field(default=0, description="做种人数")
+    level: int = Field(default=0, description="按体检规则组算出的档位分数")
+    max_level: int = Field(default=0, description="规则组最高档位")
+    tier: int = Field(default=0, description="命中层序号，1 为最优档")
+    status: str = Field(default="", description="判定状态：matched / unmatched / unsupported / error")
+    resolution: str = Field(default="", description="分辨率标记")
+    source: str = Field(default="", description="片源类型")
+    dynamic_range: str = Field(default="", description="动态范围")
+    specsub: bool = Field(default=False, description="是否含特效字幕")
+    cnsub: bool = Field(default=False, description="是否含中文字幕")
+    free: bool = Field(default=False, description="是否免费下载")
+    upgrade: bool = Field(default=False, description="档位是否高于当前文件")
+
+
+class CandidateGroup(BaseModel):
+    """一个体检条目对应的候选列表。"""
+
+    item_id: str = Field(default="", description="体检条目 ID")
+    title: str = Field(default="", description="媒体标题")
+    current_level: int = Field(default=0, description="当前文件档位分数")
+    max_level: int = Field(default=0, description="规则组最高档位")
+    error: str = Field(default="", description="搜索失败原因")
+    candidates: List[CandidateEntry] = Field(default_factory=list, description="候选资源，按档位与做种数排序")
+
+
+class CandidateListView(BaseModel):
+    """候选搜索接口的业务数据。"""
+
+    groups: List[CandidateGroup] = Field(default_factory=list, description="按体检条目分组的候选")
+
+
+class SubmitRequest(BaseModel):
+    """单个候选提交请求。"""
+
+    item_id: str = Field(default="", description="体检条目 ID")
+    candidate_id: str = Field(default="", description="候选标识")
+    confirmed: bool = Field(default=False, description="用户是否已在确认弹窗中明确确认")
+
+
+class SubmitResult(BaseModel):
+    """单个候选提交结果。"""
+
+    item_id: str = Field(default="", description="体检条目 ID")
+    title: str = Field(default="", description="候选种子标题")
+    submitted: bool = Field(default=False, description="是否已提交给下载器")
+    download_hash: str = Field(default="", description="下载任务哈希")
+    message: str = Field(default="", description="结果说明")
+
+
+class BatchSubmitRequest(BaseModel):
+    """批量提交请求，仅确认模式下允许多个候选。"""
+
+    candidates: List[SubmitRequest] = Field(default_factory=list, description="待提交的候选")
+    confirmed: bool = Field(default=False, description="用户是否已在确认弹窗中明确确认")
+
+
+class BatchSubmitResult(BaseModel):
+    """批量提交结果。"""
+
+    submitted: int = Field(default=0, description="提交成功的数量")
+    failed: int = Field(default=0, description="提交失败的数量")
+    results: List[SubmitResult] = Field(default_factory=list, description="逐条提交结果")
