@@ -207,7 +207,7 @@
         </v-alert>
       </v-card-text>
       <v-card-actions>
-        <v-btn variant="text" @click="loadMeta" :loading="loading">刷新库与规则组</v-btn>
+        <v-btn variant="text" @click="refreshAll" :loading="loading">刷新库与规则组</v-btn>
         <v-spacer />
         <v-btn color="primary" :loading="saving" @click="saveConfig">保存配置</v-btn>
       </v-card-actions>
@@ -216,7 +216,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 
 const props = defineProps({
   initialConfig: { type: Object, default: () => ({}) },
@@ -234,6 +234,9 @@ const loadError = ref('')
 const libraries = ref([])
 const servers = ref([])
 const ruleGroups = ref([])
+// 避免把接口回填的配置当成用户操作，重复触发媒体库预览
+let applyingRemote = false
+let libraryTimer = null
 
 const DEFAULTS = {
   enabled: false,
@@ -304,17 +307,69 @@ async function loadMeta() {
     }
     if (data.config) {
       const incoming = data.config
+      applyingRemote = true
       Object.keys(DEFAULTS).forEach(key => {
         if (incoming[key] !== undefined && incoming[key] !== null) {
           config[key] = key === 'libraries' ? normalizeLibraries(incoming[key]) : incoming[key]
         }
       })
+      applyingRemote = false
     }
   } catch (err) {
     loadError.value = err?.message || String(err)
   } finally {
     loading.value = false
   }
+}
+
+/** 按当前表单值预览媒体库；不写入配置，切换服务器后即可看到选项。 */
+async function loadLibraries() {
+  const serverName = String(config.server_name || '').trim()
+  const serverHost = String(config.server_host || '').trim()
+  if (!serverName && !serverHost) {
+    return
+  }
+  loading.value = true
+  loadError.value = ''
+  try {
+    const data = unwrap(await props.api.post(`plugin/${props.pluginId}/libraries`, {
+      server_name: serverName,
+      mediaserver: config.mediaserver,
+      server_host: config.server_host,
+      server_apikey: config.server_apikey,
+      server_username: config.server_username,
+    })) || {}
+    libraries.value = Array.isArray(data.libraries) ? data.libraries : []
+    if (data.error) {
+      loadError.value = `媒体库读取失败：${data.error}`
+    }
+  } catch (err) {
+    loadError.value = err?.message || String(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+/** 合并短时间内的多次输入，避免手动填写地址时频繁请求。 */
+function scheduleLoadLibraries() {
+  if (libraryTimer) {
+    clearTimeout(libraryTimer)
+  }
+  libraryTimer = setTimeout(() => {
+    const hasSelection = String(config.server_name || '').trim() || String(config.server_host || '').trim()
+    // 切回“手动填写”且地址为空时，回到已保存配置的媒体库结果
+    if (hasSelection) {
+      loadLibraries()
+    } else {
+      loadMeta()
+    }
+  }, 350)
+}
+
+/** 刷新按钮：先刷新服务器与规则组，再按当前选择刷新媒体库。 */
+async function refreshAll() {
+  await loadMeta()
+  await loadLibraries()
 }
 
 /** 提交配置给宿主保存，宿主会重新加载插件服务。 */
@@ -338,6 +393,16 @@ function saveConfig() {
 function notifyClose() {
   emit('close')
 }
+
+watch(
+  () => [config.server_name, config.mediaserver, config.server_host, config.server_username],
+  () => {
+    if (applyingRemote) {
+      return
+    }
+    scheduleLoadLibraries()
+  },
+)
 
 onMounted(loadMeta)
 </script>

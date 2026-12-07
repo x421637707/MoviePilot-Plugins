@@ -157,13 +157,14 @@
     "name": "媒体库洗版助手",
     "description": "按 MoviePilot 过滤规则组体检媒体库文件的规格档位，列出可洗版条目与特效字幕覆盖；可按 TMDB 身份搜索候选，确认后交给 MoviePilot 下载与自动整理，插件不改动任何文件",
     "labels": "媒体库,洗版,Emby,体检,候选",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Emby_A.png",
     "author": "x421637707",
     "level": 1,
     "release": false,
     "history": {
-      "v1.0.0": "首个版本：复用宿主过滤规则组按档位体检 Emby/Jellyfin 媒体库，列出低于最高档与无特效字幕条目；改为联邦 Vue 页面，支持媒体库多选、自由 cron 定时体检、按 TMDB 身份搜索洗版候选，候选经用户确认后提交 MoviePilot 下载链，由宿主自动整理入库"
+      "v1.0.0": "首个版本：复用宿主过滤规则组按档位体检 Emby/Jellyfin 媒体库，列出低于最高档与无特效字幕条目；改为联邦 Vue 页面，支持媒体库多选、自由 cron 定时体检、按 TMDB 身份搜索洗版候选，候选经用户确认后提交 MoviePilot 下载链，由宿主自动整理入库",
+      "v1.0.1": "修复首次安装时媒体库选项为空：未指定服务器且宿主只有一台已连接媒体服务器时自动采用；配置页切换服务器或填写地址后即时预览媒体库，无需先保存配置"
     }
   }
 }

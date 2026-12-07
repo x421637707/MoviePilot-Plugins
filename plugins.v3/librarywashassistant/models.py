@@ -94,6 +94,23 @@ class ConfigView(BaseModel):
     error: str = Field(default="", description="读取服务器或规则时的错误信息")
 
 
+class LibraryPreviewRequest(BaseModel):
+    """配置页媒体库预览请求：按当前表单值即时读取，不写入插件配置。"""
+
+    server_name: str = Field(default="", description="已连接的媒体服务器名称，留空表示手动连接")
+    mediaserver: str = Field(default="emby", description="手动连接时的服务器类型")
+    server_host: str = Field(default="", description="手动连接时的服务器地址")
+    server_apikey: str = Field(default="", description="手动连接时的 API Key")
+    server_username: str = Field(default="", description="取库用户名")
+
+
+class LibraryListView(BaseModel):
+    """媒体库预览接口的业务数据。"""
+
+    libraries: List[LibraryOption] = Field(default_factory=list, description="媒体库列表")
+    error: str = Field(default="", description="读取媒体库失败时的错误信息")
+
+
 class CandidateRequest(BaseModel):
     """候选搜索请求。"""
 

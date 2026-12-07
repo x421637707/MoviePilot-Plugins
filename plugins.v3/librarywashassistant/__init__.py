@@ -35,7 +35,9 @@ from .models import (
     CandidateListView,
     CandidateRequest,
     ConfigView,
+    LibraryListView,
     LibraryOption,
+    LibraryPreviewRequest,
     ReportView,
     ScanTriggerData,
     SpecSummary,
@@ -95,7 +97,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_label = "媒体库,洗版,Emby,体检"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -178,6 +180,14 @@ class LibraryWashAssistant(_PluginBase):
                 "auth": "bear",
                 "summary": "读取配置、媒体库与规则组",
                 "response_model": Response[ConfigView],
+            },
+            {
+                "path": "/libraries",
+                "endpoint": self.api_libraries,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "按当前表单值预览媒体库（不写入配置）",
+                "response_model": Response[LibraryListView],
             },
             {
                 "path": "/candidates",
@@ -287,6 +297,32 @@ class LibraryWashAssistant(_PluginBase):
                 rule_groups=self._rule_group_names(),
                 error=error,
             ),
+        )
+
+    def api_libraries(self, payload: LibraryPreviewRequest) -> Response[LibraryListView]:
+        """按配置页当前表单值预览媒体库，不写入插件配置。
+
+        :param payload: 含服务器名称或手动连接参数的预览请求
+        """
+        libraries: List[LibraryOption] = []
+        error = ""
+        try:
+            client = self._build_client(
+                {
+                    "server_name": payload.server_name,
+                    "mediaserver": payload.mediaserver,
+                    "server_host": payload.server_host,
+                    "server_apikey": payload.server_apikey,
+                    "server_username": payload.server_username,
+                }
+            )
+            libraries = [LibraryOption(**lib) for lib in client.libraries()]
+        except Exception as err:  # noqa: BLE001 - 预览失败时把原因交回配置页展示
+            error = str(err)
+        return Response(
+            success=True,
+            message="",
+            data=LibraryListView(libraries=libraries, error=error),
         )
 
     async def api_candidates(self, payload: CandidateRequest) -> Response[CandidateListView]:
@@ -680,25 +716,41 @@ class LibraryWashAssistant(_PluginBase):
         """返回适合前端直接使用的配置副本，敏感字段按原值交给宿主组件。"""
         return _normalize_config(dict(self._config))
 
-    def _build_client(self) -> MediaServerClient:
+    def _build_client(self, overrides: Optional[Dict[str, Any]] = None) -> MediaServerClient:
         """按配置构建媒体服务器只读客户端。
 
         优先使用 MoviePilot 已连接的媒体服务器实例，避免重复填写地址与密钥。
+        未指定服务器且未填写手动地址时，若宿主只有一台已连接的媒体服务器则自动采用，
+        让首次安装的用户不必先保存配置就能看到媒体库。
+
+        :param overrides: 配置页预览用的临时配置覆盖；提供的键即使为空也视为显式选择，
+                          省略或为 None 时沿用已保存配置
         """
-        config = self._config
+        config = dict(self._config)
+        if overrides:
+            for key, value in overrides.items():
+                if value is not None:
+                    config[key] = value
         server_name = str(config.get("server_name") or "").strip()
+        server_host = str(config.get("server_host") or "").strip()
+        instance = None
         if server_name:
             services = MediaServerHelper().get_services()
             service = services.get(server_name)
             instance = getattr(service, "instance", None) if service else None
             if instance is None:
                 raise MediaServerError(f"媒体服务器 {server_name} 未连接或未启用")
+        elif overrides is None and not server_host:
+            services = MediaServerHelper().get_services()
+            if len(services) == 1:
+                instance = next(iter(services.values())).instance
+        if instance is not None:
             host = str(getattr(instance, "_host", "") or "")
             apikey = str(getattr(instance, "_apikey", "") or "")
             server_type = "jellyfin" if "jellyfin" in instance.__class__.__name__.lower() else "emby"
             return MediaServerClient(host, apikey, str(config.get("server_username") or ""), server_type)
         return MediaServerClient(
-            str(config.get("server_host") or ""),
+            server_host,
             str(config.get("server_apikey") or ""),
             str(config.get("server_username") or ""),
             str(config.get("mediaserver") or "emby"),
