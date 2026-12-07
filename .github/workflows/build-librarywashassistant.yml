@@ -1,0 +1,57 @@
+name: Build LibraryWashAssistant Federation Assets
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'plugins.v3/librarywashassistant/frontend/**'
+      - '.github/workflows/build-librarywashassistant.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins.v3/librarywashassistant/frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: plugins.v3/librarywashassistant/frontend/package.json
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build federation assets
+        run: npm run build
+
+      - name: Show build output
+        run: ls -la ../dist/assets
+
+      - name: Upload built assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: librarywashassistant-dist
+          path: plugins.v3/librarywashassistant/dist
+          if-no-files-found: error
+
+      - name: Commit built assets
+        working-directory: .
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugins.v3/librarywashassistant/dist
+          if git diff --cached --quiet; then
+            echo "构建产物无变化，跳过提交"
+          else
+            git commit -m "chore: build LibraryWashAssistant federation assets"
+            git push
+          fi
