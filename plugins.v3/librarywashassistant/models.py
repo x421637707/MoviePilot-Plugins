@@ -54,6 +54,9 @@ class WashItem(BaseModel):
     media_type: str = Field(default="movie", description="媒体类型：movie 或 tv")
     season: int = Field(default=0, description="季号，剧集条目使用")
     episode: int = Field(default=0, description="集号，剧集条目使用")
+    rule_group: str = Field(default="", description="本条目实际使用的过滤规则组")
+    season_wash: bool = Field(default=False, description="是否因同季整季洗版而纳入")
+    wash_reason: str = Field(default="", description="纳入洗版的原因，整季洗版时说明同季情况")
     spec: SpecSummary = Field(default_factory=SpecSummary, description="规格摘要")
 
 
@@ -63,8 +66,9 @@ class WashReport(BaseModel):
     scanned_at: str = Field(default="", description="扫描完成时间")
     duration_seconds: float = Field(default=0.0, description="扫描耗时")
     libraries: List[str] = Field(default_factory=list, description="参与扫描的媒体库")
-    rule_group: str = Field(default="", description="使用的过滤规则组")
-    max_level: int = Field(default=0, description="规则组最高档位")
+    rule_group: str = Field(default="", description="使用的过滤规则组，多个规则组时为空，见 rule_groups")
+    rule_groups: List[str] = Field(default_factory=list, description="本次体检实际用到的全部过滤规则组")
+    max_level: int = Field(default=0, description="规则组最高档位，多个规则组时取各组最大值")
     item_types: str = Field(default="Movie", description="扫描的条目类型")
     submit_mode: str = Field(default="confirm", description="提交模式：confirm 确认后直接提交 / manual 仅出候选")
     total: int = Field(default=0, description="扫描条目数")
@@ -72,6 +76,7 @@ class WashReport(BaseModel):
     below_top: int = Field(default=0, description="低于最高档位的条目数")
     no_specsub: int = Field(default=0, description="不含特效字幕的条目数")
     unknown: int = Field(default=0, description="无法判定的条目数")
+    season_wash_count: int = Field(default=0, description="因同季整季洗版而额外纳入的条目数")
     errors: List[str] = Field(default_factory=list, description="扫描过程中的错误")
     items: List[WashItem] = Field(default_factory=list, description="按档位从低到高排序的条目")
 
@@ -91,6 +96,10 @@ class ConfigView(BaseModel):
     libraries: List[LibraryOption] = Field(default_factory=list, description="媒体库列表")
     servers: List[str] = Field(default_factory=list, description="MoviePilot 已连接的媒体服务器")
     rule_groups: List[str] = Field(default_factory=list, description="可用过滤规则组")
+    rule_rows: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="自定义映射的页面行，每行含 key、label、library、sub、auto",
+    )
     error: str = Field(default="", description="读取服务器或规则时的错误信息")
 
 

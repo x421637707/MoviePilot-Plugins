@@ -27,6 +27,15 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.services import MediaServerHelper, RuleHelper
 
 from .media_server import MediaServerClient, MediaServerError
+from .rule_map import (
+    DEFAULT_EXCLUDED_LIBRARIES,
+    LIBRARY_SUB_RULES,
+    SOURCE_FALLBACK,
+    SOURCE_FIRST,
+    is_excluded,
+    normalize_library_rule_map,
+    resolve_rule_group_with_source,
+)
 from .models import (
     BatchSubmitRequest,
     BatchSubmitResult,
@@ -76,8 +85,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "server_apikey": "",
     "server_username": "",
     "libraries": [],
-    "item_types": "Movie",
+    "libraries_exclude": list(DEFAULT_EXCLUDED_LIBRARIES),
+    "item_types": "Movie,Series",
     "rule_group": "",
+    "rule_mapping_mode": "auto",
+    "library_rule_map": {},
     "specsub_keywords": "特效",
     "min_size_gb": 0,
     "cron": "",
@@ -97,8 +109,8 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.1"
-    plugin_label = "媒体库,洗版,Emby,体检"
+    plugin_version = "1.1.0"
+    plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
     plugin_config_prefix = "librarywashassistant_"
@@ -287,6 +299,7 @@ class LibraryWashAssistant(_PluginBase):
             libraries = [LibraryOption(**lib) for lib in client.libraries()]
         except Exception as err:  # noqa: BLE001 - 服务器不可用时仍返回配置供页面展示
             error = str(err)
+        rule_groups = self._rule_group_names()
         return Response(
             success=True,
             message="",
@@ -294,10 +307,59 @@ class LibraryWashAssistant(_PluginBase):
                 config=self._config_for_frontend(),
                 libraries=libraries,
                 servers=self._linked_servers(),
-                rule_groups=self._rule_group_names(),
+                rule_groups=rule_groups,
+                rule_rows=self._rule_rows(
+                    [lib.model_dump() for lib in libraries], rule_groups
+                ),
                 error=error,
             ),
         )
+
+    def _rule_rows(
+        self, libraries: List[Dict[str, Any]], rule_groups: List[str]
+    ) -> List[Dict[str, Any]]:
+        """生成自定义映射页面的行：每库一行，动漫番剧再按子路径拆三行。
+
+        每行给出自动模式下会用的规则组，供页面在自定义模式下作参考。
+        未来新建的媒体库（例如演唱会）出现在这里后同样可配。
+
+        :param libraries: 媒体库列表
+        :param rule_groups: 宿主可用规则组名列表
+        :return: 含 key、label、library、sub、auto 的行列表
+        """
+        rows: List[Dict[str, Any]] = []
+        for library in libraries:
+            name = str(library.get("name") or "").strip()
+            if not name:
+                continue
+            auto, _source = resolve_rule_group_with_source(
+                library_name=name, available_groups=rule_groups
+            )
+            rows.append(
+                {
+                    "key": name,
+                    "label": name,
+                    "library": name,
+                    "sub": "",
+                    "auto": auto,
+                }
+            )
+            for sub in LIBRARY_SUB_RULES.get(name, []):
+                sub_auto, _sub_source = resolve_rule_group_with_source(
+                    item_path=f"/电视剧/{sub}/",
+                    library_name=name,
+                    available_groups=rule_groups,
+                )
+                rows.append(
+                    {
+                        "key": f"{name}/{sub}",
+                        "label": f"{name} / {sub}",
+                        "library": name,
+                        "sub": sub,
+                        "auto": sub_auto,
+                    }
+                )
+        return rows
 
     def api_libraries(self, payload: LibraryPreviewRequest) -> Response[LibraryListView]:
         """按配置页当前表单值预览媒体库，不写入插件配置。
@@ -438,11 +500,16 @@ class LibraryWashAssistant(_PluginBase):
             lock.release()
 
     def _collect_report(self) -> WashReport:
-        """读取媒体库并逐个文件判定档位，返回完整体检结果。"""
+        """读取媒体库并逐个文件判定档位，返回完整体检结果。
+
+        每个文件按自己的路径类别或所属媒体库解析规则组（自动模式优先取路径
+        里「电影/」「电视剧/」后的类别段，自定义模式优先用页面映射表），
+        剧集最后按季整季洗版：同季任一集低于最高档或无特效字幕，整季纳入。
+        """
         started = time.time()
         config = self._config
         report = WashReport(
-            item_types=str(config.get("item_types") or "Movie"),
+            item_types=str(config.get("item_types") or "Movie,Series"),
             submit_mode=str(config.get("submit_mode") or SUBMIT_MODE_CONFIRM),
             libraries=[],
         )
@@ -451,14 +518,15 @@ class LibraryWashAssistant(_PluginBase):
         self._progress = "读取过滤规则组"
         groups = RuleHelper().get_rule_groups()
         judge = RuleJudge(groups)
-        group_name = self._pick_group(judge.group_names())
-        if not group_name:
+        group_names = judge.group_names()
+        if not group_names:
             raise RuntimeError("没有可用的过滤规则组，请先在过滤规则页配置")
-        report.rule_group = group_name
-        report.max_level = judge.group_levels(group_name)
-        scope = judge.group_scope(group_name)
         if not judge.available():
             errors.append(f"档位判定不可用：{judge.unavailable_reason() or '未启用 Rust 过滤加速'}")
+        mapping_mode = str(config.get("rule_mapping_mode") or "auto").strip() or "auto"
+        custom_map = normalize_library_rule_map(config.get("library_rule_map"))
+        fallback_group = str(config.get("rule_group") or "").strip()
+        excluded = _as_list(config.get("libraries_exclude"))
 
         keywords = find_specsub_keywords(str(config.get("specsub_keywords") or ""))
         min_size = _parse_float(config.get("min_size_gb"))
@@ -470,16 +538,25 @@ class LibraryWashAssistant(_PluginBase):
         report.libraries = [lib["name"] for lib in libraries]
 
         items: List[WashItem] = []
+        used_groups: List[str] = []
+        fallback_uses: Dict[str, List[str]] = {}
         visited = 0
         truncated = False
         for library in libraries:
             if truncated:
                 break
             self._progress = f"读取媒体库 {library['name']}"
-            for batch in client.iter_items(library["id"], report.item_types):
+            item_types = self._library_item_types(library, report.item_types)
+            for batch in client.iter_items(library["id"], item_types):
                 for raw in batch:
                     if str(raw.get("LocationType") or "").lower() == "virtual" or raw.get("IsMissing"):
                         # 显示缺失集等占位条目不代表库内有文件
+                        continue
+                    if is_excluded(
+                        item_path=str(raw.get("Path") or ""),
+                        library_name=library["name"],
+                        excluded=excluded,
+                    ):
                         continue
                     visited += 1
                     if visited > MAX_ITEMS:
@@ -487,9 +564,33 @@ class LibraryWashAssistant(_PluginBase):
                         truncated = True
                         break
                     spec = analyze_media_item(raw, keywords)
+                    item_path = str(spec.get("path") or raw.get("Path") or "")
+                    if is_excluded(
+                        item_path=item_path,
+                        library_name=library["name"],
+                        excluded=excluded,
+                    ):
+                        continue
                     size_gb = float(spec.get("size_bytes") or 0) / 1024 ** 3
                     if min_size > 0 and 0 < size_gb < min_size:
                         continue
+                    group_name, source = resolve_rule_group_with_source(
+                        item_path=item_path,
+                        library_name=library["name"],
+                        mode=mapping_mode,
+                        custom_map=custom_map,
+                        fallback_group=fallback_group,
+                        available_groups=group_names,
+                    )
+                    if not group_name:
+                        errors.append(f"条目 {raw.get('Name')} 未解析到规则组，已跳过")
+                        continue
+                    if group_name not in used_groups:
+                        used_groups.append(group_name)
+                    if source in (SOURCE_FALLBACK, SOURCE_FIRST):
+                        fallback_uses.setdefault(group_name, [])
+                        if library["name"] not in fallback_uses[group_name]:
+                            fallback_uses[group_name].append(library["name"])
                     verdict = judge.judge(group_name, spec)
                     media_facts = _media_identity(raw)
                     items.append(
@@ -499,7 +600,7 @@ class LibraryWashAssistant(_PluginBase):
                             year=str(raw.get("ProductionYear") or ""),
                             library=library["name"],
                             level=int(verdict.get("level") or 0),
-                            max_level=int(verdict.get("max_level") or report.max_level),
+                            max_level=int(verdict.get("max_level") or 0),
                             tier=int(verdict.get("tier") or 0),
                             status=str(verdict.get("status") or ""),
                             reason=str(verdict.get("reason") or ""),
@@ -508,6 +609,7 @@ class LibraryWashAssistant(_PluginBase):
                             media_type=media_facts["media_type"],
                             season=media_facts["season"],
                             episode=media_facts["episode"],
+                            rule_group=group_name,
                             spec=SpecSummary(**summary_from_spec(spec)),
                         )
                     )
@@ -517,23 +619,76 @@ class LibraryWashAssistant(_PluginBase):
                     break
 
         items.sort(key=_sort_key)
+        report.season_wash_count = self._apply_season_grouping(items)
         report.items = items
         report.total = len(items)
+        report.rule_groups = used_groups
+        report.rule_group = used_groups[0] if len(used_groups) == 1 else ""
+        report.max_level = max((item.max_level for item in items), default=0)
         report.specsub_count = sum(1 for item in items if item.spec.specsub)
         report.below_top = sum(
             1 for item in items if item.status == "matched" and item.level < item.max_level
         )
         report.no_specsub = report.total - report.specsub_count
         report.unknown = sum(1 for item in items if item.status != "matched")
+        for group_name, libs in fallback_uses.items():
+            errors.append(
+                f"以下媒体库未匹配到专属规则组，已使用兜底规则组「{group_name}」：{'、'.join(libs)}"
+            )
         report.errors = errors
         report.duration_seconds = round(time.time() - started, 1)
         report.scanned_at = time.strftime("%Y-%m-%d %H:%M:%S")
-        if scope.get("media_type") or scope.get("category"):
-            report.errors.append(
-                f"规则组「{group_name}」限定范围：媒体类型 {scope.get('media_type') or '全部'}，"
-                f"分类 {scope.get('category') or '全部'}；请确认与所选媒体库内容一致"
-            )
         return report
+
+    @staticmethod
+    def _library_item_types(library: Dict[str, Any], configured: str) -> str:
+        """按媒体库集合类型决定 Emby 查询的条目类型。
+
+        电影库查 Movie，剧集库查 Episode（按集体检、按季洗版），
+        未知类型沿用配置值。
+
+        :param library: 媒体库字典
+        :param configured: 配置的条目类型
+        :return: 传给媒体服务器的条目类型
+        """
+        collection_type = str(library.get("collection_type") or "").strip().lower()
+        if collection_type == "movies":
+            return "Movie"
+        if collection_type == "tvshows":
+            return "Episode"
+        return configured
+
+    @staticmethod
+    def _apply_season_grouping(items: List[WashItem]) -> int:
+        """剧集按季整季洗版：同季任一集低于最高档或无特效字幕，整季纳入。
+
+        :param items: 体检条目列表，原地标记 season_wash 与 wash_reason
+        :return: 因整季洗版而额外纳入的条目数（本身已低于最高档的不重复计）
+        """
+        seasons: Dict[Tuple[str, str, int], List[WashItem]] = {}
+        for item in items:
+            if item.media_type != "tv" or not item.season:
+                continue
+            key = (item.library, item.tmdb_id or _series_title(item.title), item.season)
+            seasons.setdefault(key, []).append(item)
+        extra = 0
+        for members in seasons.values():
+            washable = any(
+                (member.status == "matched" and member.level < member.max_level)
+                or not member.spec.specsub
+                for member in members
+            )
+            if not washable:
+                continue
+            for member in members:
+                member.season_wash = True
+                below_top = member.status == "matched" and member.level < member.max_level
+                if not below_top:
+                    member.wash_reason = (
+                        f"同季 S{member.season:02d} 有低档或无特效集，本季整季洗版"
+                    )
+                    extra += 1
+        return extra
 
     # ------------------------------------------------------------------
     # 候选搜索与提交
@@ -552,7 +707,11 @@ class LibraryWashAssistant(_PluginBase):
         :param judge: 已加载规则集的判定器，避免逐条重复初始化
         :return: 已排序的候选分组
         """
-        group_name = report.rule_group or self._pick_group(self._rule_group_names())
+        group_name = (
+            item.rule_group
+            or report.rule_group
+            or self._pick_group(self._rule_group_names())
+        )
         max_level = item.max_level or report.max_level
         try:
             contexts = await self._run_search(item)
@@ -757,23 +916,50 @@ class LibraryWashAssistant(_PluginBase):
         )
 
     def _resolve_libraries(self, client: MediaServerClient) -> List[Dict[str, Any]]:
-        """按多选配置筛选要体检的媒体库，未选择时回退到电影库。"""
+        """按多选配置筛选要体检的媒体库，排除列表优先于选择。
+
+        未选择时体检全部未排除的媒体库（按条目类型过滤）；已选的库里若有
+        在排除列表中的，会记一条警告并跳过。
+
+        :param client: 媒体服务器只读客户端
+        :return: 待体检的媒体库列表
+        """
         all_libraries = client.libraries()
+        excluded = set(_as_list(self._config.get("libraries_exclude")))
+        usable = [lib for lib in all_libraries if lib["name"] not in excluded]
+        dropped = [lib["name"] for lib in all_libraries if lib["name"] in excluded]
+        if dropped:
+            logger.info(f"媒体库洗版助手：已排除媒体库 {'、'.join(dropped)}")
         wanted = _as_list(self._config.get("libraries"))
         if wanted:
-            selected = [lib for lib in all_libraries if lib["name"] in wanted or lib["id"] in wanted]
+            selected = [lib for lib in usable if lib["name"] in wanted or lib["id"] in wanted]
             missing = [
                 name for name in wanted
-                if not any(lib["name"] == name or lib["id"] == name for lib in all_libraries)
+                if not any(lib["name"] == name or lib["id"] == name for lib in usable)
             ]
             if missing:
                 logger.warning(f"媒体库洗版助手：未找到媒体库 {'、'.join(missing)}")
-            return selected
-        movies = [lib for lib in all_libraries if lib["collection_type"] == "movies"]
-        if movies:
-            return movies
-        named = [lib for lib in all_libraries if "电影" in lib["name"]]
-        return named or all_libraries
+            return self._filter_libraries_by_type(selected)
+        return self._filter_libraries_by_type(usable)
+
+    def _filter_libraries_by_type(
+        self, libraries: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """按配置的条目类型过滤媒体库：电影只留电影库，剧集只留剧集库。
+
+        :param libraries: 待过滤的媒体库列表
+        :return: 符合条目类型的媒体库列表
+        """
+        wanted = _wanted_media_types(str(self._config.get("item_types") or ""))
+        if not wanted:
+            return libraries
+        filtered: List[Dict[str, Any]] = []
+        for library in libraries:
+            collection_type = str(library.get("collection_type") or "").strip().lower()
+            if collection_type in ("movies", "tvshows") and collection_type not in wanted:
+                continue
+            filtered.append(library)
+        return filtered
 
     def _pick_group(self, group_names: List[str]) -> str:
         """选择要使用的过滤规则组：优先配置值，其次第一个可用组。"""
@@ -817,12 +1003,15 @@ class LibraryWashAssistant(_PluginBase):
 
     def _build_summary_text(self, report: WashReport) -> str:
         """生成体检完成的通知摘要。"""
+        groups = report.rule_groups or ([report.rule_group] if report.rule_group else [])
         lines = [
             f"媒体库：{'、'.join(report.libraries) or '无'}",
-            f"规则组：{report.rule_group}（共 {report.max_level} 档）",
+            f"规则组：{'、'.join(groups) or '无'}（共 {report.max_level} 档）",
             f"文件：{report.total} 个，含特效 {report.specsub_count} 个，无特效 {report.no_specsub} 个",
             f"低于最高档：{report.below_top} 个，未判定：{report.unknown} 个",
         ]
+        if report.season_wash_count:
+            lines.append(f"整季洗版额外纳入：{report.season_wash_count} 个")
         low = [
             item for item in report.items
             if item.status == "matched" and item.level < item.max_level
@@ -843,12 +1032,38 @@ def _normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
     """
     normalized = dict(config)
     normalized["libraries"] = _as_list(normalized.get("libraries"))
+    normalized["libraries_exclude"] = _as_list(normalized.get("libraries_exclude"))
     normalized["cron"] = str(normalized.get("cron") or "").strip()
+    mode = str(normalized.get("rule_mapping_mode") or "auto").strip()
+    normalized["rule_mapping_mode"] = mode if mode in ("auto", "custom") else "auto"
+    normalized["library_rule_map"] = normalize_library_rule_map(
+        normalized.get("library_rule_map")
+    )
+    normalized["rule_group"] = str(normalized.get("rule_group") or "").strip()
     mode = str(normalized.get("submit_mode") or SUBMIT_MODE_CONFIRM).strip()
     normalized["submit_mode"] = mode if mode in (SUBMIT_MODE_CONFIRM, SUBMIT_MODE_MANUAL) else SUBMIT_MODE_CONFIRM
     normalized["max_candidates"] = max(1, min(int(_parse_float(normalized.get("max_candidates")) or 10), 50))
     normalized["min_size_gb"] = _parse_float(normalized.get("min_size_gb"))
     return normalized
+
+
+def _wanted_media_types(item_types: str) -> set:
+    """把配置的条目类型解析成媒体库集合类型集合。
+
+    Movie 表示电影，Series 或 Episode 表示剧集；留空或无法解析时返回空集，
+    表示不过滤。
+
+    :param item_types: 配置的条目类型，例如 Movie、Series、Movie,Series
+    :return: 集合类型集合，元素为 movies 或 tvshows
+    """
+    wanted = set()
+    for part in re.split(r"[,，;；\s]+", item_types or ""):
+        token = part.strip().lower()
+        if token == "movie":
+            wanted.add("movies")
+        elif token in ("series", "episode", "tv"):
+            wanted.add("tvshows")
+    return wanted
 
 
 def _as_list(value: Any) -> List[str]:

@@ -98,7 +98,7 @@
               multiple
               chips
               closable-chips
-              hint="留空时自动选择电影库，兼容旧的逗号分隔配置"
+              hint="留空时体检全部未排除的媒体库（按条目类型过滤）"
               persistent-hint
             />
           </v-col>
@@ -118,9 +118,9 @@
             <v-select
               v-model="config.rule_group"
               :items="ruleGroups"
-              label="判定规则组"
+              label="兜底规则组"
               variant="outlined"
-              hint="按该规则组的档位判定洗版空间"
+              hint="未匹配到专属规则组时使用；留空则用第一个可用规则组"
               persistent-hint
             />
           </v-col>
@@ -140,6 +140,68 @@
               type="number"
               min="0"
               hint="0 表示不限"
+            />
+          </v-col>
+        </v-row>
+
+        <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">规则对应</div>
+        <v-row dense>
+          <v-col cols="12">
+            <v-radio-group v-model="config.rule_mapping_mode" inline hide-details>
+              <v-radio value="auto" label="默认自动：按文件路径类别与媒体库名自动对应规则组" />
+              <v-radio value="custom" label="页面自定义：下面逐库选择规则组" />
+            </v-radio-group>
+          </v-col>
+        </v-row>
+        <v-table v-if="config.rule_mapping_mode === 'custom'" density="compact" class="mt-2">
+          <thead>
+            <tr>
+              <th>媒体库 / 子路径</th>
+              <th>规则组</th>
+              <th>自动对应</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in ruleRows" :key="row.key">
+              <td>{{ row.label }}</td>
+              <td style="min-width: 220px">
+                <v-select
+                  :model-value="config.library_rule_map[row.key] || ''"
+                  :items="ruleGroupOptions"
+                  variant="outlined"
+                  density="compact"
+                  hide-details
+                  clearable
+                  @update:model-value="value => setRuleMapping(row.key, value)"
+                />
+              </td>
+              <td class="text-caption text-medium-emphasis">{{ row.auto || '未匹配' }}</td>
+            </tr>
+          </tbody>
+        </v-table>
+        <v-alert
+          v-if="config.rule_mapping_mode === 'custom' && !ruleRows.length"
+          type="info"
+          variant="tonal"
+          density="compact"
+          class="mt-2"
+        >
+          未读取到媒体库，请先选择媒体服务器或点击「刷新库与规则组」。
+        </v-alert>
+
+        <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">排除媒体库</div>
+        <v-row dense>
+          <v-col cols="12">
+            <v-combobox
+              v-model="config.libraries_exclude"
+              :items="libraryOptions.map(item => item.name)"
+              label="不洗版的媒体库"
+              variant="outlined"
+              multiple
+              chips
+              closable-chips
+              hint="这些库不参与体检；也可输入未建库的名称（例如泡泡专享），按库名或路径排除"
+              persistent-hint
             />
           </v-col>
         </v-row>
@@ -234,6 +296,7 @@ const loadError = ref('')
 const libraries = ref([])
 const servers = ref([])
 const ruleGroups = ref([])
+const ruleRows = ref([])
 // 避免把接口回填的配置当成用户操作，重复触发媒体库预览
 let applyingRemote = false
 let libraryTimer = null
@@ -248,8 +311,11 @@ const DEFAULTS = {
   server_apikey: '',
   server_username: '',
   libraries: [],
-  item_types: 'Movie',
+  libraries_exclude: ['少儿动画', 'SGNB特效', 'beAst兽', 'FRDS电影', '泡泡专享'],
+  item_types: 'Movie,Series',
   rule_group: '',
+  rule_mapping_mode: 'auto',
+  library_rule_map: {},
   specsub_keywords: '特效',
   min_size_gb: 0,
   cron: '',
@@ -278,15 +344,38 @@ function normalizeLibraries(value) {
   return []
 }
 
+/** 把自定义映射配置规范成「键 -> 规则组名」的对象，非法值返回空对象。 */
+function normalizeRuleMap(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {}
+  }
+  const result = {}
+  Object.entries(value).forEach(([key, group]) => {
+    const cleanKey = String(key || '').trim()
+    const cleanGroup = String(group || '').trim()
+    if (cleanKey && cleanGroup) {
+      result[cleanKey] = cleanGroup
+    }
+  })
+  return result
+}
+
 const config = reactive({
   ...DEFAULTS,
   ...props.initialConfig,
   libraries: normalizeLibraries(props.initialConfig?.libraries),
+  libraries_exclude: normalizeLibraries(props.initialConfig?.libraries_exclude),
+  library_rule_map: normalizeRuleMap(props.initialConfig?.library_rule_map),
 })
 
 const serverOptions = computed(() => [
   { title: '（手动填写连接参数）', value: '' },
   ...servers.value.map(name => ({ title: name, value: name })),
+])
+
+const ruleGroupOptions = computed(() => [
+  { title: '（跟随自动）', value: '' },
+  ...ruleGroups.value.map(name => ({ title: name, value: name })),
 ])
 
 const libraryOptions = computed(() =>
@@ -302,6 +391,7 @@ async function loadMeta() {
     libraries.value = Array.isArray(data.libraries) ? data.libraries : []
     servers.value = Array.isArray(data.servers) ? data.servers : []
     ruleGroups.value = Array.isArray(data.rule_groups) ? data.rule_groups : []
+    ruleRows.value = Array.isArray(data.rule_rows) ? data.rule_rows : []
     if (data.error) {
       loadError.value = `媒体库读取失败：${data.error}`
     }
@@ -310,7 +400,13 @@ async function loadMeta() {
       applyingRemote = true
       Object.keys(DEFAULTS).forEach(key => {
         if (incoming[key] !== undefined && incoming[key] !== null) {
-          config[key] = key === 'libraries' ? normalizeLibraries(incoming[key]) : incoming[key]
+          if (key === 'libraries' || key === 'libraries_exclude') {
+            config[key] = normalizeLibraries(incoming[key])
+          } else if (key === 'library_rule_map') {
+            config[key] = normalizeRuleMap(incoming[key])
+          } else {
+            config[key] = incoming[key]
+          }
         }
       })
       applyingRemote = false
@@ -372,6 +468,17 @@ async function refreshAll() {
   await loadLibraries()
 }
 
+/** 自定义映射表里写一行：选空表示删除该行，跟随自动对应。 */
+function setRuleMapping(key, value) {
+  const next = { ...(config.library_rule_map || {}) }
+  if (value) {
+    next[key] = value
+  } else {
+    delete next[key]
+  }
+  config.library_rule_map = next
+}
+
 /** 提交配置给宿主保存，宿主会重新加载插件服务。 */
 function saveConfig() {
   error.value = ''
@@ -382,8 +489,16 @@ function saveConfig() {
   if (config.libraries && !Array.isArray(config.libraries)) {
     config.libraries = normalizeLibraries(config.libraries)
   }
+  if (config.libraries_exclude && !Array.isArray(config.libraries_exclude)) {
+    config.libraries_exclude = normalizeLibraries(config.libraries_exclude)
+  }
   saving.value = true
-  emit('save', { ...config, libraries: [...config.libraries] })
+  emit('save', {
+    ...config,
+    libraries: [...config.libraries],
+    libraries_exclude: [...(config.libraries_exclude || [])],
+    library_rule_map: { ...(config.library_rule_map || {}) },
+  })
   setTimeout(() => {
     saving.value = false
   }, 800)
