@@ -11,6 +11,34 @@ class ScanTriggerData(BaseModel):
     """触发扫描接口的业务数据。"""
 
     queued: bool = Field(description="是否已加入后台扫描队列")
+    scan_id: str = Field(default="", description="本次体检任务标识，排队失败时为空")
+
+
+class ScanJob(BaseModel):
+    """一次体检任务的状态机：扫描进度、失败与取消都持久化。"""
+
+    scan_id: str = Field(default="", description="体检任务标识，格式 YYYYMMDD-HHMMSS")
+    state: str = Field(default="idle", description="任务状态：idle / scanning / done / failed / cancelled")
+    current_library: str = Field(default="", description="当前正在体检的媒体库")
+    processed: int = Field(default=0, description="已体检的文件数")
+    total_estimate: int = Field(default=0, description="预估文件总数，未知时为 0")
+    percent: int = Field(default=0, description="完成百分比，0-100")
+    elapsed_seconds: float = Field(default=0.0, description="已耗时（秒）")
+    error: str = Field(default="", description="失败或取消原因，中文")
+    started_at: str = Field(default="", description="开始时间")
+    finished_at: str = Field(default="", description="结束时间")
+    cancel_requested: bool = Field(default=False, description="是否已请求取消")
+
+
+class ConfigSnapshot(BaseModel):
+    """产生一份体检报告时的配置快照，用于判断报告是否已过期。"""
+
+    libraries: List[str] = Field(default_factory=list, description="体检范围的媒体库选择")
+    libraries_exclude: List[str] = Field(default_factory=list, description="不洗版的媒体库")
+    library_rule_map: Dict[str, str] = Field(default_factory=dict, description="自定义规则映射表")
+    specsub_keywords: str = Field(default="", description="特效字幕关键词")
+    cron: str = Field(default="", description="定时体检表达式")
+    server_name: str = Field(default="", description="使用的媒体服务器")
 
 
 class LibraryOption(BaseModel):
@@ -57,7 +85,31 @@ class WashItem(BaseModel):
     rule_group: str = Field(default="", description="本条目实际使用的过滤规则组")
     season_wash: bool = Field(default=False, description="是否因同季整季洗版而纳入")
     wash_reason: str = Field(default="", description="纳入洗版的原因，整季洗版时说明同季情况")
+    candidate_status: str = Field(default="none", description="候选状态：none / searching / ready / submitted")
+    submitted: bool = Field(default=False, description="是否已提交过洗版下载")
     spec: SpecSummary = Field(default_factory=SpecSummary, description="规格摘要")
+
+
+class WashSeason(BaseModel):
+    """一季剧集的聚合体检结果：报告主视图按季一行，集级明细保留在 episodes 里。"""
+
+    key: str = Field(description="季的稳定键，格式 season:库名|TMDB或剧名|Sxx")
+    library: str = Field(default="", description="所属媒体库")
+    tmdb_id: str = Field(default="", description="TMDB 标识，用于按 ID 搜索洗版资源")
+    title: str = Field(default="", description="剧名")
+    year: str = Field(default="", description="年份")
+    season: int = Field(default=0, description="季号")
+    episode_total: int = Field(default=0, description="本季已体检的总集数")
+    washable_episodes: List[int] = Field(default_factory=list, description="待洗版的集号列表，整季洗版时为本季全部集号")
+    below_top_count: int = Field(default=0, description="低于最高档的集数")
+    no_specsub_count: int = Field(default=0, description="无特效字幕的集数")
+    current_level: int = Field(default=0, description="本季现有最高档位分数，即季内各集 level 的最大值")
+    target_level: int = Field(default=0, description="目标档位分数，即规则组最高档位")
+    rule_group: str = Field(default="", description="本季使用的过滤规则组")
+    wash_reason: str = Field(default="", description="纳入洗版的原因，例如本季几集低于最高档、几集无特效字幕")
+    candidate_status: str = Field(default="none", description="候选状态：none / searching / ready / submitted")
+    submitted_count: int = Field(default=0, description="已提交的集数")
+    episodes: List[WashItem] = Field(default_factory=list, description="本季集级明细，按集号排序")
 
 
 class WashReport(BaseModel):
@@ -69,16 +121,21 @@ class WashReport(BaseModel):
     rule_group: str = Field(default="", description="使用的过滤规则组，多个规则组时为空，见 rule_groups")
     rule_groups: List[str] = Field(default_factory=list, description="本次体检实际用到的全部过滤规则组")
     max_level: int = Field(default=0, description="规则组最高档位，多个规则组时取各组最大值")
-    item_types: str = Field(default="Movie", description="扫描的条目类型")
-    submit_mode: str = Field(default="confirm", description="提交模式：confirm 确认后直接提交 / manual 仅出候选")
-    total: int = Field(default=0, description="扫描条目数")
-    specsub_count: int = Field(default=0, description="含特效字幕的条目数")
-    below_top: int = Field(default=0, description="低于最高档位的条目数")
-    no_specsub: int = Field(default=0, description="不含特效字幕的条目数")
-    unknown: int = Field(default=0, description="无法判定的条目数")
-    season_wash_count: int = Field(default=0, description="因同季整季洗版而额外纳入的条目数")
-    errors: List[str] = Field(default_factory=list, description="扫描过程中的错误")
-    items: List[WashItem] = Field(default_factory=list, description="按档位从低到高排序的条目")
+    max_levels: Dict[str, int] = Field(default_factory=dict, description="每个规则组的最高档位")
+    item_types: str = Field(default="Movie,Series", description="已废弃：扫描的条目类型，保留读兼容")
+    submit_mode: str = Field(default="confirm", description="已废弃：提交模式，统一为确认提交，保留读兼容")
+    total: int = Field(default=0, description="扫描条目数（集级口径）")
+    specsub_count: int = Field(default=0, description="含特效字幕的条目数（集级口径）")
+    below_top: int = Field(default=0, description="低于最高档位的条目数（集级口径）")
+    no_specsub: int = Field(default=0, description="已判定且不含特效字幕的条目数（集级口径）")
+    unknown: int = Field(default=0, description="无法判定的条目数（集级口径）")
+    season_wash_count: int = Field(default=0, description="已废弃：整季洗版额外纳入的条目数，保留读兼容")
+    washable_count: int = Field(default=0, description="可洗版的部/季数")
+    washable_episodes: int = Field(default=0, description="待洗版的总集数")
+    errors: List[str] = Field(default_factory=list, description="扫描过程中的错误与跳过说明")
+    items: List[WashItem] = Field(default_factory=list, description="按档位从低到高排序的条目（集级明细）")
+    seasons: List[WashSeason] = Field(default_factory=list, description="按季聚合的剧集视图，电影不在其中")
+    config_snapshot: ConfigSnapshot = Field(default_factory=ConfigSnapshot, description="产生本报告时的配置快照")
 
 
 class ReportView(BaseModel):
@@ -87,6 +144,8 @@ class ReportView(BaseModel):
     running: bool = Field(default=False, description="是否正在扫描")
     progress: str = Field(default="", description="当前扫描进度")
     report: Optional[WashReport] = Field(default=None, description="最近一次体检结果")
+    scan_job: Optional[ScanJob] = Field(default=None, description="体检任务状态")
+    config_stale: bool = Field(default=False, description="配置已变更，上次体检结果可能已过期")
 
 
 class ConfigView(BaseModel):
@@ -100,6 +159,10 @@ class ConfigView(BaseModel):
         default_factory=list,
         description="自定义映射的页面行，每行含 key、label、library、sub、auto",
     )
+    downloaders: List[str] = Field(default_factory=list, description="宿主已配置的下载器名称")
+    directories: List[str] = Field(default_factory=list, description="宿主已配置的整理目录名称")
+    cron_error: str = Field(default="", description="定时体检表达式无效时的原因")
+    server_apikey_set: bool = Field(default=False, description="手动连接的 API Key 是否已设置")
     error: str = Field(default="", description="读取服务器或规则时的错误信息")
 
 
@@ -121,9 +184,9 @@ class LibraryListView(BaseModel):
 
 
 class CandidateRequest(BaseModel):
-    """候选搜索请求。"""
+    """候选搜索请求：item_ids 接受电影条目 ID 或季键（season:库名|TMDB或剧名|Sxx）。"""
 
-    item_ids: List[str] = Field(default_factory=list, description="需要搜索候选的体检条目 ID")
+    item_ids: List[str] = Field(default_factory=list, description="需要搜索候选的展示单元键")
 
 
 class CandidateEntry(BaseModel):
@@ -149,10 +212,13 @@ class CandidateEntry(BaseModel):
 
 
 class CandidateGroup(BaseModel):
-    """一个体检条目对应的候选列表。"""
+    """一个展示单元（电影或一季）对应的候选列表。"""
 
-    item_id: str = Field(default="", description="体检条目 ID")
-    title: str = Field(default="", description="媒体标题")
+    item_id: str = Field(default="", description="展示单元键：电影为体检条目 ID，剧集为季键")
+    kind: str = Field(default="movie", description="展示单元类型：movie 电影 / season 剧集季")
+    title: str = Field(default="", description="媒体标题，剧集为剧名 Sxx")
+    season: int = Field(default=0, description="季号，剧集单元使用")
+    episodes: List[int] = Field(default_factory=list, description="本单元待洗版的集号，电影为空")
     current_level: int = Field(default=0, description="当前文件档位分数")
     max_level: int = Field(default=0, description="规则组最高档位")
     error: str = Field(default="", description="搜索失败原因")
@@ -162,21 +228,22 @@ class CandidateGroup(BaseModel):
 class CandidateListView(BaseModel):
     """候选搜索接口的业务数据。"""
 
-    groups: List[CandidateGroup] = Field(default_factory=list, description="按体检条目分组的候选")
+    groups: List[CandidateGroup] = Field(default_factory=list, description="按展示单元分组的候选")
 
 
 class SubmitRequest(BaseModel):
     """单个候选提交请求。"""
 
-    item_id: str = Field(default="", description="体检条目 ID")
+    item_id: str = Field(default="", description="展示单元键：电影为体检条目 ID，剧集为季键")
     candidate_id: str = Field(default="", description="候选标识")
+    episodes: List[int] = Field(default_factory=list, description="本次提交的集号，剧集季使用，留空表示该季全部待洗集号")
     confirmed: bool = Field(default=False, description="用户是否已在确认弹窗中明确确认")
 
 
 class SubmitResult(BaseModel):
     """单个候选提交结果。"""
 
-    item_id: str = Field(default="", description="体检条目 ID")
+    item_id: str = Field(default="", description="展示单元键")
     title: str = Field(default="", description="候选种子标题")
     submitted: bool = Field(default=False, description="是否已提交给下载器")
     download_hash: str = Field(default="", description="下载任务哈希")
@@ -184,7 +251,7 @@ class SubmitResult(BaseModel):
 
 
 class BatchSubmitRequest(BaseModel):
-    """批量提交请求，仅确认模式下允许多个候选。"""
+    """批量提交请求：每个展示单元只允许一个候选。"""
 
     candidates: List[SubmitRequest] = Field(default_factory=list, description="待提交的候选")
     confirmed: bool = Field(default=False, description="用户是否已在确认弹窗中明确确认")

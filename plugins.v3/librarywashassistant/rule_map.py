@@ -4,7 +4,9 @@
 ``/strm/01已归档媒体库/电视剧/<类别>/`` 下面，类别段本身就是 MP 过滤规则组的
 名字（例如 ``/电视剧/日番/`` 对应规则组「日番」）。因此自动模式优先从文件
 路径里取类别段，取不到时再按媒体库名查内置映射表，最后才用配置里单个
-兜底规则组。自定义模式下，页面上填的映射表优先于自动推导。
+兜底规则组。页面上填的自定义映射表优先于自动推导，表里有值即自定义、
+清空即跟随自动。解析不到专属规则组时返回空串，调用方跳过该条目，
+绝不静默取第一个可用规则组。
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ SOURCE_CUSTOM = "custom"
 SOURCE_PATH = "path"
 SOURCE_LIBRARY = "library"
 SOURCE_FALLBACK = "fallback"
-SOURCE_FIRST = "first"
+SOURCE_NONE = "none"
 
 # 路径里的媒体类型标记段，其后第一段即类别。
 _PATH_TYPE_MARKERS = ("电影", "电视剧")
@@ -123,24 +125,24 @@ def resolve_rule_group_with_source(
     """为单个媒体文件解析应使用的过滤规则组，并说明解析来源。
 
     优先级：自定义映射（「库名/子路径」键优先，其次库名键）> 路径类别段 >
-    媒体库名映射表 > 配置的单个兜底规则组 > 第一个可用规则组。
-    自定义模式下，未写进映射表的库仍按自动推导处理。
+    媒体库名映射表 > 配置的单个兜底规则组。自定义映射表里有值即自定义，
+    否则自动推导，不再依赖模式开关。解析不到专属规则组时返回空串，
+    调用方应跳过该条目并在报告里明示原因，绝不静默取第一个可用规则组。
 
     :param item_path: 媒体文件路径
     :param library_name: 所属媒体库名
-    :param mode: 映射模式，auto 自动 / custom 自定义
+    :param mode: 已废弃的映射模式参数，保留签名兼容，解析时不再使用
     :param custom_map: 自定义映射表
     :param fallback_group: 配置的单个兜底规则组
     :param available_groups: 宿主可用规则组名列表，用于校验结果真实存在
-    :return: （规则组名，来源标记）；无可用规则组时返回（"", "first"）
+    :return: （规则组名，来源标记）；解析不到时返回（"", "none"）
     """
     custom = normalize_library_rule_map(custom_map)
     category = extract_path_category(item_path)
     library = (library_name or "").strip()
-    if str(mode or "auto").strip() == "custom" and custom:
-        for key in (f"{library}/{category}" if library and category else "", library):
-            if key and key in custom and _available(custom[key], available_groups):
-                return custom[key], SOURCE_CUSTOM
+    for key in (f"{library}/{category}" if library and category else "", library):
+        if key and key in custom and _available(custom[key], available_groups):
+            return custom[key], SOURCE_CUSTOM
     if category and _available(category, available_groups):
         return category, SOURCE_PATH
     mapped = DEFAULT_LIBRARY_RULE_MAP.get(library, "")
@@ -149,9 +151,7 @@ def resolve_rule_group_with_source(
     fallback = (fallback_group or "").strip()
     if fallback and _available(fallback, available_groups):
         return fallback, SOURCE_FALLBACK
-    if available_groups:
-        return available_groups[0], SOURCE_FIRST
-    return "", SOURCE_FIRST
+    return "", SOURCE_NONE
 
 
 def resolve_rule_group(
