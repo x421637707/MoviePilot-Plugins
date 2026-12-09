@@ -72,7 +72,10 @@
             style="max-width: 240px"
           />
           <v-chip size="small" variant="tonal">
-            规则组：{{ wash.rule_group }}（{{ wash.max_level }} 档）
+            规则组：{{ ruleGroupsLabel }}（{{ wash.max_level }} 档）
+          </v-chip>
+          <v-chip v-if="wash.season_wash_count" size="small" variant="tonal" color="warning">
+            整季洗版额外纳入 {{ wash.season_wash_count }} 条
           </v-chip>
           <v-chip size="small" variant="tonal" :color="wash.submit_mode === 'confirm' ? 'primary' : 'purple'">
             {{ wash.submit_mode === 'confirm' ? '确认后可批量提交' : '候选模式：逐个挑选提交' }}
@@ -117,8 +120,15 @@
                 <div class="text-caption text-medium-emphasis text-truncate" style="max-width: 380px">
                   {{ item.file_name }}
                 </div>
+                <div v-if="item.wash_reason" class="text-caption text-warning">
+                  {{ item.wash_reason }}
+                </div>
               </td>
-              <td class="text-caption">{{ item.library }}</td>
+              <td class="text-caption">
+                {{ item.library }}
+                <div v-if="item.rule_group" class="text-medium-emphasis">{{ item.rule_group }}</div>
+                <v-chip v-if="item.season_wash" size="x-small" color="warning" variant="tonal" class="mt-1">整季洗版</v-chip>
+              </td>
               <td>
                 <v-chip
                   size="small"
@@ -294,6 +304,12 @@ let timer = null
 
 const wash = computed(() => report.value?.report || null)
 
+const ruleGroupsLabel = computed(() => {
+  const groups = wash.value?.rule_groups || []
+  if (groups.length) return groups.join('、')
+  return wash.value?.rule_group || '未指定'
+})
+
 const filterOptions = [
   { title: '低于最高档（可洗版）', value: 'below' },
   { title: '无特效字幕', value: 'nospec' },
@@ -306,7 +322,7 @@ const filteredItems = computed(() => {
   if (filterMode.value === 'all') return items
   if (filterMode.value === 'unmatched') return items.filter(item => item.status !== 'matched')
   if (filterMode.value === 'nospec') return items.filter(item => !item.spec?.specsub)
-  return items.filter(item => item.status === 'matched' && item.level < item.max_level)
+  return items.filter(item => item.status === 'matched' && (item.level < item.max_level || item.season_wash))
 })
 
 const confirmableSelection = computed(() =>
@@ -325,10 +341,10 @@ function unwrap(response) {
   return response
 }
 
-/** 按档位给出颜色：最高档成功、低档警告、未命中灰色。 */
+/** 按档位给出颜色：最高档成功、低档警告、未命中灰色；整季纳入的顶档集用警告色提示。 */
 function levelColor(item) {
   if (item.status !== 'matched') return 'grey'
-  if (item.level >= item.max_level) return 'success'
+  if (item.level >= item.max_level) return item.season_wash ? 'warning' : 'success'
   if (item.level <= 1) return 'error'
   return 'warning'
 }
