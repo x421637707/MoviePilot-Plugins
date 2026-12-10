@@ -87,6 +87,7 @@ SUBMIT_MODE_CONFIRM = "confirm"
 PUBLIC_CONFIG_KEYS = (
     "enabled",
     "notify",
+    "run_after_save",
     "server_name",
     "server_host",
     "server_apikey",
@@ -107,6 +108,7 @@ PUBLIC_CONFIG_KEYS = (
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "notify": True,
+    "run_after_save": False,
     "server_name": "",
     "server_host": "",
     "server_apikey": "",
@@ -134,7 +136,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.2.5"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -185,6 +187,17 @@ class LibraryWashAssistant(_PluginBase):
                 self.update_config(dict(self._config))
             except Exception as err:  # noqa: BLE001 - 写回失败不阻断插件初始化
                 logger.debug(f"媒体库洗版助手：恢复 API Key 写回失败：{err}")
+        if self._config.get("run_after_save"):
+            # 保存后立即执行一次：只触发一次，执行后自动关闭，避免重启重复执行
+            self._config["run_after_save"] = False
+            try:
+                self.update_config(dict(self._config))
+            except Exception as err:  # noqa: BLE001 - 标志写回失败不阻断本次体检
+                logger.debug(f"媒体库洗版助手：保存后立即执行标志写回失败：{err}")
+            if self._enabled:
+                self._queue_scan()
+            else:
+                logger.info("媒体库洗版助手：插件未启用，跳过保存后立即执行")
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
@@ -1464,11 +1477,10 @@ class LibraryWashAssistant(_PluginBase):
         )
 
     def _resolve_libraries(self, client: MediaServerClient) -> List[Dict[str, Any]]:
-        """按体检媒体库多选决定要体检的媒体库：只有选中的库参与洗版。
+        """按体检媒体库多选决定要体检的媒体库。
 
-        未选任何库时不体检任何库；旧配置里留空曾表示全部库，升级后首次
-        打开配置页时前端会按“全部库减去旧不洗版列表”预填一次，保存后
-        即以显式选择为准。条目类型不再由配置决定，电影库与剧集库都会体检。
+        未选任何库时默认体检全部媒体库；已选的库按选择体检。
+        条目类型不再由配置决定，电影库与剧集库都会体检。
 
         :param client: 媒体服务器只读客户端
         :return: 待体检的媒体库列表
@@ -1476,7 +1488,7 @@ class LibraryWashAssistant(_PluginBase):
         all_libraries = client.libraries()
         wanted = _as_list(self._config.get("libraries"))
         if not wanted:
-            return []
+            return all_libraries
         selected = [lib for lib in all_libraries if lib["name"] in wanted or lib["id"] in wanted]
         missing = [
             name for name in wanted
@@ -1583,6 +1595,7 @@ def _normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
     normalized["min_size_gb"] = _parse_float(normalized.get("min_size_gb"))
     normalized["enabled"] = bool(normalized.get("enabled"))
     normalized["notify"] = bool(normalized.get("notify", True))
+    normalized["run_after_save"] = bool(normalized.get("run_after_save"))
     return normalized
 
 
