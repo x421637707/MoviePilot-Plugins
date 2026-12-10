@@ -17,49 +17,52 @@
           定时体检未生效：{{ cronError }}
         </v-alert>
 
-        <div class="text-subtitle-1 font-weight-bold mb-2">基本设置</div>
-        <v-row dense>
-          <v-col cols="12" md="4">
+        <div class="text-subtitle-1 font-weight-bold mb-1">基本设置</div>
+        <v-row dense class="align-center">
+          <v-col cols="6" md="3">
             <v-switch v-model="config.enabled" label="启用插件" color="primary" inset hide-details />
           </v-col>
-          <v-col cols="12" md="4">
+          <v-col cols="6" md="3">
             <v-switch v-model="config.notify" label="体检完成后通知" color="primary" inset hide-details />
           </v-col>
-          <v-col cols="12" md="4" class="d-flex align-center">
-            <span class="text-caption text-medium-emphasis">
-              {{ serverHint }}
-            </span>
-          </v-col>
-        </v-row>
-        <v-row dense class="mt-1">
           <v-col cols="12" md="6">
             <v-select
               v-model="selectedServer"
               :items="serverOptions"
               label="媒体服务器"
               variant="outlined"
+              density="compact"
               :disabled="!servers.length"
-              hint="从 MoviePilot 已配置的服务器中选择"
+              :hint="servers.length ? '从 MoviePilot 已配置的服务器中选择' : '未检测到已连接的媒体服务器，请先在 MoviePilot 里连接媒体服务器'"
               persistent-hint
-            />
+            >
+              <template #item="{ item, props }">
+                <v-list-item v-bind="props">
+                  <template #prepend>
+                    <v-checkbox-btn :model-value="selectedServer === item.value" readonly />
+                  </template>
+                </v-list-item>
+              </template>
+            </v-select>
           </v-col>
         </v-row>
 
-        <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">体检范围</div>
+        <div class="text-subtitle-1 font-weight-bold mt-3 mb-1">体检范围</div>
         <v-row dense>
           <v-col cols="12">
             <v-select
               v-model="config.libraries"
-              :items="selectableLibraries"
+              :items="libraryOptions"
               item-title="name"
               item-value="name"
               label="体检媒体库"
               variant="outlined"
+              density="compact"
               multiple
               chips
               closable-chips
               clearable
-              hint="直接勾选要体检的媒体库，留空表示体检全部未排除的媒体库；已排除的库不会出现在这里"
+              hint="直接勾选要体检的媒体库，只有选中的库参与洗版；不选则不体检"
               persistent-hint
             />
           </v-col>
@@ -98,23 +101,6 @@
         <v-alert v-if="!ruleRows.length" type="info" variant="tonal" density="compact" class="mt-2">
           未读取到媒体库，请先确认媒体服务器或点击「刷新库与规则组」。
         </v-alert>
-
-        <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">不洗版的库</div>
-        <v-row dense>
-          <v-col cols="12">
-            <v-combobox
-              v-model="config.libraries_exclude"
-              :items="libraryOptions.map(item => item.name)"
-              label="不洗版的媒体库"
-              variant="outlined"
-              multiple
-              chips
-              closable-chips
-              hint="这些库不参与体检；也可输入未建库的名称（例如泡泡专享），按库名或路径排除"
-              persistent-hint
-            />
-          </v-col>
-        </v-row>
 
         <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">定时体检</div>
         <v-row dense>
@@ -349,12 +335,6 @@ const serverOptions = computed(() =>
   servers.value.map(name => ({ title: name, value: name })),
 )
 
-const serverHint = computed(() => {
-  if (selectedServer.value) return `当前服务器：${selectedServer.value}`
-  if (!servers.value.length) return '未检测到已连接的媒体服务器，请先在 MoviePilot 里连接媒体服务器'
-  return '请选择一台媒体服务器'
-})
-
 const ruleGroupOptions = computed(() => [
   { title: '（跟随自动）', value: '' },
   ...ruleGroups.value.map(name => ({ title: name, value: name })),
@@ -363,12 +343,6 @@ const ruleGroupOptions = computed(() => [
 const libraryOptions = computed(() =>
   libraries.value.map(item => ({ name: item.name, id: item.id, collection_type: item.collection_type })),
 )
-
-/** 体检范围多选里不出现已排除的库。 */
-const selectableLibraries = computed(() => {
-  const excluded = new Set(config.libraries_exclude || [])
-  return libraryOptions.value.filter(item => !excluded.has(item.name))
-})
 
 const downloaderOptions = computed(() => [
   { title: '（默认）', value: '' },
@@ -460,6 +434,14 @@ async function loadMeta() {
         }
       })
       deriveModes()
+      // 旧版不洗版列表迁移：未选库但有旧排除列表时，按“全部库减去排除”预填体检库，
+      // 保存后旧排除列表随之清空；之后空选即不体检，不再自动补全。
+      if (!(config.libraries || []).length && (config.libraries_exclude || []).length) {
+        const excluded = new Set(config.libraries_exclude)
+        config.libraries = libraries.value
+          .map(item => item.name)
+          .filter(name => name && !excluded.has(name))
+      }
       applyingRemote = false
     }
   } catch (err) {
@@ -542,7 +524,7 @@ function saveConfig() {
     server_username: String(config.server_username || ''),
     mediaserver: String(config.mediaserver || 'emby'),
     libraries: [...(config.libraries || [])],
-    libraries_exclude: [...(config.libraries_exclude || [])],
+    libraries_exclude: [],
     library_rule_map: { ...(config.library_rule_map || {}) },
     specsub_keywords: String(config.specsub_keywords || ''),
     min_size_gb: Number(config.min_size_gb) || 0,
