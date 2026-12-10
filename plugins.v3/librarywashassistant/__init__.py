@@ -134,7 +134,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.3"
+    plugin_version = "1.2.4"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -448,8 +448,6 @@ class LibraryWashAssistant(_PluginBase):
                 }
             )
             for sub in LIBRARY_SUB_RULES.get(name, []):
-                if sub in excluded:
-                    continue
                 sub_auto, _sub_source = resolve_rule_group_with_source(
                     item_path=f"/电视剧/{sub}/",
                     library_name=name,
