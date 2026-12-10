@@ -44,33 +44,64 @@
           </v-col>
         </v-row>
 
+        <div v-if="serverMode === 'manual'" class="mt-2">
+          <div class="text-subtitle-2 font-weight-bold mb-2">手动连接服务器</div>
+          <v-row dense>
+            <v-col cols="12" md="6">
+              <v-text-field
+                v-model="config.server_host"
+                label="服务器地址"
+                variant="outlined"
+                placeholder="http://192.168.1.10:8096"
+                hint="Emby 或 Jellyfin 的访问地址，必填"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="6">
+              <v-text-field
+                v-model="apikeyInput"
+                label="API Key"
+                variant="outlined"
+                type="password"
+                :hint="apikeySet ? '已设置，留空表示不改' : '未设置，手动连接时必填'"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="6">
+              <v-select
+                v-model="manualServerType"
+                :items="[{ title: 'Emby', value: 'emby' }, { title: 'Jellyfin', value: 'jellyfin' }]"
+                label="服务器类型"
+                variant="outlined"
+              />
+            </v-col>
+            <v-col cols="12" md="6">
+              <v-text-field
+                v-model="config.server_username"
+                label="用户名（可选）"
+                variant="outlined"
+                hint="取库用户名，一般留空"
+                persistent-hint
+              />
+            </v-col>
+          </v-row>
+        </div>
+
         <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">体检范围</div>
         <v-row dense>
-          <v-col cols="12" md="6">
-            <v-select
-              v-model="scopeMode"
-              :items="[
-                { title: '全部媒体库', value: 'all' },
-                { title: '自定义选择', value: 'custom' },
-              ]"
-              label="体检范围"
-              variant="outlined"
-              hint="默认体检全部未排除的媒体库"
-              persistent-hint
-            />
-          </v-col>
-          <v-col v-if="scopeMode === 'custom'" cols="12" md="6">
+          <v-col cols="12">
             <v-select
               v-model="config.libraries"
               :items="selectableLibraries"
               item-title="name"
               item-value="name"
-              label="选择媒体库（可多选）"
+              label="体检媒体库"
               variant="outlined"
               multiple
               chips
               closable-chips
-              hint="已排除的库不会出现在这里"
+              clearable
+              hint="直接勾选要体检的媒体库，留空表示体检全部未排除的媒体库；已排除的库不会出现在这里"
               persistent-hint
             />
           </v-col>
@@ -157,38 +188,6 @@
           <v-expansion-panel>
             <v-expansion-panel-title>高级设置</v-expansion-panel-title>
             <v-expansion-panel-text>
-              <div v-if="serverMode === 'manual'">
-                <div class="text-subtitle-2 font-weight-bold mb-2">手动连接服务器</div>
-                <v-row dense>
-                  <v-col cols="12" md="6">
-                    <v-text-field
-                      v-model="config.server_host"
-                      label="服务器地址"
-                      variant="outlined"
-                      placeholder="http://192.168.1.10:8096"
-                    />
-                  </v-col>
-                  <v-col cols="12" md="6">
-                    <v-text-field
-                      v-model="apikeyInput"
-                      label="API Key"
-                      variant="outlined"
-                      type="password"
-                      :hint="apikeySet ? '已设置，留空表示不改' : '未设置，手动连接时必填'"
-                      persistent-hint
-                    />
-                  </v-col>
-                  <v-col cols="12" md="6">
-                    <v-select
-                      v-model="manualServerType"
-                      :items="[{ title: 'Emby', value: 'emby' }, { title: 'Jellyfin', value: 'jellyfin' }]"
-                      label="服务器类型"
-                      variant="outlined"
-                    />
-                  </v-col>
-                </v-row>
-              </div>
-
               <div class="text-subtitle-2 font-weight-bold mt-2 mb-2">体检细节</div>
               <v-row dense>
                 <v-col cols="12" md="6">
@@ -317,6 +316,8 @@ const config = reactive({
   server_name: '',
   server_host: '',
   server_apikey: '',
+  server_username: '',
+  mediaserver: 'emby',
   libraries: [],
   libraries_exclude: [],
   library_rule_map: {},
@@ -332,7 +333,6 @@ const config = reactive({
 /** 服务器选择模式：自动 / 已连接服务器 / 手动填写。 */
 const serverMode = ref('auto')
 const linkedServer = ref('')
-const scopeMode = ref('all')
 const cronPreset = ref('none')
 const cronCustom = ref('')
 
@@ -375,6 +375,7 @@ function normalizeRuleMap(value) {
 function deriveModes() {
   const serverName = String(config.server_name || '').trim()
   const serverHost = String(config.server_host || '').trim()
+  manualServerType.value = String(config.mediaserver || 'emby')
   if (serverName) {
     serverMode.value = `linked:${serverName}`
     linkedServer.value = serverName
@@ -383,7 +384,6 @@ function deriveModes() {
   } else {
     serverMode.value = 'auto'
   }
-  scopeMode.value = (config.libraries || []).length ? 'custom' : 'all'
   const cron = String(config.cron || '').trim()
   if (!cron) cronPreset.value = 'none'
   else if (cron === '0 3 * * *') cronPreset.value = 'daily'
@@ -404,8 +404,15 @@ const serverModeOptions = computed(() => {
 })
 
 const serverHint = computed(() => {
+  if (serverMode.value.startsWith('linked:')) {
+    return `已选择服务器：${serverMode.value.slice(7)}`
+  }
+  if (serverMode.value === 'manual') {
+    const host = String(config.server_host || '').trim()
+    return host ? `手动连接：${host}` : '手动连接：请填写服务器地址与 API Key'
+  }
   if (servers.value.length === 1) return `已自动采用服务器：${servers.value[0]}`
-  if (servers.value.length > 1) return `已连接 ${servers.value.length} 台服务器，请选择一台`
+  if (servers.value.length > 1) return `已连接 ${servers.value.length} 台服务器，自动采用仅支持一台，请选择一台`
   return '未检测到已连接的媒体服务器，请手动连接'
 })
 
@@ -476,6 +483,10 @@ const canSave = computed(() => {
   if (cronValidationError.value) return false
   const max = Number(config.max_candidates)
   if (!Number.isInteger(max) || max < 1 || max > 50) return false
+  if (serverMode.value === 'manual') {
+    if (!String(config.server_host || '').trim()) return false
+    if (!apikeySet.value && !String(apikeyInput.value || '').trim()) return false
+  }
   return true
 })
 
@@ -584,6 +595,16 @@ function saveConfig() {
     error.value = '每个单元最多候选数需在 1-50 之间'
     return
   }
+  if (serverMode.value === 'manual') {
+    if (!String(config.server_host || '').trim()) {
+      error.value = '手动连接请填写服务器地址'
+      return
+    }
+    if (!apikeySet.value && !String(apikeyInput.value || '').trim()) {
+      error.value = '手动连接请填写 API Key'
+      return
+    }
+  }
   let cron = ''
   if (cronPreset.value === 'daily') cron = '0 3 * * *'
   else if (cronPreset.value === 'weekly') cron = '0 3 * * 0'
@@ -594,7 +615,9 @@ function saveConfig() {
     server_name: serverMode.value.startsWith('linked:') ? serverMode.value.slice(7) : '',
     server_host: serverMode.value === 'manual' ? String(config.server_host || '').trim() : '',
     server_apikey: serverMode.value === 'manual' ? apikeyInput.value : '',
-    libraries: scopeMode.value === 'custom' ? [...(config.libraries || [])] : [],
+    server_username: String(config.server_username || ''),
+    mediaserver: manualServerType.value,
+    libraries: [...(config.libraries || [])],
     libraries_exclude: [...(config.libraries_exclude || [])],
     library_rule_map: { ...(config.library_rule_map || {}) },
     specsub_keywords: String(config.specsub_keywords || ''),
