@@ -46,6 +46,18 @@
             </v-select>
           </v-col>
         </v-row>
+        <v-row dense>
+          <v-col cols="12" md="6">
+            <v-switch
+              v-model="config.run_after_save"
+              label="保存后立即执行一次体检"
+              color="primary"
+              inset
+              hint="保存配置后约 3 秒开始体检，执行一次后自动关闭"
+              persistent-hint
+            />
+          </v-col>
+        </v-row>
 
         <div class="text-subtitle-1 font-weight-bold mt-3 mb-1">体检范围</div>
         <v-row dense>
@@ -62,7 +74,7 @@
               chips
               closable-chips
               clearable
-              hint="直接勾选要体检的媒体库，只有选中的库参与洗版；不选则不体检"
+              hint="直接勾选要体检的媒体库，留空表示体检全部媒体库"
               persistent-hint
             />
           </v-col>
@@ -255,6 +267,7 @@ let applyingRemote = false
 const config = reactive({
   enabled: false,
   notify: true,
+  run_after_save: false,
   server_name: '',
   server_host: '',
   server_apikey: '',
@@ -401,7 +414,7 @@ const canSave = computed(() => {
 })
 
 /** 读取媒体库、已连接服务器、规则组、下载器与目录等元数据。 */
-async function loadMeta() {
+async function loadMeta(prefillScope = false) {
   loading.value = true
   loadError.value = ''
   try {
@@ -434,13 +447,10 @@ async function loadMeta() {
         }
       })
       deriveModes()
-      // 旧版不洗版列表迁移：未选库但有旧排除列表时，按“全部库减去排除”预填体检库，
-      // 保存后旧排除列表随之清空；之后空选即不体检，不再自动补全。
-      if (!(config.libraries || []).length && (config.libraries_exclude || []).length) {
-        const excluded = new Set(config.libraries_exclude)
-        config.libraries = libraries.value
-          .map(item => item.name)
-          .filter(name => name && !excluded.has(name))
+      // 留空默认全选：首次打开配置页时，未保存过体检范围则预填全部媒体库；
+      // 手动刷新不预填，避免打断正在编辑的选择。
+      if (prefillScope && !(config.libraries || []).length) {
+        config.libraries = libraries.value.map(item => item.name).filter(Boolean)
       }
       applyingRemote = false
     }
@@ -518,6 +528,7 @@ function saveConfig() {
   const payload = {
     enabled: !!config.enabled,
     notify: !!config.notify,
+    run_after_save: !!config.run_after_save,
     server_name: String(selectedServer.value || ''),
     server_host: '',
     server_apikey: '',
@@ -552,6 +563,6 @@ watch(selectedServer, () => {
 
 onMounted(() => {
   deriveModes()
-  loadMeta()
+  loadMeta(true)
 })
 </script>
