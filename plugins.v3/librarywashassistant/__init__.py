@@ -132,7 +132,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -1508,7 +1508,22 @@ class LibraryWashAssistant(_PluginBase):
             return []
 
     def _linked_servers(self) -> List[str]:
-        """读取 MoviePilot 已连接的媒体服务器名称。"""
+        """读取 MoviePilot 已配置的媒体服务器名称。
+
+        与媒体库通知插件保持一致，优先读已配置的服务器；读不到时回退到
+        正在运行的服务实例，保证配置页下拉框总有可选项。
+        """
+        try:
+            configs = MediaServerHelper().get_configs()
+            names = [
+                str(getattr(config, "name", "") or "")
+                for config in configs.values()
+            ]
+            names = [name for name in names if name]
+            if names:
+                return names
+        except Exception as err:  # noqa: BLE001 - 配置读取失败时回退到运行实例
+            logger.debug(f"媒体库洗版助手：读取已配置服务器失败：{err}")
         try:
             return list(MediaServerHelper().get_services().keys())
         except Exception as err:  # noqa: BLE001 - 未配置媒体服务器时返回空列表

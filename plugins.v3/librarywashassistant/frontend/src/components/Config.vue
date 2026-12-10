@@ -34,58 +34,16 @@
         <v-row dense class="mt-1">
           <v-col cols="12" md="6">
             <v-select
-              v-model="serverMode"
-              :items="serverModeOptions"
+              v-model="selectedServer"
+              :items="serverOptions"
               label="媒体服务器"
               variant="outlined"
-              hint="默认自动采用 MoviePilot 已连接的服务器"
+              :disabled="!servers.length"
+              hint="从 MoviePilot 已配置的服务器中选择"
               persistent-hint
             />
           </v-col>
         </v-row>
-
-        <div v-if="serverMode === 'manual'" class="mt-2">
-          <div class="text-subtitle-2 font-weight-bold mb-2">手动连接服务器</div>
-          <v-row dense>
-            <v-col cols="12" md="6">
-              <v-text-field
-                v-model="config.server_host"
-                label="服务器地址"
-                variant="outlined"
-                placeholder="http://192.168.1.10:8096"
-                hint="Emby 或 Jellyfin 的访问地址，必填"
-                persistent-hint
-              />
-            </v-col>
-            <v-col cols="12" md="6">
-              <v-text-field
-                v-model="apikeyInput"
-                label="API Key"
-                variant="outlined"
-                type="password"
-                :hint="apikeySet ? '已设置，留空表示不改' : '未设置，手动连接时必填'"
-                persistent-hint
-              />
-            </v-col>
-            <v-col cols="12" md="6">
-              <v-select
-                v-model="manualServerType"
-                :items="[{ title: 'Emby', value: 'emby' }, { title: 'Jellyfin', value: 'jellyfin' }]"
-                label="服务器类型"
-                variant="outlined"
-              />
-            </v-col>
-            <v-col cols="12" md="6">
-              <v-text-field
-                v-model="config.server_username"
-                label="用户名（可选）"
-                variant="outlined"
-                hint="取库用户名，一般留空"
-                persistent-hint
-              />
-            </v-col>
-          </v-row>
-        </div>
 
         <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">体检范围</div>
         <v-row dense>
@@ -303,9 +261,7 @@ const ruleGroups = ref([])
 const ruleRows = ref([])
 const downloaders = ref([])
 const directories = ref([])
-const apikeySet = ref(false)
-const apikeyInput = ref('')
-const manualServerType = ref('emby')
+const selectedServer = ref('')
 // 避免把接口回填的配置当成用户操作
 let applyingRemote = false
 
@@ -330,9 +286,7 @@ const config = reactive({
   ...(props.initialConfig || {}),
 })
 
-/** 服务器选择模式：自动 / 已连接服务器 / 手动填写。 */
-const serverMode = ref('auto')
-const linkedServer = ref('')
+/** 当前选中的媒体服务器：从 MoviePilot 已配置的服务器中单选。 */
 const cronPreset = ref('none')
 const cronCustom = ref('')
 
@@ -371,18 +325,15 @@ function normalizeRuleMap(value) {
   return result
 }
 
-/** 从已保存配置推导界面上的选择状态（服务器模式、范围、定时预设）。 */
+/** 从已保存配置推导界面上的选择状态（服务器、定时预设）。 */
 function deriveModes() {
   const serverName = String(config.server_name || '').trim()
-  const serverHost = String(config.server_host || '').trim()
-  manualServerType.value = String(config.mediaserver || 'emby')
   if (serverName) {
-    serverMode.value = `linked:${serverName}`
-    linkedServer.value = serverName
-  } else if (serverHost) {
-    serverMode.value = 'manual'
+    selectedServer.value = serverName
+  } else if (servers.value.length === 1) {
+    selectedServer.value = servers.value[0]
   } else {
-    serverMode.value = 'auto'
+    selectedServer.value = ''
   }
   const cron = String(config.cron || '').trim()
   if (!cron) cronPreset.value = 'none'
@@ -394,26 +345,14 @@ function deriveModes() {
   }
 }
 
-const serverModeOptions = computed(() => {
-  const options = [{ title: '自动采用（推荐）', value: 'auto' }]
-  servers.value.forEach(name => {
-    options.push({ title: `已连接：${name}`, value: `linked:${name}` })
-  })
-  options.push({ title: '手动填写连接参数', value: 'manual' })
-  return options
-})
+const serverOptions = computed(() =>
+  servers.value.map(name => ({ title: name, value: name })),
+)
 
 const serverHint = computed(() => {
-  if (serverMode.value.startsWith('linked:')) {
-    return `已选择服务器：${serverMode.value.slice(7)}`
-  }
-  if (serverMode.value === 'manual') {
-    const host = String(config.server_host || '').trim()
-    return host ? `手动连接：${host}` : '手动连接：请填写服务器地址与 API Key'
-  }
-  if (servers.value.length === 1) return `已自动采用服务器：${servers.value[0]}`
-  if (servers.value.length > 1) return `已连接 ${servers.value.length} 台服务器，自动采用仅支持一台，请选择一台`
-  return '未检测到已连接的媒体服务器，请手动连接'
+  if (selectedServer.value) return `当前服务器：${selectedServer.value}`
+  if (!servers.value.length) return '未检测到已连接的媒体服务器，请先在 MoviePilot 里连接媒体服务器'
+  return '请选择一台媒体服务器'
 })
 
 const ruleGroupOptions = computed(() => [
@@ -483,10 +422,7 @@ const canSave = computed(() => {
   if (cronValidationError.value) return false
   const max = Number(config.max_candidates)
   if (!Number.isInteger(max) || max < 1 || max > 50) return false
-  if (serverMode.value === 'manual') {
-    if (!String(config.server_host || '').trim()) return false
-    if (!apikeySet.value && !String(apikeyInput.value || '').trim()) return false
-  }
+  if (servers.value.length && !selectedServer.value) return false
   return true
 })
 
@@ -503,7 +439,6 @@ async function loadMeta() {
     downloaders.value = Array.isArray(data.downloaders) ? data.downloaders : []
     directories.value = Array.isArray(data.directories) ? data.directories : []
     cronError.value = data.cron_error || ''
-    apikeySet.value = !!data.server_apikey_set
     if (data.error) {
       loadError.value = `媒体库读取失败：${data.error}`
     }
@@ -536,9 +471,8 @@ async function loadMeta() {
 
 /** 按当前表单值预览媒体库；不写入配置，只在服务器选择变化或手动刷新时调用。 */
 async function loadLibraries() {
-  const serverName = serverMode.value.startsWith('linked:') ? serverMode.value.slice(7) : ''
-  const serverHost = serverMode.value === 'manual' ? String(config.server_host || '').trim() : ''
-  if (!serverName && !serverHost) {
+  const serverName = String(selectedServer.value || '').trim()
+  if (!serverName) {
     return
   }
   loading.value = true
@@ -546,10 +480,6 @@ async function loadLibraries() {
   try {
     const data = unwrap(await props.api.post(`plugin/${props.pluginId}/libraries`, {
       server_name: serverName,
-      mediaserver: manualServerType.value,
-      server_host: serverHost,
-      server_apikey: serverMode.value === 'manual' ? apikeyInput.value : '',
-      server_username: '',
     })) || {}
     libraries.value = Array.isArray(data.libraries) ? data.libraries : []
     if (data.error) {
@@ -579,7 +509,7 @@ function setRuleMapping(key, value) {
   config.library_rule_map = next
 }
 
-/** 仅保存新版白名单字段；API Key 只在用户输入了新值时才带上。 */
+/** 仅保存新版白名单字段。 */
 function saveConfig() {
   error.value = ''
   if (config.min_size_gb < 0) {
@@ -595,15 +525,9 @@ function saveConfig() {
     error.value = '每个单元最多候选数需在 1-50 之间'
     return
   }
-  if (serverMode.value === 'manual') {
-    if (!String(config.server_host || '').trim()) {
-      error.value = '手动连接请填写服务器地址'
-      return
-    }
-    if (!apikeySet.value && !String(apikeyInput.value || '').trim()) {
-      error.value = '手动连接请填写 API Key'
-      return
-    }
+  if (servers.value.length && !selectedServer.value) {
+    error.value = '请选择一台媒体服务器'
+    return
   }
   let cron = ''
   if (cronPreset.value === 'daily') cron = '0 3 * * *'
@@ -612,11 +536,11 @@ function saveConfig() {
   const payload = {
     enabled: !!config.enabled,
     notify: !!config.notify,
-    server_name: serverMode.value.startsWith('linked:') ? serverMode.value.slice(7) : '',
-    server_host: serverMode.value === 'manual' ? String(config.server_host || '').trim() : '',
-    server_apikey: serverMode.value === 'manual' ? apikeyInput.value : '',
+    server_name: String(selectedServer.value || ''),
+    server_host: '',
+    server_apikey: '',
     server_username: String(config.server_username || ''),
-    mediaserver: manualServerType.value,
+    mediaserver: String(config.mediaserver || 'emby'),
     libraries: [...(config.libraries || [])],
     libraries_exclude: [...(config.libraries_exclude || [])],
     library_rule_map: { ...(config.library_rule_map || {}) },
@@ -639,14 +563,9 @@ function notifyClose() {
   emit('close')
 }
 
-watch(serverMode, () => {
+watch(selectedServer, () => {
   if (applyingRemote) return
-  if (serverMode.value.startsWith('linked:')) {
-    linkedServer.value = serverMode.value.slice(7)
-    loadLibraries()
-  } else if (serverMode.value === 'manual') {
-    if (String(config.server_host || '').trim()) loadLibraries()
-  }
+  if (selectedServer.value) loadLibraries()
 })
 
 onMounted(() => {
