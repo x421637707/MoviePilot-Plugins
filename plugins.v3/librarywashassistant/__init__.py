@@ -33,7 +33,6 @@ except ImportError:  # noqa: BLE001 - 旧宿主未导出下载器助手时以下
 
 from .media_server import MediaServerClient, MediaServerError
 from .rule_map import (
-    DEFAULT_EXCLUDED_LIBRARIES,
     LIBRARY_SUB_RULES,
     is_excluded,
     normalize_library_rule_map,
@@ -112,7 +111,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "server_host": "",
     "server_apikey": "",
     "libraries": [],
-    "libraries_exclude": list(DEFAULT_EXCLUDED_LIBRARIES),
+    # 不洗版列表已废弃：体检范围改为唯一入口，只有选中的库参与洗版。
+    # 字段仍保留用于读取旧配置，旧排除列表在扫描条目时仍按路径兜底，
+    # 新保存一律写空列表。
+    "libraries_exclude": [],
     "library_rule_map": {},
     "specsub_keywords": "特效",
     "min_size_gb": 0,
@@ -132,7 +134,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -397,7 +399,6 @@ class LibraryWashAssistant(_PluginBase):
         except Exception as err:  # noqa: BLE001 - 服务器不可用时仍返回配置供页面展示
             error = str(err)
         rule_groups = self._rule_group_names()
-        excluded = set(_as_list(self._config.get("libraries_exclude")))
         return Response(
             success=True,
             message="",
@@ -407,7 +408,7 @@ class LibraryWashAssistant(_PluginBase):
                 servers=self._linked_servers(),
                 rule_groups=rule_groups,
                 rule_rows=self._rule_rows(
-                    [lib.model_dump() for lib in libraries], rule_groups, excluded
+                    [lib.model_dump() for lib in libraries], rule_groups
                 ),
                 downloaders=self._downloader_names(),
                 directories=self._directory_names(),
@@ -419,24 +420,20 @@ class LibraryWashAssistant(_PluginBase):
 
     def _rule_rows(
         self, libraries: List[Dict[str, Any]], rule_groups: List[str],
-        excluded: Optional[set] = None,
     ) -> List[Dict[str, Any]]:
         """生成自定义映射页面的行：每库一行，动漫番剧再按子路径拆三行。
 
         每行给出自动模式下会用的规则组，供页面在自定义模式下作参考。
         未来新建的媒体库（例如演唱会）出现在这里后同样可配。
-        已排除的库不出现在映射表里。
 
         :param libraries: 媒体库列表
         :param rule_groups: 宿主可用规则组名列表
-        :param excluded: 已排除的媒体库名集合
         :return: 含 key、label、library、sub、auto 的行列表
         """
         rows: List[Dict[str, Any]] = []
-        excluded = excluded or set()
         for library in libraries:
             name = str(library.get("name") or "").strip()
-            if not name or name in excluded:
+            if not name:
                 continue
             auto, _source = resolve_rule_group_with_source(
                 library_name=name, available_groups=rule_groups
@@ -1469,31 +1466,27 @@ class LibraryWashAssistant(_PluginBase):
         )
 
     def _resolve_libraries(self, client: MediaServerClient) -> List[Dict[str, Any]]:
-        """按多选配置筛选要体检的媒体库，排除列表优先于选择。
+        """按体检媒体库多选决定要体检的媒体库：只有选中的库参与洗版。
 
-        未选择时体检全部未排除的媒体库；已选的库里若有在排除列表中的，
-        会记一条警告并跳过。条目类型不再由配置决定，电影库与剧集库都会体检。
+        未选任何库时不体检任何库；旧配置里留空曾表示全部库，升级后首次
+        打开配置页时前端会按“全部库减去旧不洗版列表”预填一次，保存后
+        即以显式选择为准。条目类型不再由配置决定，电影库与剧集库都会体检。
 
         :param client: 媒体服务器只读客户端
         :return: 待体检的媒体库列表
         """
         all_libraries = client.libraries()
-        excluded = set(_as_list(self._config.get("libraries_exclude")))
-        usable = [lib for lib in all_libraries if lib["name"] not in excluded]
-        dropped = [lib["name"] for lib in all_libraries if lib["name"] in excluded]
-        if dropped:
-            logger.info(f"媒体库洗版助手：已排除媒体库 {'、'.join(dropped)}")
         wanted = _as_list(self._config.get("libraries"))
-        if wanted:
-            selected = [lib for lib in usable if lib["name"] in wanted or lib["id"] in wanted]
-            missing = [
-                name for name in wanted
-                if not any(lib["name"] == name or lib["id"] == name for lib in usable)
-            ]
-            if missing:
-                logger.warning(f"媒体库洗版助手：未找到媒体库 {'、'.join(missing)}")
-            return selected
-        return usable
+        if not wanted:
+            return []
+        selected = [lib for lib in all_libraries if lib["name"] in wanted or lib["id"] in wanted]
+        missing = [
+            name for name in wanted
+            if not any(lib["name"] == name or lib["id"] == name for lib in all_libraries)
+        ]
+        if missing:
+            logger.warning(f"媒体库洗版助手：未找到媒体库 {'、'.join(missing)}")
+        return selected
 
     def _rule_group_names(self) -> List[str]:
         """读取宿主过滤规则组名称，失败时返回空列表。"""
