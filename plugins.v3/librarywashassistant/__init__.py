@@ -34,7 +34,6 @@ except ImportError:  # noqa: BLE001 - 旧宿主未导出下载器助手时以下
 from .media_server import MediaServerClient, MediaServerError
 from .rule_map import (
     LIBRARY_SUB_RULES,
-    is_excluded,
     normalize_library_rule_map,
     resolve_rule_group_with_source,
 )
@@ -92,7 +91,6 @@ PUBLIC_CONFIG_KEYS = (
     "server_host",
     "server_apikey",
     "libraries",
-    "libraries_exclude",
     "library_rule_map",
     "specsub_keywords",
     "min_size_gb",
@@ -113,10 +111,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "server_host": "",
     "server_apikey": "",
     "libraries": [],
-    # 不洗版列表已废弃：体检范围改为唯一入口，只有选中的库参与洗版。
-    # 字段仍保留用于读取旧配置，旧排除列表在扫描条目时仍按路径兜底，
-    # 新保存一律写空列表。
-    "libraries_exclude": [],
+    # 体检范围是唯一入口：勾选哪些库就体检哪些库，不再另设不洗版列表。
     "library_rule_map": {},
     "specsub_keywords": "特效",
     "min_size_gb": 0,
@@ -136,7 +131,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.6"
+    plugin_version = "1.3.0"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -742,12 +737,10 @@ class LibraryWashAssistant(_PluginBase):
         if not report:
             return False
         snapshot = report.config_snapshot
-        if not snapshot.libraries and not snapshot.libraries_exclude and not snapshot.library_rule_map:
+        if not snapshot.libraries and not snapshot.library_rule_map:
             return False
         current = self._config
         if _as_list(current.get("libraries")) != list(snapshot.libraries):
-            return True
-        if _as_list(current.get("libraries_exclude")) != list(snapshot.libraries_exclude):
             return True
         if normalize_library_rule_map(current.get("library_rule_map")) != dict(snapshot.library_rule_map):
             return True
@@ -773,7 +766,6 @@ class LibraryWashAssistant(_PluginBase):
             libraries=[],
             config_snapshot=ConfigSnapshot(
                 libraries=_as_list(config.get("libraries")),
-                libraries_exclude=_as_list(config.get("libraries_exclude")),
                 library_rule_map=normalize_library_rule_map(config.get("library_rule_map")),
                 specsub_keywords=str(config.get("specsub_keywords") or ""),
                 cron=str(config.get("cron") or "").strip(),
@@ -791,7 +783,6 @@ class LibraryWashAssistant(_PluginBase):
         if not judge.available():
             errors.append(f"档位判定不可用：{judge.unavailable_reason() or '未启用 Rust 过滤加速'}")
         custom_map = normalize_library_rule_map(config.get("library_rule_map"))
-        excluded = _as_list(config.get("libraries_exclude"))
 
         keywords = find_specsub_keywords(str(config.get("specsub_keywords") or ""))
         min_size = _parse_float(config.get("min_size_gb"))
@@ -830,12 +821,6 @@ class LibraryWashAssistant(_PluginBase):
                     if str(raw.get("LocationType") or "").lower() == "virtual" or raw.get("IsMissing"):
                         # 显示缺失集等占位条目不代表库内有文件
                         continue
-                    if is_excluded(
-                        item_path=str(raw.get("Path") or ""),
-                        library_name=library["name"],
-                        excluded=excluded,
-                    ):
-                        continue
                     visited += 1
                     if visited > MAX_ITEMS:
                         errors.append(f"条目超过 {MAX_ITEMS} 个，本轮体检已截断")
@@ -843,12 +828,6 @@ class LibraryWashAssistant(_PluginBase):
                         break
                     spec = analyze_media_item(raw, keywords)
                     item_path = str(spec.get("path") or raw.get("Path") or "")
-                    if is_excluded(
-                        item_path=item_path,
-                        library_name=library["name"],
-                        excluded=excluded,
-                    ):
-                        continue
                     size_gb = float(spec.get("size_bytes") or 0) / 1024 ** 3
                     if min_size > 0 and 0 < size_gb < min_size:
                         continue
@@ -1585,7 +1564,6 @@ def _normalize_config(config: Dict[str, Any]) -> Dict[str, Any]:
         if normalized.get(key) is None:
             normalized[key] = default
     normalized["libraries"] = _as_list(normalized.get("libraries"))
-    normalized["libraries_exclude"] = _as_list(normalized.get("libraries_exclude"))
     normalized["cron"] = str(normalized.get("cron") or "").strip()
     normalized["library_rule_map"] = normalize_library_rule_map(
         normalized.get("library_rule_map")

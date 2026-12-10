@@ -17,67 +17,76 @@
           定时体检未生效：{{ cronError }}
         </v-alert>
 
-        <div class="text-subtitle-1 font-weight-bold mb-1">基本设置</div>
-        <v-row dense class="align-center">
-          <v-col cols="6" md="3">
-            <v-switch v-model="config.enabled" label="启用插件" color="primary" inset hide-details />
-          </v-col>
-          <v-col cols="6" md="3">
-            <v-switch v-model="config.notify" label="体检完成后通知" color="primary" inset hide-details />
-          </v-col>
-          <v-col cols="12" md="6">
-            <v-select
-              v-model="selectedServer"
-              :items="serverOptions"
-              label="媒体服务器"
-              variant="outlined"
-              density="compact"
-              :disabled="!servers.length"
-              :hint="servers.length ? '从 MoviePilot 已配置的服务器中选择' : '未检测到已连接的媒体服务器，请先在 MoviePilot 里连接媒体服务器'"
-              persistent-hint
-            >
-              <template #item="{ item, props }">
-                <v-list-item v-bind="props">
-                  <template #prepend>
-                    <v-checkbox-btn :model-value="selectedServer === item.value" readonly />
+        <v-card variant="tonal" class="mb-4">
+          <v-card-text>
+            <div class="d-flex align-center mb-3">
+              <v-icon color="primary" class="mr-2">mdi-cog-outline</v-icon>
+              <span class="text-subtitle-1 font-weight-bold">基本设置</span>
+            </div>
+            <v-row dense class="align-center">
+              <v-col cols="6" md="3">
+                <v-switch v-model="config.enabled" label="启用插件" color="primary" inset hide-details />
+              </v-col>
+              <v-col cols="6" md="3">
+                <v-switch v-model="config.notify" label="体检完成后通知" color="primary" inset hide-details />
+              </v-col>
+              <v-col cols="12" md="6">
+                <v-select
+                  v-model="selectedServer"
+                  :items="serverOptions"
+                  label="媒体服务器"
+                  variant="outlined"
+                  density="compact"
+                  :disabled="!servers.length"
+                  :hint="servers.length ? '从 MoviePilot 已配置的服务器中选择' : '未检测到已连接的媒体服务器，请先在 MoviePilot 里连接媒体服务器'"
+                  persistent-hint
+                >
+                  <template #item="{ item, props }">
+                    <v-list-item v-bind="props">
+                      <template #prepend>
+                        <v-checkbox-btn :model-value="selectedServer === item.value" readonly />
+                      </template>
+                    </v-list-item>
                   </template>
-                </v-list-item>
-              </template>
-            </v-select>
-          </v-col>
-        </v-row>
-        <v-row dense>
-          <v-col cols="12" md="6">
-            <v-switch
-              v-model="config.run_after_save"
-              label="保存后立即执行一次体检"
-              color="primary"
-              inset
-              hint="保存配置后约 3 秒开始体检，执行一次后自动关闭"
-              persistent-hint
-            />
-          </v-col>
-        </v-row>
+                </v-select>
+              </v-col>
+            </v-row>
+            <v-row dense class="align-center">
+              <v-col cols="12" md="6">
+                <v-switch
+                  v-model="config.run_after_save"
+                  label="保存后立即执行一次体检"
+                  color="primary"
+                  inset
+                  hint="保存配置后约 3 秒开始体检，执行一次后自动关闭"
+                  persistent-hint
+                />
+              </v-col>
+              <v-col cols="12" md="6">
+                <v-text-field
+                  v-model="config.cron"
+                  label="定时体检"
+                  variant="outlined"
+                  density="compact"
+                  placeholder="0 3 * * *"
+                  :error="!!cronValidationError"
+                  :error-messages="cronValidationError || ''"
+                  hint="标准五段 cron（分 时 日 月 周），留空表示不定时体检"
+                  persistent-hint
+                />
+              </v-col>
+            </v-row>
+          </v-card-text>
+        </v-card>
 
-        <v-row dense>
-          <v-col cols="12" md="6">
-            <v-text-field
-              v-model="config.cron"
-              label="定时体检"
-              variant="outlined"
-              density="compact"
-              placeholder="0 3 * * *"
-              :error="!!cronValidationError"
-              :error-messages="cronValidationError || ''"
-              hint="标准五段 cron（分 时 日 月 周），留空表示不定时体检"
-              persistent-hint
-            />
-          </v-col>
-        </v-row>
-
-        <div class="text-subtitle-1 font-weight-bold mt-3 mb-1">体检范围</div>
-        <v-row dense>
-          <v-col cols="12">
+        <v-card variant="tonal" class="mb-4">
+          <v-card-text>
+            <div class="d-flex align-center mb-3">
+              <v-icon color="primary" class="mr-2">mdi-check-box-multiple-outline</v-icon>
+              <span class="text-subtitle-1 font-weight-bold">体检范围</span>
+              <v-spacer />
+              <span class="text-caption text-medium-emphasis">{{ scopeSummary }}</span>
+            </div>
             <v-select
               v-model="config.libraries"
               :items="libraryOptions"
@@ -90,49 +99,76 @@
               chips
               closable-chips
               clearable
-              hint="直接勾选要体检的媒体库，留空表示体检全部媒体库"
+              :hint="scopeSummary"
               persistent-hint
-            />
-          </v-col>
-        </v-row>
+            >
+              <template #item="{ item, props }">
+                <v-list-item v-bind="props">
+                  <template #prepend>
+                    <v-icon>{{ item.raw.collection_type === 'tvshows' ? 'mdi-television' : 'mdi-movie' }}</v-icon>
+                  </template>
+                </v-list-item>
+              </template>
+            </v-select>
+          </v-card-text>
+        </v-card>
 
-        <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">规则对应</div>
-        <div class="text-caption text-medium-emphasis mb-2">
-          默认按文件路径与媒体库名自动对应规则组，只在例外时点选修改；清空即恢复自动。
-        </div>
-        <v-table density="compact" class="mt-1">
-          <thead>
-            <tr>
-              <th>媒体库 / 子路径</th>
-              <th>规则组</th>
-              <th>自动对应</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in ruleRows" :key="row.key">
-              <td>{{ row.label }}</td>
-              <td style="min-width: 220px">
-                <v-select
-                  :model-value="config.library_rule_map[row.key] || ''"
-                  :items="ruleGroupOptions"
-                  variant="outlined"
-                  density="compact"
-                  hide-details
-                  clearable
-                  @update:model-value="value => setRuleMapping(row.key, value)"
-                />
-              </td>
-              <td class="text-caption text-medium-emphasis">{{ row.auto ? `自动：${row.auto}` : '未匹配' }}</td>
-            </tr>
-          </tbody>
-        </v-table>
-        <v-alert v-if="!ruleRows.length" type="info" variant="tonal" density="compact" class="mt-2">
-          未读取到媒体库，请先确认媒体服务器或点击「刷新库与规则组」。
-        </v-alert>
+        <v-card variant="tonal" class="mb-4">
+          <v-card-text>
+            <div class="d-flex align-center mb-1">
+              <v-icon color="primary" class="mr-2">mdi-format-list-checks</v-icon>
+              <span class="text-subtitle-1 font-weight-bold">规则对应</span>
+            </div>
+            <div class="text-caption text-medium-emphasis mb-3">
+              只显示体检范围内的媒体库；默认按文件路径与媒体库名自动对应规则组，只在例外时点选修改，清空即恢复自动。
+            </div>
+            <v-table v-if="visibleRuleRows.length" density="compact" class="lwa-rule-table">
+              <thead>
+                <tr>
+                  <th>媒体库 / 子路径</th>
+                  <th style="width: 200px">规则组</th>
+                  <th style="width: 130px">自动对应</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in visibleRuleRows" :key="row.key">
+                  <td :class="{ 'pl-6': row.sub }">
+                    {{ row.label }}
+                    <v-chip v-if="row.sub" size="x-small" variant="tonal" class="ml-1">子路径</v-chip>
+                  </td>
+                  <td>
+                    <v-select
+                      :model-value="config.library_rule_map[row.key] || ''"
+                      :items="ruleGroupOptions"
+                      variant="outlined"
+                      density="compact"
+                      hide-details
+                      clearable
+                      @update:model-value="value => setRuleMapping(row.key, value)"
+                    />
+                  </td>
+                  <td>
+                    <v-chip v-if="row.auto" size="small" variant="tonal" color="primary">自动：{{ row.auto }}</v-chip>
+                    <span v-else class="text-caption text-medium-emphasis">未匹配</span>
+                  </td>
+                </tr>
+              </tbody>
+            </v-table>
+            <v-alert v-else-if="!ruleRows.length" type="info" variant="tonal" density="compact">
+              未读取到媒体库，请先确认媒体服务器或点击「刷新库与规则组」。
+            </v-alert>
+            <v-alert v-else type="info" variant="tonal" density="compact">
+              当前体检范围内没有可配规则的媒体库，请先勾选体检范围。
+            </v-alert>
+          </v-card-text>
+        </v-card>
 
-        <v-expansion-panels variant="accordion" class="mt-4">
+        <v-expansion-panels variant="accordion" class="mb-4">
           <v-expansion-panel>
-            <v-expansion-panel-title>高级设置</v-expansion-panel-title>
+            <v-expansion-panel-title>
+              <v-icon color="primary" class="mr-2">mdi-tune</v-icon>
+              高级设置
+            </v-expansion-panel-title>
             <v-expansion-panel-text>
               <v-row dense>
                 <v-col cols="12" md="6">
@@ -152,7 +188,7 @@
           </v-expansion-panel>
         </v-expansion-panels>
 
-        <v-alert type="info" variant="tonal" class="mt-4" density="compact">
+        <v-alert type="info" variant="tonal" density="compact">
           插件只负责体检与提交候选，下载完成后由 MoviePilot 自动整理入库，覆盖策略沿用宿主目录配置。
         </v-alert>
       </v-card-text>
@@ -201,7 +237,6 @@ const config = reactive({
   server_username: '',
   mediaserver: 'emby',
   libraries: [],
-  libraries_exclude: [],
   library_rule_map: {},
   specsub_keywords: '',
   min_size_gb: 0,
@@ -274,6 +309,49 @@ const libraryOptions = computed(() =>
   libraries.value.map(item => ({ name: item.name, id: item.id, collection_type: item.collection_type })),
 )
 
+/** 体检范围小结：已选几个库，留空表示全部。 */
+const scopeSummary = computed(() => {
+  const total = libraries.value.length
+  const selected = (config.libraries || []).length
+  if (!selected) return total ? `留空：体检全部 ${total} 个媒体库` : '留空：体检全部媒体库'
+  return total ? `已选 ${selected} 个媒体库（共 ${total} 个）` : `已选 ${selected} 个媒体库`
+})
+
+/** 有子路径行的媒体库名集合，例如动漫番剧。 */
+const parentLibrariesWithSubs = computed(() =>
+  new Set((ruleRows.value || []).filter(row => row.sub).map(row => row.library)),
+)
+
+/** 规则表只显示实际会体检的库：勾选哪些就显示哪些，留空表示全部；
+    有子路径行的库只显示子行，父行是兜底（取不到路径类别时默认规则），不在表里出现。 */
+const visibleRuleRows = computed(() => {
+  const rows = ruleRows.value || []
+  const parents = parentLibrariesWithSubs.value
+  const scope = (config.libraries || []).map(name => String(name))
+  const inScope = row => !scope.length || scope.includes(row.library)
+  return rows.filter(row => {
+    if (row.sub) return inScope(row)
+    if (parents.has(row.key)) return false
+    return inScope(row)
+  })
+})
+
+/** 删掉已保存映射里父行的键：父行一旦设值会覆盖整个库的子路径区分，
+    而兜底本身仍由后端库名默认映射承担。 */
+function dropParentRuleMappings() {
+  const parents = parentLibrariesWithSubs.value
+  if (!parents.size) return
+  const next = { ...(config.library_rule_map || {}) }
+  let changed = false
+  parents.forEach(key => {
+    if (key in next) {
+      delete next[key]
+      changed = true
+    }
+  })
+  if (changed) config.library_rule_map = next
+}
+
 /** 校验五段 cron，与后端 _validate_cron 的规则一致。 */
 function validateCron(text) {
   const value = String(text || '').trim()
@@ -328,7 +406,7 @@ async function loadMeta(prefillScope = false) {
       applyingRemote = true
       Object.keys(config).forEach(key => {
         if (incoming[key] !== undefined && incoming[key] !== null) {
-          if (key === 'libraries' || key === 'libraries_exclude') {
+          if (key === 'libraries') {
             config[key] = normalizeLibraries(incoming[key])
           } else if (key === 'library_rule_map') {
             config[key] = normalizeRuleMap(incoming[key])
@@ -340,6 +418,7 @@ async function loadMeta(prefillScope = false) {
           }
         }
       })
+      dropParentRuleMappings()
       deriveModes()
       // 留空默认全选：首次打开配置页时，未保存过体检范围则预填全部媒体库；
       // 手动刷新不预填，避免打断正在编辑的选择。
@@ -414,6 +493,9 @@ function saveConfig() {
   const cron = String(config.cron || '').trim()
   // 特效字幕关键词、忽略体积、下载器、保存目录已不在页面上展示，
   // 保存时把已存值原样回传，不重置为默认值。
+  // 父行映射键一律剔除，避免覆盖子路径区分。
+  const ruleMap = { ...(config.library_rule_map || {}) }
+  parentLibrariesWithSubs.value.forEach(key => delete ruleMap[key])
   const payload = {
     enabled: !!config.enabled,
     notify: !!config.notify,
@@ -424,8 +506,7 @@ function saveConfig() {
     server_username: String(config.server_username || ''),
     mediaserver: String(config.mediaserver || 'emby'),
     libraries: [...(config.libraries || [])],
-    libraries_exclude: [],
-    library_rule_map: { ...(config.library_rule_map || {}) },
+    library_rule_map: ruleMap,
     specsub_keywords: String(config.specsub_keywords || ''),
     min_size_gb: Number(config.min_size_gb) || 0,
     cron,

@@ -34,7 +34,6 @@ class ConfigSnapshot(BaseModel):
     """产生一份体检报告时的配置快照，用于判断报告是否已过期。"""
 
     libraries: List[str] = Field(default_factory=list, description="体检范围的媒体库选择")
-    libraries_exclude: List[str] = Field(default_factory=list, description="不洗版的媒体库")
     library_rule_map: Dict[str, str] = Field(default_factory=dict, description="自定义规则映射表")
     specsub_keywords: str = Field(default="", description="特效字幕关键词")
     cron: str = Field(default="", description="定时体检表达式")

@@ -34,10 +34,6 @@ LIBRARY_SUB_RULES: Dict[str, List[str]] = {
     "动漫番剧": ["日番", "国漫", "欧美漫"],
 }
 
-# 默认不洗版的媒体库或路径类别。泡泡专享在 Emby 里不是一个独立媒体库，
-# 因此排除判定同时看媒体库名和路径段，两种形式出现时都生效。
-DEFAULT_EXCLUDED_LIBRARIES: List[str] = ["少儿动画", "SGNB特效", "beAst兽", "FRDS电影", "泡泡专享"]
-
 # 规则组解析的来源标记，供体检报告说明某条目用了兜底规则。
 SOURCE_CUSTOM = "custom"
 SOURCE_PATH = "path"
@@ -71,23 +67,6 @@ def extract_path_category(path: str) -> str:
             if index + 1 < len(parts):
                 return parts[index + 1]
     return ""
-
-
-def extract_path_segments(path: str) -> List[str]:
-    """取文件路径的全部路径段，用于排除判定。
-
-    :param path: 媒体文件路径
-    :return: 路径段列表
-    """
-    text = (path or "").strip()
-    if not text:
-        return []
-    if "?" in text:
-        tail = text.split("?", 1)[1].strip()
-        if tail:
-            text = tail
-    text = text.split("#", 1)[0]
-    return [part for part in text.replace("\\", "/").split("/") if part]
 
 
 def normalize_library_rule_map(value: object) -> Dict[str, str]:
@@ -181,28 +160,3 @@ def resolve_rule_group(
         available_groups=available_groups,
     )
     return group
-
-
-def is_excluded(
-    item_path: str = "",
-    library_name: str = "",
-    excluded: Optional[List[str]] = None,
-) -> bool:
-    """判断媒体文件是否属于不洗版范围。
-
-    排除名同时匹配媒体库名、路径类别段与任意路径段，例如「泡泡专享」
-    无论以后以媒体库名还是路径目录出现，都会被排除。
-
-    :param item_path: 媒体文件路径
-    :param library_name: 所属媒体库名
-    :param excluded: 排除名列表
-    :return: 在排除范围内返回 True
-    """
-    names = [str(item).strip() for item in (excluded or []) if str(item).strip()]
-    if not names:
-        return False
-    excluded_set = set(names)
-    if (library_name or "").strip() in excluded_set:
-        return True
-    segments = extract_path_segments(item_path)
-    return any(segment in excluded_set for segment in segments)

@@ -61,14 +61,18 @@
           </template>
         </v-alert>
 
-        <div v-if="wash" class="d-flex flex-wrap ga-6 mb-3 text-body-2">
-          <span>可洗版 <strong class="text-h6">{{ wash.washable_count }}</strong> 部/季</span>
-          <span>已达标 <strong class="text-h6">{{ doneCount }}</strong></span>
-          <span>未判定 <strong class="text-h6">{{ wash.unknown }}</strong></span>
-          <span>已提交 <strong class="text-h6">{{ submittedCount }}</strong></span>
-          <span class="text-caption text-medium-emphasis align-self-center">
+        <div v-if="wash" class="mb-3">
+          <v-row dense>
+            <v-col v-for="stat in summaryStats" :key="stat.label" cols="6" sm="3">
+              <v-card variant="tonal" class="pa-3 text-center">
+                <div class="text-h6" :class="stat.color ? `text-${stat.color}` : ''">{{ stat.value }}</div>
+                <div class="text-caption text-medium-emphasis">{{ stat.label }}</div>
+              </v-card>
+            </v-col>
+          </v-row>
+          <div class="text-caption text-medium-emphasis mt-2">
             体检完成 {{ wash.scanned_at }} · 耗时 {{ wash.duration_seconds }} 秒
-          </span>
+          </div>
         </div>
 
         <v-alert v-if="!wash && !scanning" type="info" variant="tonal">
@@ -197,7 +201,7 @@
                   </td>
                 </tr>
                 <tr v-if="expandedUnits.has(unit.key)">
-                  <td colspan="7" class="bg-grey-lighten-5">
+                  <td colspan="7" class="bg-surface-variant">
                     <div class="py-2">
                       <div v-if="unit.kind === 'season'" class="mb-2">
                         <div class="text-subtitle-2 mb-1">各集明细</div>
@@ -489,6 +493,17 @@ const submittedCount = computed(() => {
   const seasons = (wash.value.seasons || []).filter(s => s.candidate_status === 'submitted').length
   const movies = (wash.value.items || []).filter(i => i.media_type === 'movie' && i.submitted).length
   return seasons + movies
+})
+
+/** 摘要数字卡片：可洗版 / 已达标 / 未判定 / 已提交。 */
+const summaryStats = computed(() => {
+  if (!wash.value) return []
+  return [
+    { label: '可洗版（部/季）', value: wash.value.washable_count, color: 'warning' },
+    { label: '已达标', value: doneCount.value, color: 'success' },
+    { label: '未判定', value: wash.value.unknown, color: '' },
+    { label: '已提交', value: submittedCount.value, color: 'primary' },
+  ]
 })
 
 const libraryFilterOptions = computed(() => {
