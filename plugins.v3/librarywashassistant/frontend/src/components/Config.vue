@@ -59,6 +59,22 @@
           </v-col>
         </v-row>
 
+        <v-row dense>
+          <v-col cols="12" md="6">
+            <v-text-field
+              v-model="config.cron"
+              label="定时体检"
+              variant="outlined"
+              density="compact"
+              placeholder="0 3 * * *"
+              :error="!!cronValidationError"
+              :error-messages="cronValidationError || ''"
+              hint="标准五段 cron（分 时 日 月 周），留空表示不定时体检"
+              persistent-hint
+            />
+          </v-col>
+        </v-row>
+
         <div class="text-subtitle-1 font-weight-bold mt-3 mb-1">体检范围</div>
         <v-row dense>
           <v-col cols="12">
@@ -114,56 +130,11 @@
           未读取到媒体库，请先确认媒体服务器或点击「刷新库与规则组」。
         </v-alert>
 
-        <div class="text-subtitle-1 font-weight-bold mt-4 mb-2">定时体检</div>
-        <v-row dense>
-          <v-col cols="12" md="6">
-            <v-select
-              v-model="cronPreset"
-              :items="cronPresetOptions"
-              label="定时体检"
-              variant="outlined"
-              hint="预设或自定义 cron（分 时 日 月 周）"
-              persistent-hint
-            />
-          </v-col>
-          <v-col v-if="cronPreset === 'custom'" cols="12" md="6">
-            <v-text-field
-              v-model="cronCustom"
-              label="自定义 Cron 表达式"
-              variant="outlined"
-              placeholder="0 3 * * *"
-              :error="!!cronValidationError"
-              :error-messages="cronValidationError || ''"
-              hint="标准五段 cron，留空表示不定时体检"
-              persistent-hint
-            />
-          </v-col>
-        </v-row>
-
         <v-expansion-panels variant="accordion" class="mt-4">
           <v-expansion-panel>
             <v-expansion-panel-title>高级设置</v-expansion-panel-title>
             <v-expansion-panel-text>
-              <div class="text-subtitle-2 font-weight-bold mt-2 mb-2">体检细节</div>
               <v-row dense>
-                <v-col cols="12" md="6">
-                  <v-text-field
-                    v-model="config.specsub_keywords"
-                    label="特效字幕关键词"
-                    variant="outlined"
-                    hint="逗号分隔，例如：特效,特效字幕"
-                  />
-                </v-col>
-                <v-col cols="12" md="6">
-                  <v-text-field
-                    v-model.number="config.min_size_gb"
-                    label="忽略小于该体积的文件（GB）"
-                    variant="outlined"
-                    type="number"
-                    min="0"
-                    hint="0 表示不限"
-                  />
-                </v-col>
                 <v-col cols="12" md="6">
                   <v-text-field
                     v-model.number="config.max_candidates"
@@ -172,49 +143,7 @@
                     type="number"
                     min="1"
                     max="50"
-                  />
-                </v-col>
-              </v-row>
-
-              <div class="text-subtitle-2 font-weight-bold mt-2 mb-2">下载</div>
-              <v-row dense>
-                <v-col cols="12" md="6">
-                  <v-select
-                    v-if="downloaders.length"
-                    v-model="config.downloader"
-                    :items="downloaderOptions"
-                    label="指定下载器（可选）"
-                    variant="outlined"
-                    hint="留空使用站点或默认下载器"
-                    persistent-hint
-                    clearable
-                  />
-                  <v-text-field
-                    v-else
-                    v-model="config.downloader"
-                    label="指定下载器（可选）"
-                    variant="outlined"
-                    hint="留空使用站点或默认下载器"
-                    persistent-hint
-                  />
-                </v-col>
-                <v-col cols="12" md="6">
-                  <v-select
-                    v-if="directories.length"
-                    v-model="config.save_path"
-                    :items="directoryOptions"
-                    label="指定保存目录（可选）"
-                    variant="outlined"
-                    hint="留空由 MoviePilot 按目录配置决定下载与整理路径"
-                    persistent-hint
-                    clearable
-                  />
-                  <v-text-field
-                    v-else
-                    v-model="config.save_path"
-                    label="指定保存目录（可选）"
-                    variant="outlined"
-                    hint="留空由 MoviePilot 按目录配置决定下载与整理路径"
+                    hint="每个电影 / 每一季最多展示这么多候选，档位由高到低排序"
                     persistent-hint
                   />
                 </v-col>
@@ -257,8 +186,6 @@ const libraries = ref([])
 const servers = ref([])
 const ruleGroups = ref([])
 const ruleRows = ref([])
-const downloaders = ref([])
-const directories = ref([])
 const selectedServer = ref('')
 // 避免把接口回填的配置当成用户操作
 let applyingRemote = false
@@ -286,8 +213,6 @@ const config = reactive({
 })
 
 /** 当前选中的媒体服务器：从 MoviePilot 已配置的服务器中单选。 */
-const cronPreset = ref('none')
-const cronCustom = ref('')
 
 /** 把接口返回的统一信封拆成业务数据，兼容宿主直接返回数据的情况。 */
 function unwrap(response) {
@@ -324,7 +249,7 @@ function normalizeRuleMap(value) {
   return result
 }
 
-/** 从已保存配置推导界面上的选择状态（服务器、定时预设）。 */
+/** 从已保存配置推导界面上的选择状态（服务器）。 */
 function deriveModes() {
   const serverName = String(config.server_name || '').trim()
   if (serverName) {
@@ -333,14 +258,6 @@ function deriveModes() {
     selectedServer.value = servers.value[0]
   } else {
     selectedServer.value = ''
-  }
-  const cron = String(config.cron || '').trim()
-  if (!cron) cronPreset.value = 'none'
-  else if (cron === '0 3 * * *') cronPreset.value = 'daily'
-  else if (cron === '0 3 * * 0') cronPreset.value = 'weekly'
-  else {
-    cronPreset.value = 'custom'
-    cronCustom.value = cron
   }
 }
 
@@ -356,23 +273,6 @@ const ruleGroupOptions = computed(() => [
 const libraryOptions = computed(() =>
   libraries.value.map(item => ({ name: item.name, id: item.id, collection_type: item.collection_type })),
 )
-
-const downloaderOptions = computed(() => [
-  { title: '（默认）', value: '' },
-  ...downloaders.value.map(name => ({ title: name, value: name })),
-])
-
-const directoryOptions = computed(() => [
-  { title: '（按目录配置自动决定）', value: '' },
-  ...directories.value.map(name => ({ title: name, value: name })),
-])
-
-const cronPresetOptions = [
-  { title: '不定时体检', value: 'none' },
-  { title: '每天凌晨 3 点', value: 'daily' },
-  { title: '每周日凌晨 3 点', value: 'weekly' },
-  { title: '自定义', value: 'custom' },
-]
 
 /** 校验五段 cron，与后端 _validate_cron 的规则一致。 */
 function validateCron(text) {
@@ -399,13 +299,9 @@ function validateCron(text) {
   return ''
 }
 
-const cronValidationError = computed(() => {
-  if (cronPreset.value !== 'custom') return ''
-  return validateCron(cronCustom.value)
-})
+const cronValidationError = computed(() => validateCron(config.cron))
 
 const canSave = computed(() => {
-  if (config.min_size_gb < 0) return false
   if (cronValidationError.value) return false
   const max = Number(config.max_candidates)
   if (!Number.isInteger(max) || max < 1 || max > 50) return false
@@ -423,8 +319,6 @@ async function loadMeta(prefillScope = false) {
     servers.value = Array.isArray(data.servers) ? data.servers : []
     ruleGroups.value = Array.isArray(data.rule_groups) ? data.rule_groups : []
     ruleRows.value = Array.isArray(data.rule_rows) ? data.rule_rows : []
-    downloaders.value = Array.isArray(data.downloaders) ? data.downloaders : []
-    directories.value = Array.isArray(data.directories) ? data.directories : []
     cronError.value = data.cron_error || ''
     if (data.error) {
       loadError.value = `媒体库读取失败：${data.error}`
@@ -504,10 +398,6 @@ function setRuleMapping(key, value) {
 /** 仅保存新版白名单字段。 */
 function saveConfig() {
   error.value = ''
-  if (config.min_size_gb < 0) {
-    error.value = '忽略体积不能为负数'
-    return
-  }
   if (cronValidationError.value) {
     error.value = cronValidationError.value
     return
@@ -521,10 +411,9 @@ function saveConfig() {
     error.value = '请选择一台媒体服务器'
     return
   }
-  let cron = ''
-  if (cronPreset.value === 'daily') cron = '0 3 * * *'
-  else if (cronPreset.value === 'weekly') cron = '0 3 * * 0'
-  else if (cronPreset.value === 'custom') cron = String(cronCustom.value || '').trim()
+  const cron = String(config.cron || '').trim()
+  // 特效字幕关键词、忽略体积、下载器、保存目录已不在页面上展示，
+  // 保存时把已存值原样回传，不重置为默认值。
   const payload = {
     enabled: !!config.enabled,
     notify: !!config.notify,
