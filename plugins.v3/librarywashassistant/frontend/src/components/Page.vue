@@ -8,6 +8,7 @@
         </v-chip>
         <v-spacer />
         <v-btn variant="text" prepend-icon="mdi-refresh" :loading="loading" @click="loadReport">刷新</v-btn>
+        <v-btn v-if="props.show_switch" variant="text" prepend-icon="mdi-cog-outline" @click="goSettings">插件设置</v-btn>
         <v-btn
           v-if="scanning"
           color="warning"
@@ -360,6 +361,8 @@ const props = defineProps({
   api: { type: Object, default: () => ({}) },
   pluginId: { type: String, default: '' },
   sourcePluginId: { type: String, default: '' },
+  // 宿主是否允许本页切换到插件设置（数据弹窗默认 true）
+  show_switch: { type: Boolean, default: true },
 })
 
 const emit = defineEmits(['action', 'switch', 'close'])
@@ -852,6 +855,11 @@ async function submitSelected() {
 /** 通知宿主关闭页面。 */
 function notifyClose() {
   emit('close')
+}
+
+function goSettings() {
+  // 宿主把 switch 事件接到插件设置弹窗：关掉数据页，打开设置页
+  emit('switch')
 }
 
 onMounted(loadReport)

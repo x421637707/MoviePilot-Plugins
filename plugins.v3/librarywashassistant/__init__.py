@@ -131,7 +131,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.5.1"
+    plugin_version = "1.5.2"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -512,10 +512,11 @@ class LibraryWashAssistant(_PluginBase):
             return Response(success=False, message="未找到对应的体检条目", data=None)
 
         groups: List[CandidateGroup] = []
-        searched: Dict[Tuple[str, str, int], CandidateGroup] = {}
+        searched: Dict[str, CandidateGroup] = {}
         judge = RuleJudge(RuleHelper().get_rule_groups())
         for unit in units:
-            key = (unit["tmdb_id"], unit["media_type"], unit["season"] if unit["media_type"] == "tv" else 0)
+            # 季的 tmdb_id 已留空（集的 TMDB 不能按剧搜），用单元键去重
+            key = str(unit.get("key") or "")
             if key in searched:
                 cached = searched[key]
                 groups.append(
@@ -541,7 +542,7 @@ class LibraryWashAssistant(_PluginBase):
     def _resolve_units(report: WashReport, unit_keys: List[str]) -> List[Dict[str, Any]]:
         """把请求里的单元键解析成候选搜索用的单元字典。
 
-        电影键是体检条目 ID，季键是 ``season:库名|TMDB或剧名|Sxx``。
+        电影键是体检条目 ID，季键是 ``season:库名|剧集标识|Sxx``。
         同一季的多个集键只保留季本身，搜索与提交都按季进行。
 
         :param report: 当前体检结果
@@ -576,7 +577,7 @@ class LibraryWashAssistant(_PluginBase):
                 # 兼容旧前端按集传 ID：同季的集只取其一，搜索与提交仍按季进行
                 continue
             if item.media_type == "tv":
-                season_key = _season_key(item.library, item.tmdb_id or _series_title(item.title), item.season)
+                season_key = _season_key(item.library, _season_identity(item), item.season)
                 season = seasons.get(season_key)
                 if season is None or season_key in seen:
                     continue
@@ -866,6 +867,8 @@ class LibraryWashAssistant(_PluginBase):
                             media_type=media_facts["media_type"],
                             season=media_facts["season"],
                             episode=media_facts["episode"],
+                            series_name=media_facts["series_name"],
+                            series_id=media_facts["series_id"],
                             rule_group=group_name,
                             spec=SpecSummary(**summary_from_spec(spec)),
                         )
@@ -990,7 +993,7 @@ class LibraryWashAssistant(_PluginBase):
         for item in items:
             if item.media_type != "tv" or not item.season:
                 continue
-            key = (item.library, item.tmdb_id or _series_title(item.title), item.season)
+            key = (item.library, _season_identity(item), item.season)
             seasons.setdefault(key, []).append(item)
         extra = 0
         for members in seasons.values():
@@ -1033,13 +1036,13 @@ class LibraryWashAssistant(_PluginBase):
         for item in items:
             if item.media_type != "tv" or not item.season:
                 continue
-            key = (item.library, item.tmdb_id or _series_title(item.title), item.season)
+            key = (item.library, _season_identity(item), item.season)
             seasons.setdefault(key, []).append(item)
         result: List[WashSeason] = []
         for (library, identity, season_no), members in seasons.items():
             members.sort(key=lambda member: member.episode)
             first = members[0]
-            title = _series_title(first.title)
+            title = (first.series_name or "").strip() or _series_title(first.title)
             below_top = sum(
                 1 for member in members
                 if member.status == "matched" and member.level < member.max_level
@@ -1057,7 +1060,8 @@ class LibraryWashAssistant(_PluginBase):
             result.append(WashSeason(
                 key=_season_key(library, identity, season_no),
                 library=library,
-                tmdb_id=first.tmdb_id,
+                # 集的 TMDB 是单集标识，不能按剧搜候选，留空让候选搜索走剧名标题搜索
+                tmdb_id="",
                 title=title,
                 year=first.year,
                 season=season_no,
@@ -1623,6 +1627,19 @@ def _season_key(library: str, identity: str, season: int) -> str:
     return f"season:{library}|{identity}|S{int(season):02d}"
 
 
+def _season_identity(item: WashItem) -> str:
+    """取一集所属剧集的聚合标识：优先媒体服务器剧集 ID，其次剧名。
+
+    集的 TMDB 是单集标识、集标题是单集标题，都不能用来聚合：用它们
+    会把每集各算成一季。旧报告里的条目没有剧集字段时才退回集标题。
+    """
+    return (
+        (item.series_id or "").strip()
+        or (item.series_name or "").strip()
+        or _series_title(item.title)
+    )
+
+
 def _is_washable_item(item: WashItem) -> bool:
     """判断单个条目是否可洗版：只看是否满足规则组的档位需求，即已判定且低于最高档。
 
@@ -1708,7 +1725,7 @@ def _media_identity(raw: Dict[str, Any]) -> Dict[str, Any]:
     """从媒体服务器条目提取 TMDB 身份与季集信息。
 
     :param raw: 媒体服务器条目
-    :return: 含 tmdb_id、media_type、season、episode 的字典
+    :return: 含 tmdb_id、media_type、season、episode、series_name、series_id 的字典
     """
     provider_ids = raw.get("ProviderIds") or {}
     tmdb_id = str(provider_ids.get("Tmdb") or provider_ids.get("TMDB") or "").strip()
@@ -1721,6 +1738,8 @@ def _media_identity(raw: Dict[str, Any]) -> Dict[str, Any]:
         "media_type": "tv" if is_episode else "movie",
         "season": _safe_int(season),
         "episode": _safe_int(episode),
+        "series_name": str(raw.get("SeriesName") or "").strip(),
+        "series_id": str(raw.get("SeriesId") or "").strip(),
     }
 
 

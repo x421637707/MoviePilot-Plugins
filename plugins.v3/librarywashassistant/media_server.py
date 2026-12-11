@@ -29,7 +29,7 @@ class MediaServerClient:
     PAGE_SIZE = 200
 
     # 需要 Emby / Jellyfin 返回的条目字段
-    ITEM_FIELDS = "Path,ProviderIds,MediaSources,MediaStreams,ProductionYear,PremiereDate,RunTimeTicks"
+    ITEM_FIELDS = "Path,ProviderIds,MediaSources,MediaStreams,ProductionYear,PremiereDate,RunTimeTicks,SeriesName,SeriesId"
 
     def __init__(self, host: str, apikey: str, username: str = "", server_type: str = "emby") -> None:
         """保存连接参数并初始化会话。"""

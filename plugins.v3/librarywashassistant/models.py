@@ -83,6 +83,8 @@ class WashItem(BaseModel):
     media_type: str = Field(default="movie", description="媒体类型：movie 或 tv")
     season: int = Field(default=0, description="季号，剧集条目使用")
     episode: int = Field(default=0, description="集号，剧集条目使用")
+    series_name: str = Field(default="", description="剧名，剧集条目使用，取自媒体服务器 SeriesName")
+    series_id: str = Field(default="", description="剧集在媒体服务器的条目 ID，取自 SeriesId，用于按季聚合")
     rule_group: str = Field(default="", description="本条目实际使用的过滤规则组")
     season_wash: bool = Field(default=False, description="是否因同季整季洗版而纳入")
     wash_reason: str = Field(default="", description="纳入洗版的原因，整季洗版时说明同季情况")
@@ -94,7 +96,7 @@ class WashItem(BaseModel):
 class WashSeason(BaseModel):
     """一季剧集的聚合体检结果：报告主视图按季一行，集级明细保留在 episodes 里。"""
 
-    key: str = Field(description="季的稳定键，格式 season:库名|TMDB或剧名|Sxx")
+    key: str = Field(description="季的稳定键，格式 season:库名|剧集标识|Sxx，剧集标识优先用媒体服务器剧集 ID")
     library: str = Field(default="", description="所属媒体库")
     tmdb_id: str = Field(default="", description="TMDB 标识，用于按 ID 搜索洗版资源")
     title: str = Field(default="", description="剧名")
@@ -187,7 +189,7 @@ class LibraryListView(BaseModel):
 
 
 class CandidateRequest(BaseModel):
-    """候选搜索请求：item_ids 接受电影条目 ID 或季键（season:库名|TMDB或剧名|Sxx）。"""
+    """候选搜索请求：item_ids 接受电影条目 ID 或季键（season:库名|剧集标识|Sxx）。"""
 
     item_ids: List[str] = Field(default_factory=list, description="需要搜索候选的展示单元键")
 
