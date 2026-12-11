@@ -1,4 +1,4 @@
-# 本地魔改版 v2.5：新增「H&R 达标删种及文件」——带 H&R 标签的任务做种满配置时长后，删除种子及文件
+# 本地魔改版 v2.6：新增「H&R 做种限速」——带 H&R 标签且已是做种状态的任务，上传限速到配置值
 import re
 import threading
 import time
@@ -23,11 +23,11 @@ class TorrentRemover(_PluginBase):
     # 插件名称
     plugin_name = "自动删种（X魔改版）"
     # 插件描述
-    plugin_desc = "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删；H&R 任务做种达标后删除种子及文件）。"
+    plugin_desc = "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删；H&R 任务做种达标后删除种子及文件；H&R 做种任务上传限速）。"
     # 插件图标
     plugin_icon = "delete.jpg"
     # 插件版本
-    plugin_version = "2.5"
+    plugin_version = "2.6"
     # 插件作者
     plugin_author = "jxxghp"
     # 作者主页
@@ -59,6 +59,7 @@ class TorrentRemover(_PluginBase):
     _exclude_labels = None
     _hr_time = None
     _hr_label = "H&R"
+    _hr_upload_limit = None
     _pathkeywords = None
     _trackerkeywords = None
     _errorkeywords = None
@@ -85,6 +86,7 @@ class TorrentRemover(_PluginBase):
             self._exclude_labels = config.get("exclude_labels") or ""
             self._hr_time = config.get("hr_time") or ""
             self._hr_label = (config.get("hr_label") or "H&R").strip() or "H&R"
+            self._hr_upload_limit = config.get("hr_upload_limit") or ""
             self._pathkeywords = config.get("pathkeywords") or ""
             self._trackerkeywords = config.get("trackerkeywords") or ""
             self._errorkeywords = config.get("errorkeywords") or ""
@@ -122,6 +124,7 @@ class TorrentRemover(_PluginBase):
                     "exclude_labels": self._exclude_labels,
                     "hr_time": self._hr_time,
                     "hr_label": self._hr_label,
+                    "hr_upload_limit": self._hr_upload_limit,
                     "pathkeywords": self._pathkeywords,
                     "trackerkeywords": self._trackerkeywords,
                     "errorkeywords": self._errorkeywords,
@@ -422,6 +425,24 @@ class TorrentRemover(_PluginBase):
                                     {
                                         'component': 'VTextField',
                                         'props': {
+                                            'model': 'hr_upload_limit',
+                                            'label': 'H&R 上传限速（KB/s）',
+                                            'placeholder': '例如100，留空不限速',
+                                            'hint': '带 H&R 标签且已是做种状态的任务，上传限速到该值',
+                                            'persistent-hint': True
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 6
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VTextField',
+                                        'props': {
                                             'model': 'pathkeywords',
                                             'label': '保存路径关键词',
                                             'placeholder': '支持正式表达式'
@@ -646,6 +667,7 @@ class TorrentRemover(_PluginBase):
             "exclude_labels": "",
             "hr_time": "",
             "hr_label": "H&R",
+            "hr_upload_limit": "100",
             "pathkeywords": "",
             "trackerkeywords": "",
             "errorkeywords": "",
@@ -723,6 +745,14 @@ class TorrentRemover(_PluginBase):
                     logger.info(f"自动删种任务 获取符合处理条件种子数 {len(torrents)}")
                     # 下载器
                     downlader_obj = self.__get_downloader(downloader)
+                    # H&R 限速：带 H&R 标签且已是做种状态的任务，上传限速（本轮待删的不处理）
+                    message_text = ""
+                    hr_limit = self.__hr_upload_limit_kbps()
+                    limited_count = 0
+                    if hr_limit:
+                        limited_count = self.limit_hr_upload_speed(
+                            downloader, skip_ids={t.get("id") for t in torrents}
+                        )
                     if self._action == "pause":
                         message_text = f"{downloader.title()} 共暂停{len(torrents)}个种子"
                         for torrent in torrents:
@@ -769,7 +799,10 @@ class TorrentRemover(_PluginBase):
                             message_text = f"{message_text}\n{text_item}"
                     else:
                         continue
-                    if torrents and message_text and self._notify:
+                    if limited_count:
+                        limit_note = f"H&R 限速：已将{limited_count}个做种中的 H&R 任务上传限制为{hr_limit} KB/s"
+                        message_text = f"{message_text}\n{limit_note}" if message_text else limit_note
+                    if (torrents or limited_count) and message_text and self._notify:
                         self.post_message(
                             mtype=NotificationType.SiteMessage,
                             title=f"【自动删种任务完成】",
@@ -871,6 +904,107 @@ class TorrentRemover(_PluginBase):
             "size": torrent.total_size,
             "delete_file": True
         }
+
+    def __hr_upload_limit_kbps(self) -> Optional[int]:
+        """
+        解析 H&R 上传限速（KB/s）；未配置或格式错误时返回 None 表示不限速。
+        """
+        if self._hr_upload_limit is None or str(self._hr_upload_limit).strip() == "":
+            return None
+        try:
+            limit = int(float(str(self._hr_upload_limit).strip()))
+        except (TypeError, ValueError):
+            logger.warning(f"[TorrentRemover] H&R 上传限速格式错误：{self._hr_upload_limit}，已忽略")
+            return None
+        if limit <= 0:
+            return None
+        return limit
+
+    @staticmethod
+    def __is_seeding(torrent: Any, downloader_type: str) -> bool:
+        """
+        检查任务是否已是做种状态：TR 看 status 为 6（seeding），QB 看 state 为 uploading/stalledUP。
+        """
+        if downloader_type == "qbittorrent":
+            return str(getattr(torrent, "state", "") or "") in ("uploading", "stalledUP")
+        status = getattr(torrent, "status", None)
+        return status in (6, "6", "seeding")
+
+    @staticmethod
+    def __current_upload_limit_kbps(torrent: Any, downloader_type: str) -> Optional[int]:
+        """
+        读取任务当前已生效的上传限速（KB/s）；未限速返回 None。
+        """
+        if downloader_type == "qbittorrent":
+            up_limit = getattr(torrent, "up_limit", 0) or 0
+            if up_limit > 0:
+                return int(up_limit) // 1024
+            return None
+        limited = getattr(torrent, "uploadLimited", None)
+        if limited is None:
+            limited = getattr(torrent, "upload_limited", None)
+        if not limited:
+            return None
+        limit = getattr(torrent, "uploadLimit", None)
+        if limit is None:
+            limit = getattr(torrent, "upload_limit", None)
+        if limit is None:
+            return None
+        return int(limit)
+
+    @staticmethod
+    def __set_upload_limit(downloader_obj: Any, downloader_type: str, torrent_id: str, limit_kbps: int):
+        """
+        给单个任务设置上传限速：TR 用 change_torrent，QB 用 torrents_set_upload_limit。
+        """
+        if downloader_type == "qbittorrent":
+            downloader_obj.qbc.torrents_set_upload_limit(torrent_hashes=torrent_id,
+                                                         limit=limit_kbps * 1024)
+        else:
+            downloader_obj.trc.change_torrent(ids=torrent_id,
+                                              uploadLimit=limit_kbps,
+                                              uploadLimited=True)
+
+    def limit_hr_upload_speed(self, downloader: str, skip_ids: Optional[set] = None) -> int:
+        """
+        给带 H&R 标签且已是做种状态的任务设置上传限速；已限到目标值的不重复设置。
+        返回本次新限速的任务数。
+        """
+        limit = self.__hr_upload_limit_kbps()
+        if limit is None or not self._hr_label:
+            return 0
+        downloader_obj = self.__get_downloader(downloader)
+        downloader_config = self.__get_downloader_config(downloader)
+        if self._labels:
+            tags = self._labels.split(',')
+        else:
+            tags = []
+        if self._mponly:
+            tags.append(settings.TORRENT_TAG)
+        torrents, error_flag = downloader_obj.get_torrents(tags=tags or None)
+        if error_flag or not torrents:
+            return 0
+        skip_ids = skip_ids or set()
+        is_qb = downloader_config.type == "qbittorrent"
+        count = 0
+        for torrent in torrents:
+            try:
+                torrent_id = torrent.hash if is_qb else torrent.hashString
+                if torrent_id in skip_ids:
+                    continue
+                torrent_labels = torrent.get("tags") if is_qb else getattr(torrent, "labels", None)
+                if not self.__has_hr_label(torrent_labels, self._hr_label):
+                    continue
+                if not self.__is_seeding(torrent, downloader_config.type):
+                    continue
+                if self.__current_upload_limit_kbps(torrent, downloader_config.type) == limit:
+                    continue
+                self.__set_upload_limit(downloader_obj, downloader_config.type, torrent_id, limit)
+                logger.info(f"[TorrentRemover] H&R 限速：{torrent.name} 上传限制为{limit} KB/s")
+                count += 1
+            except Exception as e:
+                logger.warning(f"[TorrentRemover] H&R 限速失败：{getattr(torrent, 'name', '')}，{str(e)}")
+        return count
 
     def __get_qb_torrent(self, torrent: Any) -> Optional[dict]:
         """
