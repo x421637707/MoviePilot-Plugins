@@ -180,12 +180,19 @@ def _audio_label(audio: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _audio_languages(streams: Iterable[Dict[str, Any]]) -> set:
-    """提取全部音频流的语言标记，归一化为 chi / yue / eng / jpn / kor 等。"""
+    """提取全部音频流的语言标记，归一化为 chi / yue / eng / jpn / kor 等。
+
+    Emby 对未标注语言的音轨常填 und（未定义）或 def（默认），这类占位
+    标记按未知处理，不计入语言集合。
+    """
+    placeholders = {"und", "def", "mis", "mul", "zxx"}
     found = set()
     for stream in streams:
         if str(stream.get("Type") or "") != "Audio":
             continue
         language = str(stream.get("Language") or "").strip().lower()
+        if language in placeholders:
+            language = ""
         if language in ("chi", "zho", "zh", "zh-cn", "zh-sg", "zh-hans", "chs", "cmn", "chinese"):
             found.add("chi")
         elif language in ("yue", "zh-tw", "zh-hk", "zh-hant", "cht"):
@@ -342,19 +349,17 @@ def analyze_media_item(item: Dict[str, Any], specsub_keywords: List[str]) -> Dic
     # cnsub_source 说明中字结论的来源：stream 字幕流 / audio 音轨豁免 /
     # library 国产库兜底 / none 未确认有中字。
     audio_langs = _audio_languages(streams)
-    has_subtitle_stream = any(
-        str(stream.get("Type") or "") == "Subtitle" for stream in streams
-    )
     cnsub_source = "stream"
     if not spec["cnsub"]:
         if "chi" in audio_langs or "yue" in audio_langs:
             spec["cnsub"] = True
             cnsub_source = "audio"
         elif (
-            not has_subtitle_stream
-            and not audio_langs
+            not audio_langs
             and extract_path_category(path) in DOMESTIC_CATEGORIES
         ):
+            # 国产内容本身就是中文对白：Emby 常把音轨语言标成 und，
+            # 字幕流也可能只有外语一条，这时仍按有中字处理。
             spec["cnsub"] = True
             cnsub_source = "library"
         else:
