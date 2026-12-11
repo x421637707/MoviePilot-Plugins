@@ -110,6 +110,17 @@
               variant="tonal"
               color="primary"
               prepend-icon="mdi-magnify"
+              :disabled="!selectedUnits.length || searchingAll"
+              :loading="searchingAll"
+              @click="searchSelected"
+            >
+              为已选找候选
+            </v-btn>
+            <v-btn
+              size="small"
+              variant="tonal"
+              color="primary"
+              prepend-icon="mdi-magnify"
               :disabled="!washableUnits.length || searchingAll"
               :loading="searchingAll"
               @click="searchAll"
@@ -148,7 +159,7 @@
                       v-model="selectedUnits"
                       :value="unit.key"
                       density="compact"
-                      :disabled="!chosenCandidate[unit.key] || unit.submitted"
+                      :disabled="unit.submitted"
                     />
                   </td>
                   <td>
@@ -715,6 +726,24 @@ async function searchCandidates(unitKeys) {
       next.delete(key)
       searchingUnits.value = next
     })
+  }
+}
+
+/** 为已勾选的单元逐个找候选；找到可升级候选后自动挑第一个，提交数随之更新。 */
+async function searchSelected() {
+  const keys = selectedUnits.value.filter(key => {
+    const unit = findUnit(key)
+    return unit && !unit.submitted
+  })
+  if (!keys.length) return
+  searchingAll.value = true
+  try {
+    for (const key of keys) {
+      await searchCandidates([key])
+    }
+    toast?.success?.('已选候选搜索完成')
+  } finally {
+    searchingAll.value = false
   }
 }
 
