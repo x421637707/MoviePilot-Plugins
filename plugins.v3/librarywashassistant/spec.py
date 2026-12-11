@@ -23,6 +23,9 @@ CN_AUDIO_TAGS = {
 # 原产中文内容分类：这类内容本身就是中文对白，硬字幕是常态。
 # Emby 报不出字幕流时，按有中字处理（见 analyze_media_item）。
 DOMESTIC_CATEGORIES = {"国产剧", "华语电影", "国漫", "综艺"}
+# 原产中文的媒体库：库名本身就能说明内容是中文对白，路径格式不可靠时
+# 用库名兜底（动漫番剧是混合库，不能整库算国产，只按路径类别判断）。
+DOMESTIC_LIBRARIES = {"国产剧集", "华语电影", "综艺节目"}
 # 繁体字幕标记
 CHT_LANGUAGE_TAGS = {"zh-tw", "zh-hk", "zh-hant", "cht", "繁体", "繁體", "繁中", "繁体中文"}
 # 简体字幕标记
@@ -311,11 +314,13 @@ def build_match_text(spec: Dict[str, Any]) -> str:
     return " ".join(dict.fromkeys(part for part in parts if part))
 
 
-def analyze_media_item(item: Dict[str, Any], specsub_keywords: List[str]) -> Dict[str, Any]:
+def analyze_media_item(item: Dict[str, Any], specsub_keywords: List[str],
+                       library_name: str = "") -> Dict[str, Any]:
     """解析单个媒体服务器条目的规格信息。
 
     :param item: 媒体服务器条目（含 MediaSources）
     :param specsub_keywords: 特效字幕标题关键词列表
+    :param library_name: 所属媒体库名，用于国产库兜底（路径格式不可靠时）
     :return: 规格字典，含用于规则匹配的 match_text
     """
     sources = item.get("MediaSources") or []
@@ -356,10 +361,14 @@ def analyze_media_item(item: Dict[str, Any], specsub_keywords: List[str]) -> Dic
             cnsub_source = "audio"
         elif (
             not audio_langs
-            and extract_path_category(path) in DOMESTIC_CATEGORIES
+            and (
+                extract_path_category(path) in DOMESTIC_CATEGORIES
+                or (library_name or "").strip() in DOMESTIC_LIBRARIES
+            )
         ):
             # 国产内容本身就是中文对白：Emby 常把音轨语言标成 und，
-            # 字幕流也可能只有外语一条，这时仍按有中字处理。
+            # 字幕流也可能只有外语一条，这时仍按有中字处理。路径格式
+            # 不可靠时用库名判断（国产剧集 / 华语电影 / 综艺节目）。
             spec["cnsub"] = True
             cnsub_source = "library"
         else:

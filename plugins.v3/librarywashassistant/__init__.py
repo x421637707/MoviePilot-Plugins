@@ -131,7 +131,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -827,7 +827,7 @@ class LibraryWashAssistant(_PluginBase):
                         errors.append(f"条目超过 {MAX_ITEMS} 个，本轮体检已截断")
                         truncated = True
                         break
-                    spec = analyze_media_item(raw, keywords)
+                    spec = analyze_media_item(raw, keywords, library["name"])
                     item_path = str(spec.get("path") or raw.get("Path") or "")
                     size_gb = float(spec.get("size_bytes") or 0) / 1024 ** 3
                     if min_size > 0 and 0 < size_gb < min_size:
