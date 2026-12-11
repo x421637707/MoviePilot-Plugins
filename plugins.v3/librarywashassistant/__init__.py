@@ -131,7 +131,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -802,6 +802,7 @@ class LibraryWashAssistant(_PluginBase):
         truncated = False
         cancelled = False
         unfinished_libraries: List[str] = []
+        completed_libraries: List[str] = []
         for index, library in enumerate(libraries):
             if self._scan_cancelled():
                 cancelled = True
@@ -876,14 +877,17 @@ class LibraryWashAssistant(_PluginBase):
                         )
                 if truncated or cancelled:
                     break
+            if not truncated and not cancelled:
+                completed_libraries.append(library["name"])
             if truncated or cancelled:
                 break
 
         items.sort(key=_sort_key)
-        report.season_wash_count = self._apply_season_grouping(items)
-        report.seasons = self._build_seasons(items)
+        report.season_wash_count = self._apply_season_grouping(items, completed_libraries)
+        report.seasons = self._build_seasons(items, completed_libraries)
         report.items = items
         report.total = len(items)
+        report.truncated = truncated
         report.rule_groups = used_groups
         report.rule_group = used_groups[0] if len(used_groups) == 1 else ""
         report.max_levels = max_levels
@@ -971,12 +975,15 @@ class LibraryWashAssistant(_PluginBase):
         return "Movie"
 
     @staticmethod
-    def _apply_season_grouping(items: List[WashItem]) -> int:
-        """剧集按季整季洗版：同季任一集低于最高档或无特效字幕，整季纳入。
+    def _apply_season_grouping(items: List[WashItem], complete_libraries=None) -> int:
+        """剧集按季整季洗版：同季任一集低于最高档、无特效字幕或缺集，整季纳入。
 
         :param items: 体检条目列表，原地标记 season_wash 与 wash_reason
+        :param complete_libraries: 已完整扫描的库名集合，未给或不在其中的库
+            不算缺集（避免截断后按残缺集号误判）
         :return: 因整季洗版而额外纳入的条目数（本身已低于最高档的不重复计）
         """
+        complete = set(complete_libraries or [])
         seasons: Dict[Tuple[str, str, int], List[WashItem]] = {}
         for item in items:
             if item.media_type != "tv" or not item.season:
@@ -985,33 +992,41 @@ class LibraryWashAssistant(_PluginBase):
             seasons.setdefault(key, []).append(item)
         extra = 0
         for members in seasons.values():
-            washable = any(
-                (member.status == "matched" and member.level < member.max_level)
-                or not member.spec.specsub
-                for member in members
+            below_top = sum(
+                1 for member in members
+                if member.status == "matched" and member.level < member.max_level
             )
+            no_specsub = sum(1 for member in members if not member.spec.specsub)
+            missing = (
+                _season_missing_episodes(members)
+                if members and members[0].library in complete
+                else []
+            )
+            washable = below_top > 0 or no_specsub > 0 or bool(missing)
             if not washable:
                 continue
+            reason = _season_reason(below_top, no_specsub, missing)
             for member in members:
                 member.season_wash = True
-                below_top = member.status == "matched" and member.level < member.max_level
-                if not below_top:
-                    member.wash_reason = (
-                        f"同季 S{member.season:02d} 有低档或无特效集，本季整季洗版"
-                    )
-                    extra += 1
+                if member.status == "matched" and member.level < member.max_level:
+                    continue
+                member.wash_reason = reason
+                extra += 1
         return extra
 
     @staticmethod
-    def _build_seasons(items: List[WashItem]) -> List[WashSeason]:
+    def _build_seasons(items: List[WashItem], complete_libraries=None) -> List[WashSeason]:
         """把集级体检结果按季聚合成报告主视图：每季一行，集级明细保留在季内。
 
-        聚合后整季洗版的语义不变：同季任一集低于最高档或无特效字幕，
+        聚合后整季洗版的语义不变：同季任一集低于最高档、无特效字幕或缺集，
         整季纳入，待洗集号为本季全部已体检集号。
 
         :param items: 已按季标记过的集级条目列表
+        :param complete_libraries: 已完整扫描的库名集合，未给或不在其中的库
+            不算缺集（避免截断后按残缺集号误判）
         :return: 按季聚合的列表，按库名、剧名、季号排序
         """
+        complete = set(complete_libraries or [])
         seasons: Dict[Tuple[str, str, int], List[WashItem]] = {}
         for item in items:
             if item.media_type != "tv" or not item.season:
@@ -1021,11 +1036,6 @@ class LibraryWashAssistant(_PluginBase):
         result: List[WashSeason] = []
         for (library, identity, season_no), members in seasons.items():
             members.sort(key=lambda member: member.episode)
-            washable = any(
-                (member.status == "matched" and member.level < member.max_level)
-                or not member.spec.specsub
-                for member in members
-            )
             first = members[0]
             title = _series_title(first.title)
             below_top = sum(
@@ -1033,19 +1043,15 @@ class LibraryWashAssistant(_PluginBase):
                 if member.status == "matched" and member.level < member.max_level
             )
             no_specsub = sum(1 for member in members if not member.spec.specsub)
+            missing = (
+                _season_missing_episodes(members) if library in complete else []
+            )
+            washable = below_top > 0 or no_specsub > 0 or bool(missing)
             target_level = max((member.max_level for member in members), default=0)
             current_level = max(
                 (member.level for member in members if member.status == "matched"),
                 default=0,
             )
-            if washable:
-                wash_reason = (
-                    f"本季 {below_top} 集低于最高档、{no_specsub} 集无特效字幕，整季洗版"
-                    if below_top or no_specsub
-                    else "本季需要洗版"
-                )
-            else:
-                wash_reason = ""
             result.append(WashSeason(
                 key=_season_key(library, identity, season_no),
                 library=library,
@@ -1055,12 +1061,13 @@ class LibraryWashAssistant(_PluginBase):
                 season=season_no,
                 episode_total=len(members),
                 washable_episodes=sorted(member.episode for member in members) if washable else [],
+                missing_episodes=missing,
                 below_top_count=below_top,
                 no_specsub_count=no_specsub,
                 current_level=current_level,
                 target_level=target_level,
                 rule_group=first.rule_group,
-                wash_reason=wash_reason,
+                wash_reason=_season_reason(below_top, no_specsub, missing) if washable else "",
                 episodes=list(members),
             ))
         result.sort(key=lambda season: (season.library, season.title, season.season))
@@ -1621,6 +1628,32 @@ def _is_washable_item(item: WashItem) -> bool:
     if item.status != "matched":
         return False
     return item.level < item.max_level or not item.spec.specsub
+
+
+def _season_missing_episodes(members: List[WashItem]) -> List[int]:
+    """按已体检集号算缺集：1..最大集号之间没有文件的集号。
+
+    只算中间缺口，不算尾部未播出的集；集号缺失的条目不参与。
+    """
+    present = {int(member.episode) for member in members if member.episode}
+    if not present:
+        return []
+    return [n for n in range(1, max(present) + 1) if n not in present]
+
+
+def _season_reason(below_top: int, no_specsub: int, missing: List[int]) -> str:
+    """拼一季的洗版原因：只列非零项，如“本季 2 集低于最高档、缺 E05，整季洗版”。"""
+    parts: List[str] = []
+    if below_top:
+        parts.append(f"{below_top} 集低于最高档")
+    if no_specsub:
+        parts.append(f"{no_specsub} 集无特效字幕")
+    if missing:
+        shown = "、".join(f"E{num:02d}" for num in missing[:5])
+        parts.append(f"缺 {shown}{'…' if len(missing) > 5 else ''}")
+    if not parts:
+        return ""
+    return "本季 " + "、".join(parts) + "，整季洗版"
 
 
 def _job_progress_text(job: Optional[ScanJob]) -> str:

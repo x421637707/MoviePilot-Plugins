@@ -61,6 +61,10 @@
           </template>
         </v-alert>
 
+        <v-alert v-if="wash?.truncated" type="warning" variant="tonal" density="compact" class="mb-4">
+          本次体检因 5000 条上限被截断，部分媒体库未完成，结果不完整，建议分库体检。
+        </v-alert>
+
         <div v-if="wash" class="mb-3">
           <v-row dense>
             <v-col v-for="stat in summaryStats" :key="stat.label" cols="6" sm="3">
@@ -71,7 +75,7 @@
             </v-col>
           </v-row>
           <div class="text-caption text-medium-emphasis mt-2">
-            体检完成 {{ wash.scanned_at }} · 耗时 {{ wash.duration_seconds }} 秒
+            体检完成 {{ wash.scanned_at }} · 耗时 {{ wash.duration_seconds }} 秒 · 共 {{ wash.total }} 个文件
           </div>
         </div>
 
@@ -152,6 +156,9 @@
                       <v-chip v-if="unit.kind === 'season'" size="x-small" color="primary" variant="tonal" class="ml-1">
                         {{ unit.episodeTotal }} 集
                       </v-chip>
+                      <v-chip v-if="unit.missingEpisodes?.length" size="x-small" color="error" variant="tonal" class="ml-1">
+                        缺 {{ formatMissing(unit.missingEpisodes) }}
+                      </v-chip>
                     </div>
                     <div v-if="unit.washReason" class="text-caption text-warning">{{ unit.washReason }}</div>
                     <div v-if="unit.kind === 'movie'" class="text-caption text-medium-emphasis text-truncate" style="max-width: 380px">
@@ -163,14 +170,15 @@
                     <div v-if="unit.ruleGroup" class="text-medium-emphasis">{{ unit.ruleGroup }}</div>
                   </td>
                   <td>
-                    <v-chip size="small" :color="unit.submitted ? 'success' : 'warning'" variant="tonal">
+                    <v-chip v-if="unit.currentLevel > 0" size="small" :color="unit.submitted ? 'success' : 'warning'" variant="tonal">
                       {{ unit.currentLevel }}/{{ unit.targetLevel }}
                     </v-chip>
-                    <div class="text-caption text-medium-emphasis">目标第 1 层</div>
+                    <v-chip v-else size="small" color="grey" variant="tonal">未判定</v-chip>
+                    <div class="text-caption text-medium-emphasis">目标最高档</div>
                   </td>
                   <td class="text-caption">
                     <template v-if="unit.kind === 'season'">
-                      {{ unit.belowTopCount }} 集低档 · {{ unit.noSpecsubCount }} 集无特效
+                      {{ unit.belowTopCount }} 集低档 · {{ unit.noSpecsubCount }} 集无特效<span v-if="unit.missingEpisodes?.length"> · 缺 {{ unit.missingEpisodes.length }} 集</span>
                     </template>
                     <template v-else>
                       <v-chip v-if="unit.specsub" size="x-small" color="teal" variant="tonal" class="mr-1">特效</v-chip>
@@ -212,6 +220,7 @@
                         >
                           <span class="font-weight-medium">S{{ String(unit.season).padStart(2, '0') }}E{{ String(episode.episode).padStart(2, '0') }}</span>
                           <span>{{ episode.status === 'matched' ? `${episode.level}/${episode.max_level} 档` : statusText(episode.status) }}</span>
+                          <span v-if="episode.spec.cnsub" class="text-blue">中字<span v-if="episode.spec.cnsub_source === 'audio'">（音轨豁免）</span><span v-else-if="episode.spec.cnsub_source === 'library'">（国产库兜底）</span></span>
                           <span v-if="episode.spec.specsub" class="text-teal">特效</span>
                           <span v-else class="text-warning">无特效</span>
                           <span class="text-medium-emphasis">{{ [episode.spec.resolution, episode.spec.source, episode.spec.dynamic_range, episode.spec.audio].filter(Boolean).join(' / ') }}</span>
@@ -308,6 +317,7 @@
             <v-expansion-panel>
               <v-expansion-panel-title>已达标清单（{{ doneCount }}）</v-expansion-panel-title>
               <v-expansion-panel-text>
+                <div class="text-caption text-medium-emphasis mb-2">已达标指已是最高档且有特效字幕的文件。</div>
                 <div v-if="!doneItems.length" class="text-caption text-medium-emphasis">暂无已达标文件。</div>
                 <div v-for="item in doneItems.slice(0, 100)" :key="item.id" class="text-caption mb-1">
                   {{ item.title }} · {{ item.library }} · {{ item.level }}/{{ item.max_level }} 档 · 特效
@@ -318,6 +328,9 @@
             <v-expansion-panel>
               <v-expansion-panel-title>未判定清单（{{ unknownItems.length }}）</v-expansion-panel-title>
               <v-expansion-panel-text>
+                <div v-if="unknownItems.length" class="text-caption text-warning mb-2">
+                  其中 {{ unknownNoCnsub }} 个未检测到中字，{{ unknownItems.length - unknownNoCnsub }} 个有中字但未命中任何档位。
+                </div>
                 <div v-if="!unknownItems.length" class="text-caption text-medium-emphasis">暂无未判定文件。</div>
                 <div v-for="item in unknownItems.slice(0, 100)" :key="item.id" class="text-caption mb-1">
                   {{ item.title }} · {{ item.library }} · {{ statusText(item.status) }}
@@ -466,6 +479,7 @@ const washableUnits = computed(() => {
       season: season.season,
       belowTopCount: season.below_top_count || 0,
       noSpecsubCount: season.no_specsub_count || 0,
+      missingEpisodes: season.missing_episodes || [],
       episodeTotal: season.episode_total || 0,
       washableEpisodes: season.washable_episodes || [],
     })
@@ -488,6 +502,17 @@ const unknownItems = computed(() => {
   return (wash.value.items || []).filter(item => item.status !== 'matched')
 })
 
+const unknownNoCnsub = computed(() =>
+  unknownItems.value.filter(item => !item.spec?.cnsub).length,
+)
+
+/** 缺集集号格式化：[3, 5] -> "E03、E05"，超过 5 个加省略号。 */
+function formatMissing(episodes) {
+  const shown = (episodes || []).slice(0, 5)
+    .map(n => `E${String(n).padStart(2, '0')}`).join('、')
+  return (episodes || []).length > 5 ? `${shown}…` : shown
+}
+
 const submittedCount = computed(() => {
   if (!wash.value) return 0
   const seasons = (wash.value.seasons || []).filter(s => s.candidate_status === 'submitted').length
@@ -500,9 +525,9 @@ const summaryStats = computed(() => {
   if (!wash.value) return []
   return [
     { label: '可洗版（部/季）', value: wash.value.washable_count, color: 'warning' },
-    { label: '已达标', value: doneCount.value, color: 'success' },
-    { label: '未判定', value: wash.value.unknown, color: '' },
-    { label: '已提交', value: submittedCount.value, color: 'primary' },
+    { label: '已达标（个文件）', value: doneCount.value, color: 'success' },
+    { label: '未判定（个文件）', value: wash.value.unknown, color: '' },
+    { label: '已提交（部/季）', value: submittedCount.value, color: 'primary' },
   ]
 })
 
