@@ -1,4 +1,4 @@
-# 本地魔改版 v2.4：新增「排除标签」——任务带任一排除标签时跳过不删（宁可漏删不误删）
+# 本地魔改版 v2.5：新增「H&R 达标删种及文件」——带 H&R 标签的任务做种满配置时长后，删除种子及文件
 import re
 import threading
 import time
@@ -23,11 +23,11 @@ class TorrentRemover(_PluginBase):
     # 插件名称
     plugin_name = "自动删种（X魔改版）"
     # 插件描述
-    plugin_desc = "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删）。"
+    plugin_desc = "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删；H&R 任务做种达标后删除种子及文件）。"
     # 插件图标
     plugin_icon = "delete.jpg"
     # 插件版本
-    plugin_version = "2.4"
+    plugin_version = "2.5"
     # 插件作者
     plugin_author = "jxxghp"
     # 作者主页
@@ -57,6 +57,8 @@ class TorrentRemover(_PluginBase):
     _upspeed = None
     _labels = None
     _exclude_labels = None
+    _hr_time = None
+    _hr_label = "H&R"
     _pathkeywords = None
     _trackerkeywords = None
     _errorkeywords = None
@@ -81,6 +83,8 @@ class TorrentRemover(_PluginBase):
             self._upspeed = config.get("upspeed")
             self._labels = config.get("labels") or ""
             self._exclude_labels = config.get("exclude_labels") or ""
+            self._hr_time = config.get("hr_time") or ""
+            self._hr_label = (config.get("hr_label") or "H&R").strip() or "H&R"
             self._pathkeywords = config.get("pathkeywords") or ""
             self._trackerkeywords = config.get("trackerkeywords") or ""
             self._errorkeywords = config.get("errorkeywords") or ""
@@ -116,6 +120,8 @@ class TorrentRemover(_PluginBase):
                     "upspeed": self._upspeed,
                     "labels": self._labels,
                     "exclude_labels": self._exclude_labels,
+                    "hr_time": self._hr_time,
+                    "hr_label": self._hr_label,
                     "pathkeywords": self._pathkeywords,
                     "trackerkeywords": self._trackerkeywords,
                     "errorkeywords": self._errorkeywords,
@@ -380,6 +386,42 @@ class TorrentRemover(_PluginBase):
                                     {
                                         'component': 'VTextField',
                                         'props': {
+                                            'model': 'hr_label',
+                                            'label': 'H&R 标签',
+                                            'placeholder': 'H&R',
+                                            'hint': '做种达标后删除种子及文件的标签，默认 H&R',
+                                            'persistent-hint': True
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 6
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VTextField',
+                                        'props': {
+                                            'model': 'hr_time',
+                                            'label': 'H&R 达标做种时长（小时）',
+                                            'placeholder': '例如72，留空不启用',
+                                            'hint': '带 H&R 标签的任务做种满此时长后，删除种子及文件；只看时长，不看分享率',
+                                            'persistent-hint': True
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 6
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VTextField',
+                                        'props': {
                                             'model': 'pathkeywords',
                                             'label': '保存路径关键词',
                                             'placeholder': '支持正式表达式'
@@ -602,6 +644,8 @@ class TorrentRemover(_PluginBase):
             "upspeed": "",
             "labels": "",
             "exclude_labels": "",
+            "hr_time": "",
+            "hr_label": "H&R",
             "pathkeywords": "",
             "trackerkeywords": "",
             "errorkeywords": "",
@@ -693,7 +737,10 @@ class TorrentRemover(_PluginBase):
                             logger.info(f"自动删种任务 暂停种子：{text_item}")
                             message_text = f"{message_text}\n{text_item}"
                     elif self._action == "delete":
+                        hr_count = len([t for t in torrents if t.get("delete_file")])
                         message_text = f"{downloader.title()} 共删除{len(torrents)}个种子"
+                        if hr_count:
+                            message_text = f"{message_text}（其中 H&R 达标{hr_count}个，删除种子及文件）"
                         for torrent in torrents:
                             if self._event.is_set():
                                 logger.info(f"自动删种服务停止")
@@ -701,8 +748,8 @@ class TorrentRemover(_PluginBase):
                             text_item = f"{torrent.get('name')} " \
                                         f"来自站点：{torrent.get('site')} " \
                                         f"大小：{StringUtils.str_filesize(torrent.get('size'))}"
-                            # 删除种子
-                            downlader_obj.delete_torrents(delete_file=False,
+                            # H&R 达标任务删除种子及文件，其余只删除种子
+                            downlader_obj.delete_torrents(delete_file=bool(torrent.get("delete_file")),
                                                           ids=[torrent.get("id")])
                             logger.info(f"自动删种任务 删除种子：{text_item}")
                             message_text = f"{message_text}\n{text_item}"
@@ -748,6 +795,83 @@ class TorrentRemover(_PluginBase):
         except Exception:
             return True
 
+    @staticmethod
+    def __has_hr_label(torrent_labels: Any, hr_label: str) -> bool:
+        """
+        检查任务标签是否带有 H&R 标签；解析异常按不带处理，宁可漏删不误删。
+        """
+        if not hr_label:
+            return False
+        try:
+            if isinstance(torrent_labels, str):
+                labels = [t.strip() for t in torrent_labels.split(',') if t.strip()]
+            else:
+                labels = [str(t).strip() for t in (torrent_labels or []) if str(t).strip()]
+            return hr_label in labels
+        except Exception:
+            return False
+
+    def __hr_threshold_seconds(self) -> Optional[float]:
+        """
+        解析 H&R 达标做种时长（小时）为秒数；未配置或格式错误时返回 None 表示不启用。
+        """
+        if self._hr_time is None or str(self._hr_time).strip() == "":
+            return None
+        try:
+            hours = float(str(self._hr_time).strip())
+        except (TypeError, ValueError):
+            logger.warning(f"[TorrentRemover] H&R 达标做种时长格式错误：{self._hr_time}，已忽略")
+            return None
+        if hours <= 0:
+            return None
+        return hours * 3600
+
+    @staticmethod
+    def __hr_seeding_seconds(torrent: Any, downloader_type: str) -> Optional[int]:
+        """
+        计算 H&R 任务的做种时长（秒）；未完成下载时返回 None，不参与达标判断。
+        """
+        date_now = int(time.mktime(datetime.now().timetuple()))
+        if downloader_type == "qbittorrent":
+            completion_on = getattr(torrent, "completion_on", 0) or 0
+            if completion_on <= 0:
+                return None
+            return date_now - int(completion_on)
+        date_done = getattr(torrent, "done_date", None) or getattr(torrent, "date_done", None)
+        if not date_done:
+            return None
+        try:
+            done_ts = int(time.mktime(date_done.timetuple()))
+        except Exception:
+            return None
+        return date_now - done_ts
+
+    def __get_hr_torrent(self, torrent: Any, downloader_type: str) -> Optional[dict]:
+        """
+        检查 H&R 任务是否做种达标；达标返回带删文件标记的待删项，否则返回 None。
+        """
+        threshold = self.__hr_threshold_seconds()
+        if threshold is None:
+            return None
+        seeding_time = self.__hr_seeding_seconds(torrent, downloader_type)
+        if seeding_time is None or seeding_time < threshold:
+            return None
+        if downloader_type == "qbittorrent":
+            return {
+                "id": torrent.hash,
+                "name": torrent.name,
+                "site": StringUtils.get_url_sld(torrent.tracker),
+                "size": torrent.size,
+                "delete_file": True
+            }
+        return {
+            "id": torrent.hashString,
+            "name": torrent.name,
+            "site": torrent.trackers[0].get("sitename") if torrent.trackers else "",
+            "size": torrent.total_size,
+            "delete_file": True
+        }
+
     def __get_qb_torrent(self, torrent: Any) -> Optional[dict]:
         """
         检查QB下载任务是否符合条件
@@ -787,7 +911,8 @@ class TorrentRemover(_PluginBase):
             "id": torrent.hash,
             "name": torrent.name,
             "site": StringUtils.get_url_sld(torrent.tracker),
-            "size": torrent.size
+            "size": torrent.size,
+            "delete_file": False
         }
 
     def __get_tr_torrent(self, torrent: Any) -> Optional[dict]:
@@ -859,7 +984,8 @@ class TorrentRemover(_PluginBase):
             "id": torrent.hashString,
             "name": torrent.name,
             "site": torrent.trackers[0].get("sitename") if torrent.trackers else "",
-            "size": torrent.total_size
+            "size": torrent.total_size,
+            "delete_file": False
         }
 
     def get_remove_torrents(self, downloader: str):
@@ -885,14 +1011,17 @@ class TorrentRemover(_PluginBase):
             return []
         # 处理种子
         for torrent in torrents:
-            if downloader_config.type == "qbittorrent":
-                if self.__has_exclude_label(torrent.get("tags"), exclude_labels):
-                    continue
-                item = self.__get_qb_torrent(torrent)
-            else:
-                if self.__has_exclude_label(getattr(torrent, "labels", None), exclude_labels):
-                    continue
-                item = self.__get_tr_torrent(torrent)
+            is_qb = downloader_config.type == "qbittorrent"
+            torrent_labels = torrent.get("tags") if is_qb else getattr(torrent, "labels", None)
+            # H&R 任务：做种达标后删除种子及文件，不达标继续受保护；本轮不进入普通删除判断
+            if self._action in ("delete", "deletefile") and self.__has_hr_label(torrent_labels, self._hr_label):
+                item = self.__get_hr_torrent(torrent, downloader_config.type)
+                if item:
+                    remove_torrents.append(item)
+                continue
+            if self.__has_exclude_label(torrent_labels, exclude_labels):
+                continue
+            item = self.__get_qb_torrent(torrent) if is_qb else self.__get_tr_torrent(torrent)
             if not item:
                 continue
             remove_torrents.append(item)
@@ -923,7 +1052,8 @@ class TorrentRemover(_PluginBase):
                                 "id": plus_id,
                                 "name": plus_name,
                                 "site": plus_site,
-                                "size": plus_size
+                                "size": plus_size,
+                                "delete_file": False
                             }
                         )
             if remove_torrents_plus:
