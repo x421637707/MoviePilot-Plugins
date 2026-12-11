@@ -131,7 +131,7 @@ class LibraryWashAssistant(_PluginBase):
         "可搜索候选并交由 MoviePilot 下载与自动整理，插件本身不改动任何文件。"
     )
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.4.1"
+    plugin_version = "1.5.0"
     plugin_label = "媒体库,洗版,Emby,体检,候选"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -976,7 +976,9 @@ class LibraryWashAssistant(_PluginBase):
 
     @staticmethod
     def _apply_season_grouping(items: List[WashItem], complete_libraries=None) -> int:
-        """剧集按季整季洗版：同季任一集低于最高档、无特效字幕或缺集，整季纳入。
+        """剧集按季整季洗版：同季任一集低于最高档或缺集，整季纳入。
+
+        只看是否满足规则组的档位需求，特效字幕不作为洗版条件。
 
         :param items: 体检条目列表，原地标记 season_wash 与 wash_reason
         :param complete_libraries: 已完整扫描的库名集合，未给或不在其中的库
@@ -996,16 +998,15 @@ class LibraryWashAssistant(_PluginBase):
                 1 for member in members
                 if member.status == "matched" and member.level < member.max_level
             )
-            no_specsub = sum(1 for member in members if not member.spec.specsub)
             missing = (
                 _season_missing_episodes(members)
                 if members and members[0].library in complete
                 else []
             )
-            washable = below_top > 0 or no_specsub > 0 or bool(missing)
+            washable = below_top > 0 or bool(missing)
             if not washable:
                 continue
-            reason = _season_reason(below_top, no_specsub, missing)
+            reason = _season_reason(below_top, missing)
             for member in members:
                 member.season_wash = True
                 if member.status == "matched" and member.level < member.max_level:
@@ -1018,8 +1019,9 @@ class LibraryWashAssistant(_PluginBase):
     def _build_seasons(items: List[WashItem], complete_libraries=None) -> List[WashSeason]:
         """把集级体检结果按季聚合成报告主视图：每季一行，集级明细保留在季内。
 
-        聚合后整季洗版的语义不变：同季任一集低于最高档、无特效字幕或缺集，
-        整季纳入，待洗集号为本季全部已体检集号。
+        聚合后整季洗版的语义不变：同季任一集低于最高档或缺集，
+        整季纳入，待洗集号为本季全部已体检集号。只看是否满足规则组
+        的档位需求，特效字幕不作为洗版条件。
 
         :param items: 已按季标记过的集级条目列表
         :param complete_libraries: 已完整扫描的库名集合，未给或不在其中的库
@@ -1046,7 +1048,7 @@ class LibraryWashAssistant(_PluginBase):
             missing = (
                 _season_missing_episodes(members) if library in complete else []
             )
-            washable = below_top > 0 or no_specsub > 0 or bool(missing)
+            washable = below_top > 0 or bool(missing)
             target_level = max((member.max_level for member in members), default=0)
             current_level = max(
                 (member.level for member in members if member.status == "matched"),
@@ -1067,7 +1069,7 @@ class LibraryWashAssistant(_PluginBase):
                 current_level=current_level,
                 target_level=target_level,
                 rule_group=first.rule_group,
-                wash_reason=_season_reason(below_top, no_specsub, missing) if washable else "",
+                wash_reason=_season_reason(below_top, missing) if washable else "",
                 episodes=list(members),
             ))
         result.sort(key=lambda season: (season.library, season.title, season.season))
@@ -1622,12 +1624,16 @@ def _season_key(library: str, identity: str, season: int) -> str:
 
 
 def _is_washable_item(item: WashItem) -> bool:
-    """判断单个条目是否可洗版：已判定且低于最高档，或无特效字幕。"""
+    """判断单个条目是否可洗版：只看是否满足规则组的档位需求，即已判定且低于最高档。
+
+    特效字幕不是通用要求：规则组本身不要求特效字幕时，最高档文件即使
+    无特效字幕也算达标；规则组某档位要求特效时，判定器按档位文本自然处理。
+    """
     if item.media_type != "movie":
         return False
     if item.status != "matched":
         return False
-    return item.level < item.max_level or not item.spec.specsub
+    return item.level < item.max_level
 
 
 def _season_missing_episodes(members: List[WashItem]) -> List[int]:
@@ -1641,13 +1647,14 @@ def _season_missing_episodes(members: List[WashItem]) -> List[int]:
     return [n for n in range(1, max(present) + 1) if n not in present]
 
 
-def _season_reason(below_top: int, no_specsub: int, missing: List[int]) -> str:
-    """拼一季的洗版原因：只列非零项，如“本季 2 集低于最高档、缺 E05，整季洗版”。"""
+def _season_reason(below_top: int, missing: List[int]) -> str:
+    """拼一季的洗版原因：只列非零项，如“本季 2 集低于最高档、缺 E05，整季洗版”。
+
+    特效字幕不列入原因：只看是否满足规则组的档位需求。
+    """
     parts: List[str] = []
     if below_top:
         parts.append(f"{below_top} 集低于最高档")
-    if no_specsub:
-        parts.append(f"{no_specsub} 集无特效字幕")
     if missing:
         shown = "、".join(f"E{num:02d}" for num in missing[:5])
         parts.append(f"缺 {shown}{'…' if len(missing) > 5 else ''}")

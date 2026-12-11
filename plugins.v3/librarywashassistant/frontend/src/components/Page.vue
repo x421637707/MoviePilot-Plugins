@@ -178,7 +178,7 @@
                   </td>
                   <td class="text-caption">
                     <template v-if="unit.kind === 'season'">
-                      {{ unit.belowTopCount }} 集低档 · {{ unit.noSpecsubCount }} 集无特效<span v-if="unit.missingEpisodes?.length"> · 缺 {{ unit.missingEpisodes.length }} 集</span>
+                      {{ unit.belowTopCount }} 集低档<span v-if="unit.missingEpisodes?.length"> · 缺 {{ unit.missingEpisodes.length }} 集</span>
                     </template>
                     <template v-else>
                       <v-chip v-if="unit.specsub" size="x-small" color="teal" variant="tonal" class="mr-1">特效</v-chip>
@@ -317,7 +317,7 @@
             <v-expansion-panel>
               <v-expansion-panel-title>已达标清单（{{ doneCount }}）</v-expansion-panel-title>
               <v-expansion-panel-text>
-                <div class="text-caption text-medium-emphasis mb-2">已达标指已是最高档且有特效字幕的文件。</div>
+                <div class="text-caption text-medium-emphasis mb-2">已达标指已是最高档的文件。</div>
                 <div v-if="!doneItems.length" class="text-caption text-medium-emphasis">暂无已达标文件。</div>
                 <div v-for="item in doneItems.slice(0, 100)" :key="item.id" class="text-caption mb-1">
                   {{ item.title }} · {{ item.library }} · {{ item.level }}/{{ item.max_level }} 档 · 特效
@@ -419,11 +419,11 @@ const stateText = computed(() => {
   return '就绪'
 })
 
-/** 可洗版的电影条目：已判定且低于最高档，或无特效字幕。 */
+/** 可洗版的电影条目：只看是否满足规则组的档位需求，即已判定且低于最高档。 */
 function isWashableItem(item) {
   return item.media_type === 'movie'
     && item.status === 'matched'
-    && (item.level < item.max_level || !item.spec?.specsub)
+    && item.level < item.max_level
 }
 
 /** 报告主视图：电影按部、剧集按季，统一成展示单元。 */
@@ -491,7 +491,7 @@ const washableUnits = computed(() => {
 const doneItems = computed(() => {
   if (!wash.value) return []
   return (wash.value.items || []).filter(item =>
-    item.status === 'matched' && item.level >= item.max_level && item.spec?.specsub,
+    item.status === 'matched' && item.level >= item.max_level,
   )
 })
 
