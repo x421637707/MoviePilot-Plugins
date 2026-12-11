@@ -9,11 +9,20 @@ import re
 from typing import Any, Dict, Iterable, List, Optional
 
 from .media_server import extract_file_name
+from .rule_map import extract_path_category
 
 # 中文字幕常见语言标记
 CN_LANGUAGE_TAGS = {
     "chi", "zho", "zh", "zh-cn", "zh-sg", "zh-hans", "chs", "chinese", "中文", "中",
 }
+# 中文音轨常见语言标记（普通话 / 粤语）
+CN_AUDIO_TAGS = {
+    "chi", "zho", "zh", "zh-cn", "zh-sg", "zh-hans", "chs", "cmn", "yue",
+    "zh-tw", "zh-hk", "zh-hant", "cht",
+}
+# 原产中文内容分类：这类内容本身就是中文对白，硬字幕是常态。
+# Emby 报不出字幕流时，按有中字处理（见 analyze_media_item）。
+DOMESTIC_CATEGORIES = {"国产剧", "华语电影", "国漫", "综艺"}
 # 繁体字幕标记
 CHT_LANGUAGE_TAGS = {"zh-tw", "zh-hk", "zh-hant", "cht", "繁体", "繁體", "繁中", "繁体中文"}
 # 简体字幕标记
@@ -170,6 +179,27 @@ def _audio_label(audio: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _audio_languages(streams: Iterable[Dict[str, Any]]) -> set:
+    """提取全部音频流的语言标记，归一化为 chi / yue / eng / jpn / kor 等。"""
+    found = set()
+    for stream in streams:
+        if str(stream.get("Type") or "") != "Audio":
+            continue
+        language = str(stream.get("Language") or "").strip().lower()
+        if language in ("chi", "zho", "zh", "zh-cn", "zh-sg", "zh-hans", "chs", "cmn", "chinese"):
+            found.add("chi")
+        elif language in ("yue", "zh-tw", "zh-hk", "zh-hant", "cht"):
+            found.add("yue")
+        elif language:
+            found.add(language)
+        haystack = f"{stream.get('Title') or ''} {stream.get('DisplayTitle') or ''}"
+        if any(hint in haystack for hint in ("国语", "普通话", "中文", "中字")):
+            found.add("chi")
+        elif any(hint in haystack for hint in ("粤语", "广东话")):
+            found.add("yue")
+    return found
+
+
 def _subtitle_facts(streams: Iterable[Dict[str, Any]], specsub_keywords: List[str]) -> Dict[str, Any]:
     """统计字幕语言、中文覆盖与特效字幕命中。"""
     cnsub = False
@@ -306,6 +336,31 @@ def analyze_media_item(item: Dict[str, Any], specsub_keywords: List[str]) -> Dic
         "audio": _audio_label(_audio_stream(streams)),
     }
     spec.update(_subtitle_facts(streams, specsub_keywords))
+    # 硬字幕兜底：硬字幕烧在画面里，Emby 没有字幕流可报，上面按字幕流判会
+    # 把这类文件判成没中字。按 emby-toolkit 的内嵌规则豁免：缺中字但有国语
+    # 音轨时视为达标；音轨语言也未知时，国产内容分类再兜一层底。
+    # cnsub_source 说明中字结论的来源：stream 字幕流 / audio 音轨豁免 /
+    # library 国产库兜底 / none 未确认有中字。
+    audio_langs = _audio_languages(streams)
+    has_subtitle_stream = any(
+        str(stream.get("Type") or "") == "Subtitle" for stream in streams
+    )
+    cnsub_source = "stream"
+    if not spec["cnsub"]:
+        if "chi" in audio_langs or "yue" in audio_langs:
+            spec["cnsub"] = True
+            cnsub_source = "audio"
+        elif (
+            not has_subtitle_stream
+            and not audio_langs
+            and extract_path_category(path) in DOMESTIC_CATEGORIES
+        ):
+            spec["cnsub"] = True
+            cnsub_source = "library"
+        else:
+            cnsub_source = "none"
+    spec["cnsub_source"] = cnsub_source
+    spec["audio_languages"] = sorted(audio_langs)
     spec["match_text"] = build_match_text(spec)
     base_name = strip_spec_tokens(file_name) or extract_title_year(item)
     spec["match_title"] = f"{base_name} {spec['match_text']}".strip()
@@ -345,6 +400,8 @@ def summary_from_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         "cht": bool(spec.get("cht")),
         "specsub": bool(spec.get("specsub")),
         "specsub_titles": (spec.get("specsub_titles") or [])[:3],
+        "cnsub_source": str(spec.get("cnsub_source") or ""),
+        "audio_languages": list(spec.get("audio_languages") or []),
         "size_gb": round(float(spec.get("size_bytes") or 0) / 1024 ** 3, 2),
     }
 

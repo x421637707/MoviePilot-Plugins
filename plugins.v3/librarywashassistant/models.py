@@ -61,6 +61,8 @@ class SpecSummary(BaseModel):
     cht: bool = Field(default=False, description="是否含繁体字幕")
     specsub: bool = Field(default=False, description="是否含特效字幕")
     specsub_titles: List[str] = Field(default_factory=list, description="命中的特效字幕标题")
+    cnsub_source: str = Field(default="", description="中字结论来源：stream 字幕流 / audio 音轨豁免 / library 国产库兜底 / none")
+    audio_languages: List[str] = Field(default_factory=list, description="音频流语言标记")
     size_gb: float = Field(default=0.0, description="文件体积（GB）")
 
 
@@ -100,6 +102,7 @@ class WashSeason(BaseModel):
     season: int = Field(default=0, description="季号")
     episode_total: int = Field(default=0, description="本季已体检的总集数")
     washable_episodes: List[int] = Field(default_factory=list, description="待洗版的集号列表，整季洗版时为本季全部集号")
+    missing_episodes: List[int] = Field(default_factory=list, description="缺集的集号列表，仅对已完整扫描的库计算")
     below_top_count: int = Field(default=0, description="低于最高档的集数")
     no_specsub_count: int = Field(default=0, description="无特效字幕的集数")
     current_level: int = Field(default=0, description="本季现有最高档位分数，即季内各集 level 的最大值")
@@ -130,6 +133,7 @@ class WashReport(BaseModel):
     unknown: int = Field(default=0, description="无法判定的条目数（集级口径）")
     season_wash_count: int = Field(default=0, description="已废弃：整季洗版额外纳入的条目数，保留读兼容")
     washable_count: int = Field(default=0, description="可洗版的部/季数")
+    truncated: bool = Field(default=False, description="是否因 5000 条上限被截断，部分媒体库未完成")
     washable_episodes: int = Field(default=0, description="待洗版的总集数")
     errors: List[str] = Field(default_factory=list, description="扫描过程中的错误与跳过说明")
     items: List[WashItem] = Field(default_factory=list, description="按档位从低到高排序的条目（集级明细）")
