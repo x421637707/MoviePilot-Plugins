@@ -357,6 +357,9 @@ class TestV3UploadSize(TestCase):
                         "size_byte": size_byte,
                     },
                 ]
+                helper._reconcile_rapid_upload.side_effect = (
+                    lambda uploaded, target_dir, file_sha1: uploaded
+                )
                 local = MagicMock()
                 local.name = "a.mkv"
                 local.stat.return_value.st_size = 3199057340
@@ -382,3 +385,4 @@ class TestV3UploadSize(TestCase):
                 self.assertEqual(
                     result.size, 3199057349 if size_byte is not None else 3199057340
                 )
+                helper._reconcile_rapid_upload.assert_called_once()

@@ -40,6 +40,7 @@ from app.modules.filemanager.storages.u115 import NoCheckInException, U115Pan
 from app.chain.storage import StorageChain
 from app.modules.filemanager.storages import transfer_process
 from app.schemas import MessageType
+from app.schemas.exception import StorageOperationUncertainError, StorageQueryError
 from app.sdk.utilities import StringUtils
 
 from ..core.config import configer
@@ -521,7 +522,7 @@ class U115OpenHelper:
                     )
                     if info_resp:
                         try:
-                            return schemas.FileItem(
+                            uploaded_item = schemas.FileItem(
                                 storage="u115",
                                 fileid=str(info_resp["file_id"]),
                                 path=str(target_path)
@@ -548,6 +549,9 @@ class U115OpenHelper:
                         except Exception as e:
                             logger.error(f"【P115Open】处理返回信息失败: {e}")
                             return None
+                        return self._reconcile_rapid_upload(
+                            uploaded_item, target_dir, file_sha1
+                        )
                 return U115OpenHelper._delay_get_item(target_path)
 
             # 判断是等待秒传还是直接上传
@@ -952,6 +956,244 @@ class U115OpenHelper:
         )
         # 返回结果
         return U115OpenHelper._delay_get_item(target_path)
+
+    def _risk_cooldown_active(self) -> bool:
+        """
+        判断宿主存储是否处于接口风控冷却期
+
+        :return bool: 冷却截止时间尚未到达时返回 True
+        """
+        try:
+            with self._storage._limit_lock:
+                return self._storage._limit_until > time()
+        except Exception:
+            return False
+
+    def _reconcile_rapid_upload(
+        self,
+        uploaded: schemas.FileItem,
+        target_dir: schemas.FileItem,
+        file_sha1: str,
+    ) -> schemas.FileItem:
+        """
+        收敛秒传偶发的同内容重名副本
+
+        仅当路径查询与秒传回执指向不同文件标识，且目录内两份文件均与本地内容
+        同名、同大小、同 SHA1 时清理本次秒传返回的冗余副本；证据不足时保留原
+        回执，清理结果不确定时禁止自动重传。
+
+        :param uploaded (schemas.FileItem): 已按秒传文件标识确认的文件项
+        :param target_dir (schemas.FileItem): 上传请求指定的目标目录
+        :param file_sha1 (str): 本地文件完整 SHA1
+        :return schemas.FileItem: 清理成功后的路径命中项，否则返回原秒传回执
+        :raises StorageOperationUncertainError: 冗余副本删除结果无法确认
+        """
+        target_path = Path(str(uploaded.path))
+        uploaded_id = str(uploaded.fileid or "")
+        if (
+            not target_dir.fileid
+            or not uploaded_id
+            or uploaded.size is None
+            or not file_sha1
+            or self._risk_cooldown_active()
+        ):
+            return uploaded
+        retained = self._query_item_by_path(target_path)
+        retained_id = str(retained.fileid or "") if retained else ""
+        if (
+            retained is None
+            or not retained_id
+            or retained_id == uploaded_id
+            or retained.type != "file"
+            or retained.name != target_path.name
+            or retained.size != uploaded.size
+        ):
+            return uploaded
+        try:
+            matched_ids = self._rapid_upload_content_ids(
+                target_dir, uploaded, file_sha1
+            )
+            if not {uploaded_id, retained_id}.issubset(matched_ids):
+                return uploaded
+            current = self._query_item_by_path(target_path, strict=True)
+        except Exception as error:
+            logger.warn(
+                f"【P115Open】{target_path} 重名副本核验失败，保留原秒传回执：{error}"
+            )
+            return uploaded
+        current_id = str(current.fileid or "") if current else ""
+        if (
+            current is None
+            or current_id != retained_id
+            or current.type != "file"
+            or current.name != target_path.name
+            or current.size != uploaded.size
+        ):
+            return uploaded
+        try:
+            if not self._delete_rapid_upload_duplicate(uploaded):
+                raise ValueError("删除接口未确认成功")
+        except Exception as error:
+            raise StorageOperationUncertainError(
+                f"【P115Open】{target_path} 秒传已完成，但冗余副本清理结果不确定，"
+                f"请人工复核，禁止自动重传：{error}"
+            ) from error
+        logger.info(
+            f"【P115Open】{target_path} 已清理本次秒传冗余副本 {uploaded_id}，"
+            f"保留 {current_id}"
+        )
+        return current
+
+    def _rapid_upload_content_ids(
+        self,
+        target_dir: schemas.FileItem,
+        uploaded: schemas.FileItem,
+        file_sha1: str,
+    ) -> Set[str]:
+        """
+        分页取得目标目录中与秒传内容完全匹配的文件标识
+
+        :param target_dir (schemas.FileItem): 带目录标识的上传目标
+        :param uploaded (schemas.FileItem): 提供目标文件名和精确字节数的秒传回执
+        :param file_sha1 (str): 本地文件完整 SHA1，比较时忽略大小写
+        :return Set[str]: 同目录、同名、同大小且同 SHA1 的文件标识集合
+        :raises StorageQueryError: 目录分页查询失败或响应不是列表
+        """
+        matched: Set[str] = set()
+        target_name = Path(str(uploaded.path)).name
+        offset = 0
+        while True:
+            entries = self._request_api(
+                "GET",
+                "/open/ufile/files",
+                "data",
+                params={
+                    "cid": int(str(target_dir.fileid)),
+                    "limit": 1000,
+                    "offset": offset,
+                    "cur": True,
+                    "show_dir": 1,
+                },
+                accepted_codes=(0, 20004),
+            )
+            if not isinstance(entries, list):
+                raise StorageQueryError(
+                    f"【P115Open】无法核验 {target_dir.path} 的重名文件"
+                )
+            for entry in entries:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("fid")
+                    and str(entry.get("fc")) == "1"
+                    and entry.get("fn") == target_name
+                    and str(entry.get("fs")) == str(uploaded.size)
+                    and isinstance(entry.get("sha1"), str)
+                    and entry["sha1"].casefold() == file_sha1.casefold()
+                ):
+                    matched.add(str(entry["fid"]))
+            if len(entries) < 1000:
+                return matched
+            offset += len(entries)
+
+    def _query_item_by_path(
+        self, path: Path, *, strict: bool = False
+    ) -> Optional[schemas.FileItem]:
+        """
+        按路径直接查询远端文件项
+
+        :param path (Path): 云盘内的绝对路径
+        :param strict (bool): 是否将无法确认状态的查询异常向上抛出
+        :return Optional[schemas.FileItem]: 文件项；明确不存在或宽松查询失败时返回 None
+        :raises StorageQueryError: 严格查询时请求失败或响应无法解析
+        """
+        try:
+            resp = self._request_api(
+                "POST",
+                "/open/folder/get_info",
+                data={"path": path.as_posix()},
+                no_error_log=True,
+                accepted_codes=(0, 20004, 430004),
+            )
+        except Exception as error:
+            if strict:
+                raise StorageQueryError(
+                    f"【P115Open】无法确认文件状态（请求失败或接口错误）: {path}"
+                ) from error
+            logger.debug(f"【P115Open】查询文件信息失败: {path} - {error}")
+            return None
+        if not isinstance(resp, dict):
+            if strict:
+                raise StorageQueryError(
+                    f"【P115Open】无法确认文件状态（请求失败或接口错误）: {path}"
+                )
+            return None
+        if resp.get("code") in (20004, 430004):
+            return None
+        data = resp.get("data")
+        if (
+            not resp.get("state")
+            or not isinstance(data, dict)
+            or not data.get("file_id")
+        ):
+            if strict:
+                raise StorageQueryError(f"【P115Open】无法确认文件状态: {path}")
+            return None
+        try:
+            return self._fileitem_from_info(path, data)
+        except Exception as error:
+            if strict:
+                raise StorageQueryError(
+                    f"【P115Open】解析文件信息失败: {path} - {error}"
+                ) from error
+            logger.debug(f"【P115Open】解析文件信息失败: {path} - {error}")
+            return None
+
+    @staticmethod
+    def _fileitem_from_info(path: Path, data: Dict[str, Any]) -> schemas.FileItem:
+        """
+        将路径查询结果转换为文件项
+
+        :param path (Path): 查询使用的云盘绝对路径
+        :param data (Dict[str, Any]): 开放接口返回的文件详情
+        :return schemas.FileItem: 带精确字节数和远端标识的文件项
+        """
+        is_file = str(data.get("file_category")) == "1"
+        file_name = str(data["file_name"])
+        size_value = data.get("size_byte")
+        return schemas.FileItem(
+            storage="u115",
+            fileid=str(data["file_id"]),
+            path=path.as_posix() + ("" if is_file else "/"),
+            type="file" if is_file else "dir",
+            name=file_name,
+            basename=Path(file_name).stem,
+            extension=Path(file_name).suffix[1:].lower() if is_file else None,
+            pickcode=data.get("pick_code"),
+            size=int(size_value) if is_file and size_value is not None else None,
+            modify_time=data.get("utime"),
+        )
+
+    def _delete_rapid_upload_duplicate(self, uploaded: schemas.FileItem) -> bool:
+        """
+        删除本次秒传返回的冗余副本
+
+        :param uploaded (schemas.FileItem): 带远端文件标识的秒传回执
+        :return bool: 删除接口明确返回成功时为 True
+        """
+        if not uploaded.fileid:
+            return False
+        try:
+            resp = self._request_api(
+                "POST",
+                "/open/ufile/delete",
+                data={"file_ids": int(uploaded.fileid)},
+            )
+            return bool(isinstance(resp, dict) and resp.get("state"))
+        except Exception as error:
+            logger.warn(
+                f"【P115Open】删除秒传冗余副本失败 {uploaded.fileid}: {error}"
+            )
+            return False
 
     def create_folder(
         self, parent_item: schemas.FileItem, name: str
