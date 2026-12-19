@@ -5,7 +5,7 @@
 ## 版本
 
 - MoviePilot V2：`2.1.6`
-- MoviePilot V3：`3.1.8`
+- MoviePilot V3：`3.1.9`
 - 插件 ID：`MediaServerNotifyPlus`
 - MoviePilot 通知类型固定为“媒体服务器”，消息渠道遵循 MoviePilot 全局设置。
 

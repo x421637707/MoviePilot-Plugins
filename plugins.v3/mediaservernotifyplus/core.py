@@ -654,6 +654,53 @@ class MediaServerNotifyCore:
                     return username, address
         return username, ""
 
+    @staticmethod
+    def _description_season_episode(raw: Mapping[str, Any]) -> str:
+        """解析 Emby 入库 Description 首行的季集摘要，失败返回空串。
+
+        形如 ``S02 E16``、``S01 E13-E25``、
+        ``S01 E01-E19, E21-E23, E25-E26, E28-E40``；严格锚定整行，
+        规范化为 ``S02E16`` / ``S01E13-E25`` / 多段逗号分隔，不展开逐集。
+        Description 是本地化文本，格式对不上时保持为空，不抛错。
+        """
+        description = raw.get("Description")
+        if not isinstance(description, str):
+            return ""
+        line = ""
+        for candidate in description.splitlines():
+            if candidate.strip():
+                line = candidate.strip()
+                break
+        if not line:
+            return ""
+        segment = r"(?:[Ss](\d{1,3})\s*)?[Ee](\d{1,4})(?:\s*[-~]\s*[Ee]?(\d{1,4}))?"
+        if not re.fullmatch(segment + r"(?:\s*,\s*" + segment + r")*", line):
+            return ""
+        parts: List[str] = []
+        for season, episode, episode_end in re.findall(segment, line):
+            part = f"S{int(season):02d}E{int(episode):02d}" if season else f"E{int(episode):02d}"
+            if episode_end:
+                part += f"-E{int(episode_end):02d}"
+            parts.append(part)
+        # 首段必须带季号，否则不是季集摘要（如只有 E16 的残缺文本）。
+        if not parts or not parts[0].startswith("S"):
+            return ""
+        return ", ".join(parts)
+
+    @staticmethod
+    def _added_item_count(raw: Mapping[str, Any]) -> Optional[int]:
+        """解析 Emby 入库 Title 里的新增项数，失败返回 None。"""
+        title = raw.get("Title")
+        if not isinstance(title, str):
+            return None
+        match = re.search(r"(?:已)?添加了\s*(\d{1,6})\s*项", title)
+        if not match:
+            match = re.search(r"added\s+(\d{1,6})\s+items?\b", title, flags=re.IGNORECASE)
+        if not match:
+            return None
+        count = int(match.group(1))
+        return count if count > 0 else None
+
     @classmethod
     def _base_context(cls, info: Any, action: str) -> Dict[str, Any]:
         raw = cls._raw_object(info)
@@ -681,6 +728,11 @@ class MediaServerNotifyCore:
             episode_name = item.get("Name") or item.get("title") or raw.get("Name")
             if episode_name and str(episode_name) not in str(title):
                 season_episode += f" - {episode_name}"
+        if not season_episode and action == "library_added":
+            # Emby library.new 聚合后 Item 是整部剧（Series 级），无季集字段；
+            # 季集只写在 payload 顶层 Description 首行，解析兜底。
+            season_episode = cls._description_season_episode(raw)
+        added_count = cls._added_item_count(raw) if action == "library_added" else None
         client = cls._first_text(
             getattr(info, "client", None), raw.get("ClientName"), raw.get("Client"),
             raw.get("App"), raw.get("AppName"), session.get("Client"),
@@ -742,6 +794,10 @@ class MediaServerNotifyCore:
             ),
             "event_details": cls._auth_details(raw) if action == "auth_failed" else "",
             "progress": progress,
+            # Emby 聚合入库一条事件可含多项，真实项数在 Title 里；
+            # 解析不到按 1 项计，聚合时再求和。
+            "_added_count": added_count or 1,
+            "file_count": str(added_count or 1),
             "tmdb_url": "",
             "media_source": "",
             "media_id": "",
@@ -754,12 +810,24 @@ class MediaServerNotifyCore:
         raw_session = raw.get("Session")
         raw_session_id = raw_session.get("Id") if isinstance(raw_session, dict) else None
         session = getattr(info, "session_id", None) or raw_session_id
+        item_id = getattr(info, "item_id", None)
+        if item_id in (None, "") and action in {"library_added", "library_deleted"}:
+            # Emby 聚合入库/删除的 Item 是 Series 级，宿主 item_id 为空；
+            # 并入 Item 自身 Id 等稳定标识，避免所有剧集共用同一去重键。
+            item = self._raw_item(info)
+            item_id = (
+                item.get("Id") or item.get("SeriesId")
+                or item.get("grandparentRatingKey") or item.get("ratingKey")
+            )
         parts = [
             context.get("server"), context.get("channel"), action,
-            getattr(info, "item_id", None),
+            item_id,
         ]
         if action.startswith("playback_"):
             parts.extend([session, context.get("user"), context.get("client"), context.get("device")])
+        elif action in {"library_added", "library_deleted"}:
+            # 同剧不同集/不同批次不互相去重，完全相同的重复 webhook 仍命中。
+            parts.append(context.get("season_episode"))
         elif action in {"auth_success", "auth_failed"}:
             parts.extend([
                 context.get("user"), context.get("ip"),
@@ -847,7 +915,17 @@ class MediaServerNotifyCore:
                 if value and value not in episodes:
                     episodes.append(value)
             context["season_episode"] = "、".join(episodes)
-            context["file_count"] = str(len(messages))
+            # Emby 聚合后一条事件可含多项，按各条真实项数求和，
+            # 解析不到项数的按 1 计。
+            total = 0
+            for message in messages:
+                try:
+                    count = int(message.get("_added_count") or 1)
+                except (TypeError, ValueError):
+                    count = 1
+                total += count if count > 0 else 1
+            context["_added_count"] = total
+            context["file_count"] = str(total)
             self._send_context("library_added", context, allow_stopped=allow_stopped)
 
     def _send_context(self, action: str, context: Dict[str, Any], *, allow_stopped: bool = False) -> None:

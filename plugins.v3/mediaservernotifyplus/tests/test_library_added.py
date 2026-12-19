@@ -1,0 +1,214 @@
+"""MediaServerNotifyPlus 入库通知季集/文件数/去重键回归测试。
+
+背景：Emby library.new 聚合后只发一条 Series 级 Item，季集在
+Description 首行、新增项数在 Title，插件原先都不读，导致入库通知
+无季集、文件数恒为 1、去重键跨剧碰撞（v3.1.9 修复）。
+"""
+
+import importlib.util
+import pathlib
+import unittest
+from types import SimpleNamespace
+
+_CORE_PATH = pathlib.Path(__file__).resolve().parent.parent / "core.py"
+_spec = importlib.util.spec_from_file_location("mediaservernotifyplus_core", _CORE_PATH)
+core = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(core)
+
+MediaServerNotifyCore = core.MediaServerNotifyCore
+
+
+def make_info(raw, **overrides):
+    fields = dict(
+        json_object=raw,
+        channel="emby",
+        server_name="家庭媒体库",
+        item_id=None,
+        item_type="TV",
+        season_id=None,
+        episode_id=None,
+        item_name="",
+        overview="",
+        image_url="",
+        user_name="",
+        client="",
+        device_name="",
+        percentage=None,
+        ip="",
+        session_id=None,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def series_added_raw(description, title, item_id="series-1", name="背后"):
+    return {
+        "Title": title,
+        "Description": description,
+        "Event": "library.new",
+        "Item": {"Id": item_id, "Name": name, "Type": "Series", "ProductionYear": 2025},
+    }
+
+
+class DescriptionSeasonEpisodeTest(unittest.TestCase):
+    def parse(self, description):
+        return MediaServerNotifyCore._description_season_episode(
+            {"Description": description}
+        )
+
+    def test_single_episode(self):
+        self.assertEqual(self.parse("S02 E16\n\nTmdbId: 291862"), "S02E16")
+
+    def test_range(self):
+        self.assertEqual(self.parse("S01 E13-E25\n\nTmdbId: 1"), "S01E13-E25")
+
+    def test_multi_segment(self):
+        self.assertEqual(
+            self.parse("S01 E01-E19, E21-E23, E25-E26, E28-E40"),
+            "S01E01-E19, E21-E23, E25-E26, E28-E40",
+        )
+
+    def test_range_variants(self):
+        self.assertEqual(self.parse("S1 E3-5"), "S01E03-E05")
+        self.assertEqual(self.parse("s02e07"), "S02E07")
+
+    def test_movie_description_not_filled(self):
+        self.assertEqual(self.parse("TmdbId: 12345"), "")
+        self.assertEqual(self.parse("一部电影的简介\nS01 E01"), "")
+
+    def test_garbage_does_not_raise(self):
+        for value in (None, 123, "", "   ", "S E", "E16", "第2季第16集", "S02 E16 完"):
+            self.assertEqual(self.parse(value), "", repr(value))
+
+
+class AddedItemCountTest(unittest.TestCase):
+    def parse(self, title):
+        return MediaServerNotifyCore._added_item_count({"Title": title})
+
+    def test_chinese_title(self):
+        self.assertEqual(self.parse("家庭媒体库上已添加了 1 项到 背后"), 1)
+        self.assertEqual(self.parse("家庭媒体库上已添加了 37 项到 某剧"), 37)
+
+    def test_english_title(self):
+        self.assertEqual(self.parse("Added 13 items to Some Show"), 13)
+        self.assertEqual(self.parse("added 1 item to Some Show"), 1)
+
+    def test_unparseable(self):
+        for value in (None, 42, "", "已添加了 0 项", "新入库通知"):
+            self.assertIsNone(self.parse(value), repr(value))
+
+
+class BaseContextTest(unittest.TestCase):
+    def context(self, raw, action="library_added", **overrides):
+        return MediaServerNotifyCore._base_context(make_info(raw, **overrides), action)
+
+    def test_series_added_fills_season_episode_and_count(self):
+        ctx = self.context(series_added_raw(
+            "S02 E16\n\nTmdbId: 291862", "家庭媒体库上已添加了 1 项到 背后"))
+        self.assertEqual(ctx["season_episode"], "S02E16")
+        self.assertEqual(ctx["file_count"], "1")
+        self.assertEqual(ctx["_added_count"], 1)
+
+    def test_series_added_range_count(self):
+        ctx = self.context(series_added_raw(
+            "S01 E13-E25", "家庭媒体库上已添加了 13 项到 某剧"))
+        self.assertEqual(ctx["season_episode"], "S01E13-E25")
+        self.assertEqual(ctx["file_count"], "13")
+
+    def test_movie_added_not_filled(self):
+        raw = {
+            "Title": "家庭媒体库上已添加了 1 项到 某电影",
+            "Description": "TmdbId: 999",
+            "Item": {"Id": "movie-1", "Name": "某电影", "Type": "Movie"},
+        }
+        ctx = self.context(raw, item_type="MOV")
+        self.assertEqual(ctx["season_episode"], "")
+        self.assertEqual(ctx["file_count"], "1")
+
+    def test_deleted_does_not_use_description(self):
+        # 删除事件 Description 格式未核实，不盲套兜底。
+        ctx = self.context(
+            series_added_raw("S02 E16", "已删除"), action="library_deleted")
+        self.assertEqual(ctx["season_episode"], "")
+
+    def test_episode_playback_regression(self):
+        raw = {
+            "Item": {
+                "Id": "ep-1", "Name": "老爷子，我要筑基了", "Type": "Episode",
+                "SeriesName": "光阴之外", "ParentIndexNumber": 1, "IndexNumber": 22,
+            },
+        }
+        ctx = self.context(raw, action="playback_started",
+                           item_id="ep-1", season_id=1, episode_id=22)
+        self.assertEqual(ctx["season_episode"], "S01E22 - 老爷子，我要筑基了")
+        self.assertEqual(ctx["title"], "光阴之外")
+
+
+class DedupeKeyTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = MediaServerNotifyCore()
+        self.plugin._initialize_core()
+
+    def key(self, raw, action="library_added", **overrides):
+        info = make_info(raw, **overrides)
+        ctx = MediaServerNotifyCore._base_context(info, action)
+        return self.plugin._dedupe_key(info, action, ctx)
+
+    def test_different_series_do_not_collide(self):
+        a = self.key(series_added_raw("S02 E16", "已添加了 1 项", item_id="s1"))
+        b = self.key(series_added_raw("S02 E16", "已添加了 1 项", item_id="s2", name="另一部"))
+        self.assertNotEqual(a, b)
+
+    def test_same_series_different_episode_do_not_collide(self):
+        a = self.key(series_added_raw("S02 E16", "已添加了 1 项"))
+        b = self.key(series_added_raw("S02 E17", "已添加了 1 项"))
+        self.assertNotEqual(a, b)
+
+    def test_identical_webhook_still_dedupes(self):
+        raw = series_added_raw("S02 E16", "已添加了 1 项")
+        self.assertEqual(self.key(raw), self.key(dict(raw)))
+
+    def test_playback_key_unchanged(self):
+        raw = {"Item": {"Id": "ep-1", "Name": "集", "Type": "Episode",
+                        "SeriesName": "剧", "ParentIndexNumber": 1, "IndexNumber": 2},
+               "Session": {"Id": "sess-1"}}
+        info = make_info(raw, item_id="ep-1", season_id=1, episode_id=2,
+                         session_id="sess-1", user_name="u")
+        ctx = MediaServerNotifyCore._base_context(info, "playback_started")
+        ctx["user"] = "u"
+        self.assertEqual(
+            self.plugin._dedupe_key(info, "playback_started", ctx),
+            "家庭媒体库|emby|playback_started|ep-1|sess-1|u||",
+        )
+
+
+class AggregateFlushTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = MediaServerNotifyCore()
+        self.plugin._initialize_core()
+        self.plugin._notification_type = "test"
+        self.sent = []
+        self.plugin.post_message = lambda **kwargs: self.sent.append(kwargs)
+
+    def queue(self, raw):
+        info = make_info(raw)
+        ctx = MediaServerNotifyCore._base_context(info, "library_added")
+        self.plugin._pending_messages.setdefault("k", []).append(ctx)
+
+    def test_flush_sums_added_counts_and_renders_season_episode(self):
+        self.queue(series_added_raw("S01 E13-E25", "已添加了 13 项到 某剧"))
+        self.queue(series_added_raw("S01 E26", "已添加了 1 项到 某剧"))
+        self.plugin._flush_aggregate("k")
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("已入库 14 个文件", self.sent[0]["title"])
+        self.assertIn("季集：S01E13-E25、S01E26", self.sent[0]["text"])
+
+    def test_flush_without_counts_falls_back_to_message_count(self):
+        self.queue(series_added_raw("", "新入库"))
+        self.queue(series_added_raw("", "新入库"))
+        self.plugin._flush_aggregate("k")
+        self.assertIn("已入库 2 个文件", self.sent[0]["title"])
+
+
+if __name__ == "__main__":
+    unittest.main()
