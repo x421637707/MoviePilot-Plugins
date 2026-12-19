@@ -1,8 +1,11 @@
 """洗版管理：按画质阈值扫描 Emby 媒体库，一键搜索更优版本并提交 MoviePilot 下载。
 
-移植自 Muvyo「洗版管理」一期核心：不达标扫描（增量缓存）、一键/定时自动洗版
-（单季上限保护）、放弃/恢复标记、洗版历史。插件本身不删除、不移动任何媒体文件，
-新版本入库与旧版本替换由 MoviePilot 下载整理链完成。
+移植自 Muvyo「洗版管理」核心并结合 MoviePilot 实际治理：不达标扫描（增量
+缓存、二级分类规则）、勾选/一键/定时洗版（单次总量上限、单季上限、预览
+确认、逐项回执）、提交冷却窗口与重试、放弃/恢复标记、洗版历史、完结剧
+整季包优先（默认关）。插件本身不删除、不移动任何媒体文件，新版本入库与
+旧版本替换由 MoviePilot 下载整理链完成；多版本保留/淘汰处置涉及删文件，
+本插件不自动执行。
 """
 
 from __future__ import annotations
@@ -27,8 +30,10 @@ from app.sdk.plugin import _PluginBase
 
 from .scanner import (
     DEFAULT_CONFIG, EmbyReader, effective_rule, extract_spec, fingerprint,
-    judge, normalize_config, rule_summary, spec_score, threshold_hash,
-    title_matches, title_spec,
+    is_season_pack, judge, normalize_config, plan_batch, resolution_tier,
+    rule_summary,
+    spec_score, threshold_hash, title_matches, title_season, title_spec,
+    unit_wash_state,
 )
 
 SCAN_JOB_ID = "scan"
@@ -40,6 +45,11 @@ STATE_KEY = "state"
 
 class ScanData(BaseModel):
     queued: bool = Field(description="是否已加入队列")
+    total: int = 0
+    eligible: int = 0
+    will_submit: int = 0
+    truncated: int = 0
+    limit: int = 0
 
 
 class ReportData(BaseModel):
@@ -49,6 +59,8 @@ class ReportData(BaseModel):
     report: Optional[Dict[str, Any]] = None
     ignored: List[str] = Field(default_factory=list)
     history: List[Dict[str, Any]] = Field(default_factory=list)
+    last_action: Optional[Dict[str, Any]] = None
+    limits: Dict[str, Any] = Field(default_factory=dict)
 
 
 class UnitRequest(BaseModel):
@@ -68,6 +80,22 @@ class SubmitRequest(BaseModel):
 
 class WashAllRequest(BaseModel):
     confirmed: bool = False
+    # scope 必须显式：selected=勾选的 keys（空选择拒绝，不等于全部）；
+    # all=全部待洗版单元（仍受单次总量上限截断）。
+    scope: str = "selected"
+    keys: List[str] = Field(default_factory=list)
+    only_failed: bool = False
+
+
+class PreviewRequest(BaseModel):
+    scope: str = "selected"
+    keys: List[str] = Field(default_factory=list)
+    only_failed: bool = False
+
+
+class HistoryResetRequest(BaseModel):
+    unit_key: str
+    confirmed: bool = False
 
 
 class HistoryData(BaseModel):
@@ -85,9 +113,9 @@ class MediaWashManager(_PluginBase):
     """洗版管理插件主类。"""
 
     plugin_name = "洗版管理"
-    plugin_desc = "按全局或二级分类画质规则扫描媒体库不达标条目，一键/定时自动搜索更优版本并提交 MoviePilot 下载整理。"
+    plugin_desc = "按全局或二级分类画质规则扫描媒体库不达标条目，勾选/一键/定时搜索更优版本并提交 MoviePilot 下载整理（单次总量上限与预览回执护栏）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.1"
     plugin_label = "媒体库,洗版,Emby"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -140,14 +168,18 @@ class MediaWashManager(_PluginBase):
              "summary": "搜索候选", "response_model": Response[Dict[str, Any]]},
             {"path": "/submit", "endpoint": self.api_submit, "methods": ["POST"], "auth": "bear",
              "summary": "提交候选下载", "response_model": Response[Dict[str, Any]]},
+            {"path": "/wash_preview", "endpoint": self.api_wash_preview, "methods": ["POST"], "auth": "bear",
+             "summary": "批量洗版预览（dry-run，不提交）", "response_model": Response[Dict[str, Any]]},
             {"path": "/wash_all", "endpoint": self.api_wash_all, "methods": ["POST"], "auth": "bear",
-             "summary": "一键洗版", "response_model": Response[ScanData]},
+             "summary": "一键/勾选洗版", "response_model": Response[ScanData]},
             {"path": "/ignore", "endpoint": self.api_ignore, "methods": ["POST"], "auth": "bear",
              "summary": "放弃/恢复洗版", "response_model": Response[ReportData]},
             {"path": "/history", "endpoint": self.api_history, "methods": ["GET"], "auth": "bear",
              "summary": "洗版历史", "response_model": Response[HistoryData]},
             {"path": "/history/clear", "endpoint": self.api_history_clear, "methods": ["POST"], "auth": "bear",
              "summary": "清空历史", "response_model": Response[HistoryData]},
+            {"path": "/history/reset", "endpoint": self.api_history_reset, "methods": ["POST"], "auth": "bear",
+             "summary": "重置单项已提交标记（允许重洗）", "response_model": Response[ReportData]},
         ]
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -155,7 +187,8 @@ class MediaWashManager(_PluginBase):
             return []
         services = []
         for key, func, name in (("scan_cron", self.run_scan, "洗版管理定时扫描"),
-                                ("wash_cron", self.run_wash_all, "洗版管理定时自动洗版")):
+                                ("wash_cron", lambda: self.run_wash_all(source="auto"),
+                                 "洗版管理定时自动洗版")):
             expr = self._config.get(key)
             if not expr:
                 continue
@@ -194,12 +227,37 @@ class MediaWashManager(_PluginBase):
         return Response(success=queued, message="已开始扫描" if queued else "扫描正在进行",
                         data=ScanData(queued=queued))
 
+    def _limits(self) -> Dict[str, Any]:
+        return {"batch_wash_limit": self._config["batch_wash_limit"],
+                "auto_wash_limit": self._config["auto_wash_limit"],
+                "retry_window_days": self._config["retry_window_days"],
+                "season_cap": self._config["season_cap"],
+                "whole_season_wash": self._config["whole_season_wash"]}
+
     def api_report(self) -> Response[ReportData]:
         state = self._state()
+        report = self.get_data(REPORT_KEY)
+        if report:
+            # 富化副本：每单元带洗版状态（冷却/可重试/上次失败），不改存档
+            report = dict(report)
+            window = self._config["retry_window_days"]
+            report["units"] = [
+                {**unit, "wash_state": unit_wash_state(
+                    state["history"], unit.get("key", ""), window)}
+                for unit in report.get("units") or []]
+        history = []
+        for record in state["history"][:50]:
+            item = dict(record)
+            if record.get("status") == "submitted":
+                ws = unit_wash_state(state["history"], record.get("unit_key", ""),
+                                     self._config["retry_window_days"])
+                item["retry_after"] = ws["retry_after"]
+                item["cooling"] = ws["state"] == "recent_submitted"
+            history.append(item)
         return Response(success=True, data=ReportData(
             running=self._is_running(), progress=self._progress, washing=self._washing,
-            report=self.get_data(REPORT_KEY), ignored=state["ignored"],
-            history=state["history"][:50]))
+            report=report, ignored=state["ignored"], history=history,
+            last_action=state.get("last_action"), limits=self._limits()))
 
     def api_options(self) -> Response[OptionsData]:
         try:
@@ -212,6 +270,8 @@ class MediaWashManager(_PluginBase):
                 config=dict(self._config), error=str(err)))
 
     def api_candidates(self, payload: UnitRequest) -> Response[Dict[str, Any]]:
+        if not self._enabled:
+            return Response(success=False, message="插件未启用", data={})
         unit = self._find_unit(payload.unit_key)
         if not unit:
             return Response(success=False, message="条目不存在，请重新扫描", data={})
@@ -225,17 +285,62 @@ class MediaWashManager(_PluginBase):
     def api_submit(self, payload: SubmitRequest) -> Response[Dict[str, Any]]:
         if not payload.confirmed:
             return Response(success=False, message="未确认，已取消", data={})
-        result = self._submit(payload.unit_key, payload.candidate_id)
+        if not self._enabled:
+            return Response(success=False, message="插件未启用", data={})
+        result = self._submit(payload.unit_key, payload.candidate_id, source="manual")
         return Response(success=result["submitted"], message=result["message"], data=result)
+
+    def _plan(self, scope: str, keys: List[str], only_failed: bool,
+              limit: int) -> Dict[str, Any]:
+        report = self.get_data(REPORT_KEY) or {}
+        state = self._state()
+        return plan_batch(report.get("units") or [], state["ignored"],
+                          state["history"], self._config,
+                          keys=None if scope == "all" else list(keys or []),
+                          only_failed=only_failed, limit=limit,
+                          subscribed=self._load_subscriptions(),
+                          downloading_titles=self._load_downloading_titles())
+
+    def api_wash_preview(self, payload: PreviewRequest) -> Response[Dict[str, Any]]:
+        """批量洗版 dry-run 预览：只算计划，不搜索、不提交。"""
+        if payload.scope not in ("all", "selected"):
+            return Response(success=False, message="scope 无效", data={})
+        if payload.scope == "selected" and not payload.keys:
+            return Response(success=False,
+                            message="未选择条目，已取消（空选择不会洗版全部）", data={})
+        plan = self._plan(payload.scope, payload.keys, payload.only_failed,
+                          self._config["batch_wash_limit"])
+        return Response(success=True, data=plan)
 
     def api_wash_all(self, payload: WashAllRequest) -> Response[ScanData]:
         if not payload.confirmed:
             return Response(success=False, message="未确认，已取消", data=ScanData(queued=False))
         if not self._enabled:
             return Response(success=False, message="插件未启用", data=ScanData(queued=False))
-        queued = self._queue(WASH_JOB_ID, self.run_wash_all, "洗版管理一键洗版")
-        return Response(success=queued, message="已开始一键洗版" if queued else "已有任务进行中",
-                        data=ScanData(queued=queued))
+        if payload.scope not in ("all", "selected"):
+            return Response(success=False, message="scope 无效", data=ScanData(queued=False))
+        if payload.scope == "selected" and not payload.keys:
+            return Response(success=False,
+                            message="未选择条目，已取消（空选择不会洗版全部）",
+                            data=ScanData(queued=False))
+        plan = self._plan(payload.scope, payload.keys, payload.only_failed,
+                          self._config["batch_wash_limit"])
+        keys = None if payload.scope == "all" else list(payload.keys)
+        queued = self._queue(
+            WASH_JOB_ID,
+            lambda: self.run_wash_all(keys=keys, source="batch",
+                                      only_failed=payload.only_failed),
+            "洗版管理批量洗版")
+        message = (f"已开始批量洗版：共 {plan['total']} 项，可处理 {plan['eligible']} 项，"
+                   f"本次最多提交 {plan['will_submit']} 项"
+                   + (f"，超出上限 {plan['truncated']} 项留待下次" if plan["truncated"] else "")
+                   ) if queued else "已有任务进行中"
+        return Response(success=queued, message=message,
+                        data=ScanData(queued=queued, total=plan["total"],
+                                      eligible=plan["eligible"],
+                                      will_submit=plan["will_submit"],
+                                      truncated=plan["truncated"],
+                                      limit=plan["limit"]))
 
     def api_ignore(self, payload: IgnoreRequest) -> Response[ReportData]:
         state = self._state()
@@ -256,6 +361,24 @@ class MediaWashManager(_PluginBase):
         state["history"] = []
         self.save_data(STATE_KEY, state)
         return Response(success=True, data=HistoryData(history=[]))
+
+    def api_history_reset(self, payload: HistoryResetRequest) -> Response[ReportData]:
+        """重置单项已提交标记：删该单元 submitted 历史，允许立即重洗。
+
+        只动插件自己的历史记录，不动下载任务与媒体文件。
+        """
+        if not payload.confirmed:
+            return Response(success=False, message="未确认，已取消",
+                            data=self.api_report().data)
+        state = self._state()
+        before = len(state["history"])
+        state["history"] = [h for h in state["history"]
+                            if not (h.get("unit_key") == payload.unit_key
+                                    and h.get("status") == "submitted")]
+        removed = before - len(state["history"])
+        self.save_data(STATE_KEY, state)
+        logger.info(f"洗版管理：重置已提交标记 {payload.unit_key}，删除 {removed} 条")
+        return self.api_report()
 
     def run_scan(self) -> None:
         if not self._acquire():
@@ -296,6 +419,13 @@ class MediaWashManager(_PluginBase):
                     skipped_items += len(items)
                     skipped_libraries.append(library["name"])
                     continue
+                series_status: Dict[str, str] = {}
+                if library.get("collection_type") == "tvshows":
+                    try:
+                        series_status = reader.series_status(library)
+                    except Exception as err:
+                        logger.warning(f"洗版管理：读取 {library['name']} 剧集状态失败"
+                                       f"（完结标记未知）：{err}")
                 for item in items:
                     total += 1
                     spec = extract_spec(item)
@@ -305,7 +435,8 @@ class MediaWashManager(_PluginBase):
                         reasons = hit.get("reasons") or []
                         cache_hits += 1
                     else:
-                        reasons = judge(spec, rule)
+                        reasons = judge(spec, rule,
+                                        "tv" if item.get("Type") == "Episode" else "movie")
                     new_cache[str(item.get("Id"))] = {"fp": fp, "reasons": reasons}
                     if reasons == ["无媒体信息"]:
                         no_info += 1
@@ -313,7 +444,8 @@ class MediaWashManager(_PluginBase):
                     if not reasons:
                         continue
                     below += 1
-                    self._add_unit(units, library, item, spec, reasons, rule)
+                    self._add_unit(units, library, item, spec, reasons, rule,
+                                   series_status.get(str(item.get("SeriesId") or ""), ""))
             previous = self.get_data(REPORT_KEY) or {}
             previous_keys = {u["key"] for u in previous.get("units") or []}
             unit_list = sorted(units.values(), key=lambda u: (u["title"], u["season"]))
@@ -347,7 +479,8 @@ class MediaWashManager(_PluginBase):
             self._progress = ""
             self._lock.release()
 
-    def _add_unit(self, units, library, item, spec, reasons, rule=None) -> None:
+    def _add_unit(self, units, library, item, spec, reasons, rule=None,
+                  series_status: str = "") -> None:
         is_tv = item.get("Type") == "Episode"
         season = int(item.get("ParentIndexNumber") or 0) if is_tv else 0
         episode = int(item.get("IndexNumber") or 0) if is_tv else 0
@@ -364,9 +497,14 @@ class MediaWashManager(_PluginBase):
             "rule_library": library["name"] if rule["source"] == "category" else "",
             "rule_source": rule["source"], "rule_summary": rule_summary(rule),
             "rule_summaries": [],
-            "episodes": [], "episode_count": 0,
+            "episodes": [], "episode_count": 0, "file_count": 0,
+            "series_status": series_status,
+            "ended": series_status.lower() == "ended",
             "reasons": [], "spec": spec, "score": spec_score(spec),
         })
+        if series_status and not unit.get("series_status"):
+            unit["series_status"] = series_status
+            unit["ended"] = series_status.lower() == "ended"
         # 同一片在多个库都有副本时合并为一个单元，库与规则摘要并列展示
         if library["name"] not in unit["libraries"]:
             unit["libraries"].append(library["name"])
@@ -381,7 +519,7 @@ class MediaWashManager(_PluginBase):
             unit["rule_summary"] = rule_summary(rule)
         if episode:
             unit["episodes"].append(episode)
-        unit["episode_count"] += 1
+        unit["file_count"] += 1
         for reason in reasons:
             if reason not in unit["reasons"]:
                 unit["reasons"].append(reason)
@@ -389,6 +527,8 @@ class MediaWashManager(_PluginBase):
             unit["spec"] = spec
             unit["score"] = spec_score(spec)
         unit["episodes"] = sorted(set(unit["episodes"]))
+        # 集数按去重集号计（多库副本不重复计数触发单季上限）；电影记 1 部
+        unit["episode_count"] = len(unit["episodes"]) if is_tv else 1
 
     async def _search(self, unit: Dict[str, Any]) -> List[Dict[str, Any]]:
         chain = SearchChain()
@@ -415,15 +555,41 @@ class MediaWashManager(_PluginBase):
                 pass  # TMDB ID 一致即视为匹配，种子标题语言不限
             elif not any(title_matches(unit["title"], title, mt) for mt in media_titles):
                 continue
+            # 季号明确标注且与目标季不一致的候选直接丢弃（防 S2 包洗 S1）
+            cand_season = title_season(title)
+            if (unit.get("kind") == "tv" and cand_season
+                    and int(unit.get("season") or 0)
+                    and cand_season != int(unit["season"])):
+                continue
             spec = title_spec(title)
+            pack = bool(unit.get("kind") == "tv"
+                        and is_season_pack(title, int(unit.get("season") or 0)))
             candidate_id = hashlib.md5(
                 f"{getattr(torrent, 'site_name', '')}|{title}|{getattr(torrent, 'size', 0)}".encode()
             ).hexdigest()[:16]
             if len(self._candidates) >= 400:
                 self._candidates.pop(next(iter(self._candidates)), None)
-            self._candidates[candidate_id] = {"context": context, "unit_key": unit["key"],
-                                              "title": title, "episodes": unit["episodes"]}
+            self._candidates[candidate_id] = {
+                "context": context, "unit_key": unit["key"], "title": title,
+                "episodes": unit["episodes"], "pack": pack,
+                "site_name": str(getattr(torrent, "site_name", "") or ""),
+                "size_gb": round(float(getattr(torrent, "size", 0) or 0) / 1024 ** 3, 2)}
             seeders = int(getattr(torrent, "seeders", 0) or 0)
+            # 体积上限过滤（Muvyo 同款）：整季/多集包按集数折算单集体积
+            size_gb = round(float(getattr(torrent, "size", 0) or 0) / 1024 ** 3, 2)
+            if unit.get("kind") == "tv":
+                cap = float(self._config.get("max_episode_size_gb") or 0)
+                cap_total = cap * max(1, len(unit.get("episodes") or [])) if cap else 0
+            else:
+                cap_total = float(self._config.get("max_movie_size_gb") or 0)
+            over_size = bool(cap_total and size_gb > cap_total)
+            # 不得降级：候选分辨率档低于现有档位时自动洗版不选（手动仍可见）
+            downgrade = bool(spec["height"] and resolution_tier(spec["height"])
+                             < resolution_tier((unit.get("spec") or {}).get("height"),
+                                               (unit.get("spec") or {}).get("width")))
+            # 完结整季洗版开启且该剧已完结：整季包优先（仍须更优+有种）
+            pack_bonus = 50 if (pack and self._config["whole_season_wash"]
+                                and unit.get("ended")) else 0
             candidates.append({
                 "id": candidate_id,
                 "site_name": str(getattr(torrent, "site_name", "") or ""),
@@ -433,18 +599,27 @@ class MediaWashManager(_PluginBase):
                 "resolution": spec["resolution"], "codec": spec["codec"],
                 "source": spec["source"], "hdr": spec["hdr"], "cn_sub": spec["cn_sub"],
                 "free": float(getattr(torrent, "downloadvolumefactor", 1) or 0) == 0,
-                "score": spec["score"] + min(30, seeders),
+                "pack": pack, "over_size": over_size, "downgrade": downgrade,
+                "score": spec["score"] + min(30, seeders) + pack_bonus,
                 "upgrade": spec["score"] > int(unit.get("score") or 0),
             })
         candidates.sort(key=lambda c: (c["upgrade"], c["score"], c["seeders"]), reverse=True)
         return candidates[: self._config["max_candidates"]]
 
-    def _submit(self, unit_key: str, candidate_id: str) -> Dict[str, Any]:
+    def _submit(self, unit_key: str, candidate_id: str,
+                source: str = "batch") -> Dict[str, Any]:
         cached = self._candidates.get(candidate_id)
         if not cached:
             return {"submitted": False, "message": "候选已过期，请重新搜索"}
+        if cached.get("unit_key") != unit_key:
+            return {"submitted": False, "message": "候选与条目不匹配，请重新搜索"}
         unit = self._find_unit(unit_key) or {}
-        episodes = set(cached["episodes"]) if unit.get("kind") == "tv" and cached["episodes"] else None
+        whole_season = bool(self._config["whole_season_wash"] and unit.get("ended")
+                            and cached.get("pack"))
+        episodes = None if whole_season else (
+            set(cached["episodes"]) if unit.get("kind") == "tv" and cached["episodes"] else None)
+        extra = {"source": source, "site": cached.get("site_name", ""),
+                 "size_gb": cached.get("size_gb", 0), "pack": bool(cached.get("pack"))}
         try:
             download_hash, error_msg = DownloadChain().download_single(
                 context=cached["context"], episodes=episodes,
@@ -453,22 +628,78 @@ class MediaWashManager(_PluginBase):
                 source="洗版管理", user_specified=True, return_detail=True)
         except Exception as err:
             logger.error(f"洗版管理：提交失败：{err}", exc_info=True)
-            self._record(unit, cached["title"], "failed", str(err))
+            self._record(unit, cached["title"], "failed", str(err), extra)
             return {"submitted": False, "message": f"提交失败：{err}"}
         if download_hash:
-            self._record(unit, cached["title"], "submitted", str(download_hash))
+            self._record(unit, cached["title"], "submitted", str(download_hash),
+                         {**extra, "download_hash": str(download_hash)})
             logger.info(f"洗版管理：已提交洗版 {cached['title']}")
             return {"submitted": True, "message": "已提交下载，MoviePilot 将自动整理入库",
                     "download_hash": str(download_hash)}
-        self._record(unit, cached["title"], "failed", str(error_msg or "下载器未接受"))
+        self._record(unit, cached["title"], "failed", str(error_msg or "下载器未接受"), extra)
         return {"submitted": False, "message": str(error_msg or "下载器未接受该资源")}
 
-    def run_wash_all(self) -> None:
+    def _load_subscriptions(self) -> Optional[set]:
+        """读 MP 当前订阅 {(TMDB ID, 季)}；查不到返回 None（计划里明示未检查）。
+
+        已有订阅的季 MP 本就在追更/洗版，批量自动洗版跳过防重复提交；
+        单项手动提交是用户显式选择，不受此限。
+        """
+        try:
+            from app.db.subscribe_oper import SubscribeOper
+            result = set()
+            for sub in SubscribeOper().list() or []:
+                media_id = str(getattr(sub, "media_id", "") or "")
+                if not media_id.isdigit():
+                    continue
+                source = str(getattr(sub, "media_source", "") or "").lower()
+                if source and source not in ("tmdb", "themoviedb"):
+                    continue
+                result.add((media_id, int(getattr(sub, "season", 0) or 0)))
+            return result
+        except Exception as err:
+            logger.warning(f"洗版管理：读取现有订阅失败，本轮未做订阅去重检查：{err}")
+            return None
+
+    def _load_downloading_titles(self) -> Optional[List[str]]:
+        """读 MP 进行中下载的种子标题；查不到返回 None（计划里明示未检查）。"""
+        try:
+            torrents = DownloadChain().downloading()
+        except Exception as err:
+            logger.warning(f"洗版管理：读取进行中下载失败，本轮未做下载去重检查：{err}")
+            return None
+        if torrents is None:
+            return []
+        if not isinstance(torrents, (list, tuple)):
+            logger.warning("洗版管理：进行中下载返回结构未知，本轮未做下载去重检查")
+            return None
+        titles = []
+        for torrent in torrents:
+            title = ""
+            if isinstance(torrent, dict):
+                title = str(torrent.get("title") or torrent.get("name") or "")
+            else:
+                title = str(getattr(torrent, "title", "")
+                            or getattr(torrent, "name", "") or "")
+            if title:
+                titles.append(title)
+        return titles
+
+    def run_wash_all(self, keys: Optional[List[str]] = None, source: str = "auto",
+                     only_failed: bool = False) -> None:
+        """批量/定时洗版：计划截断后逐项执行，逐项回执存 last_action。
+
+        keys=None 为全部单元（定时与一键全部）；勾选批量传显式 keys，
+        空选择已在 API 层拒绝。单次总量上限：手动 batch_wash_limit、
+        定时 auto_wash_limit，超出截断留待下次并在回执/通知明示。
+        """
         if not self._acquire():
             logger.info("洗版管理：已有任务进行中，跳过自动洗版")
             return
         self._washing = True
         try:
+            if self._stop_event is not None:
+                self._stop_event.clear()
             report = self.get_data(REPORT_KEY) or {}
             units = report.get("units") or []
             if not units:
@@ -479,42 +710,85 @@ class MediaWashManager(_PluginBase):
                     return
                 report = self.get_data(REPORT_KEY) or {}
                 units = report.get("units") or []
+            limit = (self._config["auto_wash_limit"] if source == "auto"
+                     else self._config["batch_wash_limit"])
             state = self._state()
-            ignored = set(state["ignored"])
-            done_keys = {h["unit_key"] for h in state["history"] if h.get("status") == "submitted"}
-            cap = self._config["season_cap"]
+            plan = plan_batch(units, state["ignored"], state["history"],
+                              self._config, keys=keys, only_failed=only_failed,
+                              limit=limit, subscribed=self._load_subscriptions(),
+                              downloading_titles=self._load_downloading_titles())
+            by_key = {u["key"]: u for u in units}
+            items: List[Dict[str, Any]] = []
             submitted = skipped = failed = 0
-            for unit in units:
-                if self._stop_event.is_set():
-                    break
-                if unit["key"] in ignored or unit["key"] in done_keys:
+            for item in plan["items"]:
+                if item["status"] != "eligible":
+                    # 计划层跳过/截断也进回执明示，不再静默
+                    if item["status"] == "truncated":
+                        items.append({**item, "message": item["reason"]})
+                    else:
+                        skipped += 1
+                        items.append({**item, "message": item["reason"]})
                     continue
-                if unit["kind"] == "tv" and cap and unit["episode_count"] > cap:
+                unit = by_key[item["unit_key"]]
+                if self._stop_event is not None and self._stop_event.is_set():
                     skipped += 1
-                    self._record(unit, "", "skipped",
-                                 f"单季不达标 {unit['episode_count']} 集超过上限 {cap}，跳过自动洗版")
+                    items.append({**item, "status": "skipped",
+                                  "message": "任务被停止，未处理"})
                     continue
                 self._progress = f"洗版 {unit['title']}"
                 try:
                     candidates = asyncio.run(self._search(unit))
                 except Exception as err:
                     failed += 1
-                    self._record(unit, "", "failed", f"搜索失败：{err}")
+                    self._record(unit, "", "failed", f"搜索失败：{err}",
+                                 {"source": source})
+                    items.append({**item, "status": "failed",
+                                  "message": f"搜索失败：{err}"})
                     continue
-                best = next((c for c in candidates if c["upgrade"] and c["seeders"] > 0), None)
+                best = next((c for c in candidates
+                             if c["upgrade"] and c["seeders"] > 0
+                             and not c.get("over_size")
+                             and not c.get("downgrade")), None)
                 if not best:
                     skipped += 1
-                    self._record(unit, "", "skipped", "未找到更优版本候选")
+                    self._record(unit, "", "skipped", "未找到更优版本候选",
+                                 {"source": source})
+                    items.append({**item, "status": "skipped",
+                                  "message": "未找到更优版本候选"})
                     continue
-                result = self._submit(unit["key"], best["id"])
+                result = self._submit(unit["key"], best["id"], source=source)
                 if result["submitted"]:
                     submitted += 1
+                    items.append({**item, "status": "submitted",
+                                  "message": best["title"]})
                 else:
                     failed += 1
-            logger.info(f"洗版管理：自动洗版完成，提交 {submitted}，跳过 {skipped}，失败 {failed}")
-            if self._config["notify"] and (submitted or failed):
-                self.post_message(mtype=MessageType.Plugin, title="【洗版管理】自动洗版完成",
-                                  text=f"提交 {submitted} 部/季，跳过 {skipped}，失败 {failed}")
+                    items.append({**item, "status": "failed",
+                                  "message": result["message"]})
+            summary = {
+                "action": "定时自动洗版" if source == "auto" else "批量洗版",
+                "source": source, "only_failed": bool(only_failed),
+                "total": plan["total"], "eligible": plan["eligible"],
+                "limit": limit, "will_submit": plan["will_submit"],
+                "truncated": plan["truncated"],
+                "subscriptions_checked": plan["subscriptions_checked"],
+                "downloads_checked": plan["downloads_checked"],
+                "submitted": submitted, "skipped": skipped, "failed": failed,
+                "items": items,
+                "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            state = self._state()
+            state["last_action"] = summary
+            self.save_data(STATE_KEY, state)
+            logger.info(f"洗版管理：{summary['action']}完成，共 {plan['total']} 项，"
+                        f"可处理 {plan['eligible']} 项，上限 {limit}，提交 {submitted}，"
+                        f"跳过 {skipped}，失败 {failed}，超出上限 {plan['truncated']} 项留待下次")
+            if self._config["notify"] and (submitted or failed or plan["truncated"]):
+                self.post_message(
+                    mtype=MessageType.Plugin, title="【洗版管理】自动洗版完成",
+                    text=(f"提交 {submitted} 部/季，跳过 {skipped}，失败 {failed}"
+                          + (f"，超出单次上限 {plan['truncated']} 项留待下次"
+                             if plan["truncated"] else "")))
         except Exception as err:
             logger.error(f"洗版管理：自动洗版失败：{err}", exc_info=True)
         finally:
@@ -546,15 +820,20 @@ class MediaWashManager(_PluginBase):
     def _state(self) -> Dict[str, Any]:
         state = self.get_data(STATE_KEY) or {}
         return {"ignored": list(state.get("ignored") or []),
-                "history": list(state.get("history") or [])}
+                "history": list(state.get("history") or []),
+                "last_action": state.get("last_action")}
 
-    def _record(self, unit: Dict[str, Any], candidate_title: str, status: str, detail: str) -> None:
+    def _record(self, unit: Dict[str, Any], candidate_title: str, status: str,
+                detail: str, extra: Optional[Dict[str, Any]] = None) -> None:
         state = self._state()
-        state["history"].insert(0, {
+        record = {
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "unit_key": unit.get("key", ""), "title": unit.get("title", ""),
             "season": unit.get("season", 0), "candidate": candidate_title,
             "status": status, "detail": detail,
-        })
+        }
+        if extra:
+            record.update(extra)
+        state["history"].insert(0, record)
         state["history"] = state["history"][:500]
         self.save_data(STATE_KEY, state)

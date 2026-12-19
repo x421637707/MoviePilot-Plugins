@@ -118,6 +118,8 @@ class CleanupPlan:
     subtitles_kept: List[str] = field(default_factory=list)
     root: Optional[str] = None
     cleanup_dirs: bool = False
+    # 不存在范围："" 目标在 / video 目标不在父目录在 / parent 目标与父目录均不在
+    absent_scope: str = ""
 
 
 @dataclass
@@ -141,6 +143,11 @@ class CleanupResult:
     leftovers_deleted: List[str] = field(
         default_factory=list
     )  # 视频/strm 全无后清理的其余文件
+    # 不存在范围："" / video / parent / dir（目录级目标不存在）
+    # parent/dir 且删除数为 0 时上层须告警未确认，不得报成功
+    absent_scope: str = ""
+    target_present: bool = False  # 计划时目标是否存在
+    parent_present: bool = False  # 计划时父目录是否存在
 
 
 @dataclass
@@ -160,6 +167,7 @@ class DirPlan:
     video_paths: Set[str] = field(default_factory=set)
     videos: int = 0
     snapshot: Set[Tuple[Any, ...]] = field(default_factory=set)
+    absent_scope: str = ""  # dir 表示目录级目标不存在
 
 
 class P115Cleaner:
@@ -292,8 +300,9 @@ class P115Cleaner:
                 if item is not None:
                     p.reason = "视频存在但父目录查询为空，状态矛盾，拒绝"
                     return p
-                p.ok = True  # 视频与目录均已不存在：幂等完成
+                p.ok = True  # 视频与目录均已不存在：不写，但上层须告警未确认
                 p.cleanup_dirs = False
+                p.absent_scope = "parent"
                 return p
             if parent.type != "dir":
                 raise ValueError("父路径不是目录")
@@ -353,6 +362,8 @@ class P115Cleaner:
                 p.subtitles_kept.append(f.name)
             else:
                 p.subtitles.append(f)
+        if not p.video_present:
+            p.absent_scope = "video"
         p.ok = True
         return p
 
@@ -363,6 +374,9 @@ class P115Cleaner:
         r = CleanupResult(
             video_path=plan.video_path,
             subtitles_kept=list(plan.subtitles_kept),
+            absent_scope=plan.absent_scope,
+            target_present=plan.video_present,
+            parent_present=plan.parent_item is not None,
         )
         if not plan.ok:
             r.reason = plan.reason
@@ -652,7 +666,8 @@ class P115Cleaner:
         try:
             item = self._get_item(storage, p.dir_path)
             if item is None:
-                p.ok = True  # 已不存在：幂等
+                p.ok = True  # 已不存在：不写，但上层须告警未确认
+                p.absent_scope = "dir"
                 return p
             if getattr(item, "type", "") != "dir":
                 p.reason = f"目标不是目录，拒绝: {p.dir_path}"
@@ -684,7 +699,13 @@ class P115Cleaner:
         """
         复核完整快照后递归删除并校验所有已知子项
         """
-        r = CleanupResult(video_path=plan.dir_path, mode="dir")
+        r = CleanupResult(
+            video_path=plan.dir_path,
+            mode="dir",
+            absent_scope=plan.absent_scope,
+            target_present=plan.present,
+            parent_present=plan.present,
+        )
         if not plan.ok:
             r.reason = plan.reason
             return r

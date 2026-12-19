@@ -59,6 +59,9 @@ class ConfigManager(BaseModel):
     """
 
     _plugin: Any = PrivateAttr(default=None)
+    # 首次 update_config 是启动时加载存量配置，不算用户改窗口，
+    # 不能据此清签到排期（否则每次重启都清，窗口后重启会漏签）
+    _config_loaded_once: bool = PrivateAttr(default=False)
 
     def bind_plugin(self, plugin: Any) -> None:
         """
@@ -175,7 +178,7 @@ class ConfigManager(BaseModel):
         validate_assignment=True,
     )
 
-    @field_validator("moviepilot_address", mode="before")
+    @field_validator("moviepilot_address", "sync_del_storage_id", mode="before")
     @classmethod
     def _normalize_moviepilot_address(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -947,6 +950,10 @@ class ConfigManager(BaseModel):
     sync_del_mediaservers: Optional[List[str]] = Field(
         default=None, description="同步删除媒体服务器"
     )
+    sync_del_storage_id: Optional[str] = Field(
+        default=None,
+        description="同步删除绑定的命名存储实例 ID（空=按 storage_module 类型取首个配置，旧行为；多账号时分身实例应填本账号存储的 ID）",
+    )
 
     share_strm_overwrite_check_enabled: bool = Field(
         default=False, description="分享STRM覆盖大小检查"
@@ -1120,6 +1127,17 @@ class ConfigManager(BaseModel):
                 key in updates for key in filename_template_keys
             )
 
+            # 签到窗口变更时清掉旧排期，下个 tick 按新窗口重排/补签；
+            # 键名须与 service/p115_checkin、service/hdhive_checkin 的
+            # scheduler _KEY_NEXT_RUN 保持一致
+            checkin_window_keys = {
+                "p115_checkin_time_range": "p115_checkin_next_run_ts",
+                "hdhive_checkin_time_range": "hdhive_checkin_next_run_ts",
+            }
+            old_checkin_windows = {
+                key: getattr(self, key) for key in checkin_window_keys
+            }
+
             validated = self._prepare_update(updates)
             keys = dict.fromkeys(
                 [*updates, "PLUGIN_CONFIG_PATH", "PLUGIN_TEMP_PATH", "data_path_owner"]
@@ -1127,6 +1145,21 @@ class ConfigManager(BaseModel):
             for key in keys:
                 if hasattr(validated, key):
                     setattr(self, key, getattr(validated, key))
+
+            if self._config_loaded_once and self._plugin is not None:
+                for key, next_key in checkin_window_keys.items():
+                    if key in updates and getattr(self, key) != old_checkin_windows[key]:
+                        try:
+                            self.save_plugin_data(next_key, None)
+                            logger.info(
+                                f"【配置管理器】{key} 已变更，清除旧签到排期"
+                            )
+                        except Exception:
+                            logger.warning(
+                                f"【配置管理器】清除旧签到排期失败: {next_key}",
+                                exc_info=True,
+                            )
+            self._config_loaded_once = True
 
             if "aliyundrive_token" in updates:
                 if not updates.get("aliyundrive_token"):

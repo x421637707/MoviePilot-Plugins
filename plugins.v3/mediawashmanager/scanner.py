@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import threading
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
@@ -28,7 +29,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "require_hdr": False,
     "require_cnsub": False,
     "min_channels": 0,
+    # Muvyo 扫描维度补充（全局生效，默认关/不限）：体积上限、最低音轨数、
+    # 无字幕轨视为不达标。体积超限候选在搜索/一键时自动过滤。
+    "max_movie_size_gb": 0,
+    "max_episode_size_gb": 0,
+    "min_audio_tracks": 0,
+    "require_subtitle": False,
     "season_cap": 50,
+    # 批量/定时单次提交总量上限（护栏，钳制 1-200，不允许 0=不限）；
+    # 超出部分明示截断、留待下次。
+    "batch_wash_limit": 20,
+    "auto_wash_limit": 20,
+    # 提交成功后跳过窗口（天）：窗口内不重复提交，过期可重试；0=不设窗口。
+    "retry_window_days": 7,
+    # 完结剧整季洗版：默认关；开启后已完结剧优先整季包候选且不按集过滤。
+    "whole_season_wash": False,
     "scan_cron": "",
     "wash_cron": "",
     "max_candidates": 20,
@@ -41,6 +56,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 RULE_KEYS = ("min_resolution", "require_codec", "min_bitrate_mbps",
              "require_hdr", "require_cnsub", "min_channels")
+EXTRA_RULE_KEYS = ("max_movie_size_gb", "max_episode_size_gb",
+                   "min_audio_tracks", "require_subtitle")
 
 CN_TAGS = {"chi", "zho", "zh", "zh-cn", "zh-sg", "zh-hans", "chs", "cht", "cmn", "yue",
            "zh-tw", "zh-hk", "zh-hant", "chinese"}
@@ -86,13 +103,14 @@ def normalize_category_rules(raw: Any) -> List[Dict[str, Any]]:
 
 def effective_rule(config: Dict[str, Any], library_name: str) -> Dict[str, Any]:
     """条目所属库的生效规则：配了分类规则整套覆盖全局，否则用全局阈值。"""
+    extras = {key: config.get(key) for key in EXTRA_RULE_KEYS}
     for rule in config.get("category_rules") or []:
         if rule.get("library") == library_name:
             return {"source": "category", "library": library_name,
                     "wash_enabled": bool(rule.get("wash_enabled", True)),
-                    **{key: rule.get(key) for key in RULE_KEYS}}
+                    **{key: rule.get(key) for key in RULE_KEYS}, **extras}
     return {"source": "global", "library": library_name, "wash_enabled": True,
-            **{key: config.get(key) for key in RULE_KEYS}}
+            **{key: config.get(key) for key in RULE_KEYS}, **extras}
 
 
 def rule_summary(rule: Dict[str, Any]) -> str:
@@ -131,7 +149,15 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
         "require_hdr": bool(raw.get("require_hdr")),
         "require_cnsub": bool(raw.get("require_cnsub")),
         "min_channels": max(0, _as_int(raw.get("min_channels"))),
+        "max_movie_size_gb": max(0.0, _as_float(raw.get("max_movie_size_gb"))),
+        "max_episode_size_gb": max(0.0, _as_float(raw.get("max_episode_size_gb"))),
+        "min_audio_tracks": max(0, _as_int(raw.get("min_audio_tracks"))),
+        "require_subtitle": bool(raw.get("require_subtitle")),
         "season_cap": max(0, _as_int(raw.get("season_cap"), 50)),
+        "batch_wash_limit": min(200, max(1, _as_int(raw.get("batch_wash_limit"), 20))),
+        "auto_wash_limit": min(200, max(1, _as_int(raw.get("auto_wash_limit"), 20))),
+        "retry_window_days": min(90, max(0, _as_int(raw.get("retry_window_days"), 7))),
+        "whole_season_wash": bool(raw.get("whole_season_wash")),
         "scan_cron": str(raw.get("scan_cron") or "").strip(),
         "wash_cron": str(raw.get("wash_cron") or "").strip(),
         "max_candidates": min(50, max(1, _as_int(raw.get("max_candidates"), 20))),
@@ -142,24 +168,62 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
 
 
 def threshold_hash(config: Dict[str, Any]) -> str:
-    """全局阈值+分类规则的指纹，任一变化都使增量缓存失效、全量重检。"""
+    """全局阈值+分类规则的指纹，任一变化都使增量缓存失效、全量重检。
+
+    judge_v 是判定逻辑版本：v2 起分辨率宽高任一达标即算该档（修宽银幕
+    误判），升级后旧缓存结论作废、全量重检一次。
+    """
     payload = json.dumps(
-        {**{k: config.get(k) for k in RULE_KEYS},
+        {**{k: config.get(k) for k in RULE_KEYS + EXTRA_RULE_KEYS},
+         "judge_v": 2,
          "category_rules": normalize_category_rules(config.get("category_rules"))},
         sort_keys=True, ensure_ascii=False)
     return hashlib.md5(payload.encode()).hexdigest()[:12]
 
 
-def resolution_label(height: int) -> str:
-    if height >= 1800:
-        return "2160p"
-    if height >= 1000:
-        return "1080p"
-    if height >= 700:
-        return "720p"
-    if height >= 560:
-        return "576p"
-    return f"{height}p" if height else "未知"
+# 分辨率档位（名义 p 值）。横屏宽银幕高度被裁切（1920×804 是 1080p 档），
+# 只看高度会误判；判定改为宽高任一达标即算该档。竖屏则以短边（宽）为
+# p 值基准、长边需达到 16:9 全幅高度才算该档，避免 1080×1920 被算 2160p。
+RESOLUTION_TIERS = (2160, 1440, 1080, 720, 576)
+
+
+def resolution_tier(height: int, width: int = 0) -> int:
+    """宽高归一到名义分辨率档位，0 表示未知。"""
+    height, width = _as_int(height), _as_int(width)
+    if not height and not width:
+        return 0
+    for tier in RESOLUTION_TIERS:
+        if meets_resolution(height, width, tier, label_tolerance=True):
+            return tier
+    return min(height, width) if height and width else height or width
+
+
+def meets_resolution(height: int, width: int, min_res: int,
+                     label_tolerance: bool = False) -> bool:
+    """是否达到 min_res 档：宽高任一达标即算（竖屏按短边/全幅长边）。
+
+    判定容差 0.9（与旧版一致，容忍轻微裁切）；标签分档容差更宽，
+    只用于显示名义档位。
+    """
+    height, width, min_res = _as_int(height), _as_int(width), _as_int(min_res)
+    if not min_res:
+        return True
+    if not height and not width:
+        return False
+    factor = 0.84 if label_tolerance else 0.9
+    short_req = min_res * factor
+    long_req = min_res * 16 / 9 * factor
+    if width and height and height > width:
+        # 竖屏：宽是短边（p 值），高需达 16:9 全幅才算该档
+        return width >= short_req or height >= long_req
+    return height >= short_req or width >= long_req
+
+
+def resolution_label(height: int, width: int = 0) -> str:
+    tier = resolution_tier(height, width)
+    if tier in RESOLUTION_TIERS:
+        return f"{tier}p"
+    return f"{tier}p" if tier else "未知"
 
 
 def _codec_label(codec: str) -> str:
@@ -181,7 +245,9 @@ def extract_spec(item: Dict[str, Any]) -> Dict[str, Any]:
     source = sources[0] if sources else {}
     streams = item.get("MediaStreams") or source.get("MediaStreams") or []
     videos = [s for s in streams if s.get("Type") == "Video"]
-    video = max(videos, key=lambda s: _as_int(s.get("Height")), default={})
+    video = max(videos,
+                key=lambda s: _as_int(s.get("Width")) * _as_int(s.get("Height")),
+                default={})
     audios = [s for s in streams if s.get("Type") == "Audio"]
     audio = next((s for s in audios if s.get("IsDefault")), audios[0] if audios else {})
     subs = [s for s in streams if s.get("Type") == "Subtitle"]
@@ -206,7 +272,7 @@ def extract_spec(item: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "height": height,
         "width": width,
-        "resolution": resolution_label(height),
+        "resolution": resolution_label(height, width),
         "codec": _codec_label(str(video.get("Codec") or "")),
         "bitrate_mbps": round(bitrate / 1_000_000, 2) if bitrate else 0,
         "hdr": hdr,
@@ -214,20 +280,26 @@ def extract_spec(item: Dict[str, Any]) -> Dict[str, Any]:
         "channels": _as_int(audio.get("Channels")),
         "cn_audio": any(_is_cn(s) for s in audios),
         "cn_sub": any(_is_cn(s) for s in subs),
+        "audio_tracks": len(audios),
+        "subtitle_tracks": len(subs),
         "size_gb": round(_as_int(source.get("Size")) / 1024 ** 3, 2),
         "file_name": name,
-        "has_info": bool(height or video.get("Codec")),
+        "has_info": bool(height or width or video.get("Codec")),
     }
 
 
-def judge(spec: Dict[str, Any], config: Dict[str, Any]) -> List[str]:
+def judge(spec: Dict[str, Any], config: Dict[str, Any],
+          kind: str = "movie") -> List[str]:
     """返回不达标原因列表，空列表表示达标；无媒体信息返回特殊标记。"""
     if not spec.get("has_info"):
         return ["无媒体信息"]
     reasons: List[str] = []
     min_res = _as_int(config.get("min_resolution"))
-    if min_res and spec["height"] and spec["height"] < min_res * 0.9:
-        reasons.append(f"分辨率 {spec['resolution']} < {min_res}p")
+    if min_res and (spec.get("height") or spec.get("width")) and not meets_resolution(
+            spec.get("height"), spec.get("width"), min_res):
+        dims = (f"（{spec['width']}×{spec['height']}）"
+                if spec.get("width") and spec.get("height") else "")
+        reasons.append(f"分辨率 {spec['resolution']}{dims} < {min_res}p")
     require_codec = str(config.get("require_codec") or "").lower()
     if require_codec and spec["codec"].lower() != require_codec:
         reasons.append(f"编码 {spec['codec'] or '未知'} 非 {require_codec.upper()}")
@@ -241,14 +313,24 @@ def judge(spec: Dict[str, Any], config: Dict[str, Any]) -> List[str]:
     min_ch = _as_int(config.get("min_channels"))
     if min_ch and spec["channels"] and spec["channels"] < min_ch:
         reasons.append(f"声道 {spec['channels']} < {min_ch}")
+    size_cap = _as_float(config.get("max_episode_size_gb" if kind == "tv"
+                                    else "max_movie_size_gb"))
+    if size_cap and spec.get("size_gb") and spec["size_gb"] > size_cap:
+        reasons.append(f"体积 {spec['size_gb']}GB 超上限 {size_cap:g}GB")
+    min_tracks = _as_int(config.get("min_audio_tracks"))
+    if min_tracks and _as_int(spec.get("audio_tracks")) < min_tracks:
+        reasons.append(f"音轨 {spec.get('audio_tracks', 0)} < {min_tracks}")
+    if config.get("require_subtitle") and not _as_int(spec.get("subtitle_tracks")):
+        reasons.append("无字幕轨")
     return reasons
 
 
 def spec_score(spec: Dict[str, Any]) -> int:
     """粗略质量分，用于候选与现有规格比较。"""
     score = 0
-    height = _as_int(spec.get("height"))
-    score += 400 if height >= 1800 else 300 if height >= 1000 else 200 if height >= 700 else 100 if height else 0
+    tier = resolution_tier(spec.get("height"), spec.get("width"))
+    score += {2160: 400, 1440: 350, 1080: 300, 720: 200, 576: 120}.get(
+        tier, 100 if tier else 0)
     score += {"AV1": 40, "H265": 35, "VP9": 25, "H264": 10}.get(str(spec.get("codec") or ""), 0)
     if spec.get("hdr"):
         score += 30
@@ -262,8 +344,10 @@ def title_spec(title: str) -> Dict[str, Any]:
     """从种子标题推断规格并评分。"""
     text = title or ""
     height = 2160 if re.search(r"(?i)2160p|4k|uhd", text) else \
+        1440 if re.search(r"(?i)1440p|2k", text) else \
         1080 if re.search(r"(?i)1080[pi]", text) else \
-        720 if re.search(r"(?i)720p", text) else 0
+        720 if re.search(r"(?i)720p", text) else \
+        576 if re.search(r"(?i)576[pi]|480p", text) else 0
     codec = "H265" if re.search(r"(?i)hevc|x265|h\.?265", text) else \
         "AV1" if re.search(r"(?i)\bav1\b", text) else \
         "H264" if re.search(r"(?i)avc|x264|h\.?264", text) else ""
@@ -288,14 +372,205 @@ def _norm_title(text: str) -> str:
 
 
 def title_matches(unit_title: str, candidate_title: str, media_title: str = "") -> bool:
-    """候选匹配校验：媒体标题相等/包含，或种子标题含完整剧名短语，防止标题搜索误配。"""
+    """候选匹配校验，防止标题搜索误配（如 Running Man 搜出 The Running Man）。
+
+    媒体标题须与单元标题归一化后完全相等才算命中（包含不算，繁花≠繁花似锦）；
+    种子标题须以完整片名开头（容忍字幕组括号前缀与年份前缀），中文片名
+    也可作为独立词出现在标题中部（前后不能连着其他汉字）。
+    """
     unit = _norm_title(unit_title)
     if not unit:
         return False
-    media = _norm_title(media_title)
-    if media and (media == unit or unit in media or media in unit):
+    if media_title and _norm_title(media_title) == unit:
         return True
-    return unit in _norm_title(candidate_title)
+    text = candidate_title or ""
+    # 去掉字幕组/站点括号前缀
+    text = re.sub(r"^\s*(\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）)\s*", "", text)
+    unit_tokens = re.findall(r"[0-9a-z]+|[\u4e00-\u9fff]+", (unit_title or "").lower())
+    cand_tokens = re.findall(r"[0-9a-z]+|[\u4e00-\u9fff]+", text.lower())
+    if cand_tokens and re.fullmatch(r"(19|20)\d{2}", cand_tokens[0]):
+        cand_tokens = cand_tokens[1:]
+    if not unit_tokens or not cand_tokens:
+        return False
+    # 种子标题以完整片名（逐词相等）开头：Running Man S01E01 ✓，
+    # The Running Man ✗，繁花似锦 ✗（整词不等），繁花 Blossoms ✓
+    if cand_tokens[:len(unit_tokens)] == unit_tokens:
+        return True
+    # 中文片名可作为独立词出现在标题中部（Blossoms Shanghai 繁花 2023）
+    if re.search(r"[\u4e00-\u9fff]", unit_title or ""):
+        joined = " ".join(cand_tokens)
+        return " ".join(unit_tokens) in joined.split(" ") or any(
+            cand_tokens[i:i + len(unit_tokens)] == unit_tokens
+            for i in range(len(cand_tokens) - len(unit_tokens) + 1))
+    return False
+
+
+def is_season_pack(title: str, season: int = 0) -> bool:
+    """候选标题是否像整季包：Sxx 后不跟集号、Season x、全集/整季/Complete。
+
+    只作启发式偏好信号（完结整季洗版开启时优先、且不按集过滤提交），
+    不单独决定提交——仍需评分更优与做种等原有条件。
+    """
+    text = title or ""
+    if re.search(r"(?i)\bS\d{1,2}E\d{1,3}\b", text):
+        return False  # 明确单集/多集标记，不是整季包
+    if re.search(r"全集|整季|全季|全\d+集", text):
+        return True
+    if re.search(r"(?i)\bcomplete\b.*\b(season|series)\b|\bseason\s*pack\b", text):
+        return True
+    if season:
+        if re.search(rf"(?i)\bS0?{int(season)}\b(?!\s*E\d)", text):
+            return True
+        if re.search(rf"(?i)\bSeason\s*0?{int(season)}\b", text):
+            return True
+        if re.search(rf"第\s*{int(season)}\s*季", text):
+            return True
+    return bool(re.search(r"(?i)\bS\d{1,2}\b(?!\s*E\d)|\bSeason\s*\d{1,2}\b", text))
+
+
+def title_season(title: str) -> int:
+    """种子标题里明确标注的季号（Sxx/Season x/第x季），无标注返回 0。"""
+    text = title or ""
+    match = re.search(r"(?i)\bS(\d{1,2})(?:E\d{1,3})?\b", text)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"(?i)\bSeason\s*(\d{1,2})\b", text)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"第\s*(\d{1,2})\s*季", text)
+    if match:
+        return int(match.group(1))
+    cn = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+          "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+    match = re.search(r"第\s*([一二三四五六七八九十])\s*季", text)
+    return cn.get(match.group(1), 0) if match else 0
+
+
+def cap_units(units: List[Dict[str, Any]], limit: int):
+    """批量上限截断：返回 (本次处理, 超出上限数)。"""
+    limit = max(1, _as_int(limit, 20))
+    return units[:limit], max(0, len(units) - limit)
+
+
+def _parse_time(text: Any) -> Optional[datetime]:
+    try:
+        return datetime.strptime(str(text or ""), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def unit_wash_state(history: List[Dict[str, Any]], unit_key: str,
+                    window_days: int, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """单元洗版状态：最近一次记录 + 提交冷却窗口。
+
+    state: none（无记录）/ recent_submitted（窗口内已提交，跳过）/
+    submitted_expired（已提交但过窗口，可重试）/ failed / skipped。
+    旧版 submitted 永久跳过，v1.2.0 起改为有界窗口（默认 7 天）。
+    """
+    now = now or datetime.now()
+    records = [h for h in history or [] if h.get("unit_key") == unit_key]
+    if not records:
+        return {"state": "none", "last_time": "", "last_status": "",
+                "retry_after": "", "days_left": 0}
+    latest = records[0]  # 历史头插，首条即最近
+    last_status = str(latest.get("status") or "")
+    result = {"state": last_status or "none",
+              "last_time": str(latest.get("time") or ""),
+              "last_status": last_status, "retry_after": "", "days_left": 0}
+    if last_status == "submitted":
+        submitted_at = _parse_time(latest.get("time"))
+        window = max(0, _as_int(window_days, 7))
+        if submitted_at and window:
+            retry_after = submitted_at + timedelta(days=window)
+            if now < retry_after:
+                delta = retry_after - now
+                result.update(state="recent_submitted",
+                              retry_after=retry_after.strftime("%Y-%m-%d %H:%M:%S"),
+                              days_left=max(1, delta.days + (1 if delta.seconds else 0)))
+                return result
+        result["state"] = "submitted_expired"
+    return result
+
+
+def plan_batch(units: List[Dict[str, Any]], ignored: Any,
+               history: List[Dict[str, Any]], config: Dict[str, Any],
+               keys: Optional[List[str]] = None, only_failed: bool = False,
+               limit: int = 20,
+               subscribed: Optional[set] = None,
+               downloading_titles: Optional[List[str]] = None) -> Dict[str, Any]:
+    """批量洗版计划（dry-run 预览与实际执行共用同一判定，保证所见即所行）。
+
+    keys=None 表示全部单元（调用方须显式区分「全部」与「空选择」，
+    空选择在 API 层拒绝，不会落到这里当全部）。subscribed 为已订阅
+    {(tmdb_id, season)} 集合，None 表示未能查询（结果里明示未检查）。
+    可处理单元按「最久未尝试优先、不达标集数多优先」排序后截断到
+    limit，超出明示 truncated 留待下次，避免同一批无候选条目长期堵队。
+    """
+    ignored_set = set(ignored or [])
+    season_cap = _as_int(config.get("season_cap"), 50)
+    window = _as_int(config.get("retry_window_days"), 7)
+    wanted = set(keys) if keys is not None else None
+    considered = [u for u in units or [] if wanted is None or u.get("key") in wanted]
+    items: List[Dict[str, Any]] = []
+    eligible: List[Dict[str, Any]] = []
+    for unit in considered:
+        state = unit_wash_state(history, unit.get("key", ""), window)
+        item = {"unit_key": unit.get("key", ""), "title": unit.get("title", ""),
+                "season": unit.get("season", 0), "kind": unit.get("kind", ""),
+                "episode_count": unit.get("episode_count", 0),
+                "wash_state": state["state"], "retry_after": state["retry_after"],
+                "status": "eligible", "reason": ""}
+        if unit.get("key") in ignored_set:
+            item.update(status="skipped_ignored", reason="已放弃洗版")
+        elif state["state"] == "recent_submitted":
+            item.update(status="skipped_recent",
+                        reason=f"{window} 天内已提交，{state['retry_after']} 后可重试")
+        elif only_failed and state["state"] not in ("failed", "skipped"):
+            item.update(status="skipped_not_failed", reason="上次未失败/未跳过")
+        elif (subscribed is not None and unit.get("tmdb_id")
+              and (str(unit["tmdb_id"]), int(unit.get("season") or 0)) in subscribed):
+            item.update(status="skipped_subscribed",
+                        reason="MoviePilot 已有该季订阅，不重复提交")
+        elif (downloading_titles and any(
+                title_matches(str(unit.get("title") or ""), torrent_title)
+                and (not unit.get("season")
+                     or not title_season(torrent_title)
+                     or title_season(torrent_title) == int(unit["season"]))
+                for torrent_title in downloading_titles)):
+            item.update(status="skipped_downloading",
+                        reason="已有同名下载进行中，不重复提交")
+        elif (unit.get("kind") == "tv" and season_cap
+              and _as_int(unit.get("episode_count")) > season_cap):
+            item.update(status="skipped_season_cap",
+                        reason=f"单季不达标 {unit.get('episode_count')} 集超过上限 {season_cap}")
+        else:
+            eligible.append((unit, item))
+        items.append(item)
+    eligible.sort(key=lambda pair: (
+        unit_wash_state(history, pair[0].get("key", ""), window)["last_time"] or "",
+        -_as_int(pair[0].get("episode_count")), str(pair[0].get("title") or "")))
+    selected, truncated = cap_units([pair[0] for pair in eligible], limit)
+    selected_keys = {u.get("key") for u in selected}
+    for unit, item in eligible:
+        if unit.get("key") not in selected_keys:
+            item.update(status="truncated",
+                        reason=f"超出单次上限 {max(1, _as_int(limit, 20))} 项，留待下次")
+    counts: Dict[str, int] = {}
+    for item in items:
+        counts[item["status"]] = counts.get(item["status"], 0) + 1
+    return {
+        "total": len(considered),
+        "eligible": len(eligible),
+        "limit": max(1, _as_int(limit, 20)),
+        "will_submit": len(selected),
+        "truncated": truncated,
+        "only_failed": bool(only_failed),
+        "subscriptions_checked": subscribed is not None,
+        "downloads_checked": downloading_titles is not None,
+        "counts": counts,
+        "items": items,
+        "selected_keys": [u.get("key") for u in selected],
+    }
 
 
 class EmbyReader:
@@ -363,6 +638,30 @@ class EmbyReader:
             }, timeout=180) or {}
             batch = payload.get("Items") or []
             result.extend(batch)
+            start += len(batch)
+            if not batch or start >= int(payload.get("TotalRecordCount") or 0):
+                return result
+
+    def series_status(self, library: Dict[str, Any]) -> Dict[str, str]:
+        """电视剧库的剧集状态 {SeriesId: Status}（Ended/Continuing）。
+
+        完结判定以 Emby Series 的 Status 为准；查询失败返回空表，
+        调用方按未知处理（不误标完结）。
+        """
+        if library.get("collection_type") != "tvshows":
+            return {}
+        result: Dict[str, str] = {}
+        start = 0
+        while True:
+            payload = self._get(f"/Users/{self.user_id()}/Items", {
+                "ParentId": library["id"], "Recursive": "true",
+                "IncludeItemTypes": "Series", "Fields": "Status",
+                "Limit": 500, "StartIndex": start,
+            }, timeout=120) or {}
+            batch = payload.get("Items") or []
+            for item in batch:
+                if item.get("Id") and item.get("Status"):
+                    result[str(item["Id"])] = str(item["Status"])
             start += len(batch)
             if not batch or start >= int(payload.get("TotalRecordCount") or 0):
                 return result

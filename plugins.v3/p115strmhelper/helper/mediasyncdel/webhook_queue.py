@@ -18,6 +18,8 @@ class SyncDelWebhookTask:
     :param del_source (bool): 是否删除源文件
     :param p115_library_path (str): 115 媒体库路径映射
     :param p115_force_delete_files (bool): 是否强制删除无 TMDB 的文件
+    :param sync_del_storage_id (str): 同步删除绑定的命名存储实例 ID（入队时快照，
+        防排队期间改配置串账号；空=旧行为按类型取首个配置）
     """
 
     event_data: WebhookEventInfo
@@ -26,6 +28,7 @@ class SyncDelWebhookTask:
     del_source: bool
     p115_library_path: Optional[str]
     p115_force_delete_files: bool
+    sync_del_storage_id: Optional[str] = None
 
 
 class SyncDelWebhookQueue(WorkerQueue):
@@ -66,6 +69,9 @@ class SyncDelWebhookQueue(WorkerQueue):
                     del_source=task.del_source,
                     p115_library_path=task.p115_library_path,
                     p115_force_delete_files=task.p115_force_delete_files,
+                    sync_del_storage_id=getattr(
+                        task, "sync_del_storage_id", None
+                    ),
                 )
             except Exception as e:
                 logger.error(

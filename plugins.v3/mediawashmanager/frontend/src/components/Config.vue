@@ -76,6 +76,24 @@
               <v-col cols="6" md="4">
                 <v-switch v-model="config.require_cnsub" label="要求中文字幕" color="primary" inset hide-details />
               </v-col>
+              <v-col cols="12" md="4">
+                <v-text-field v-model.number="config.max_movie_size_gb" label="电影体积上限 GB（0 不限）"
+                  type="number" min="0" variant="outlined" density="compact"
+                  hint="超限标不达标，候选超限自动过滤" persistent-hint />
+              </v-col>
+              <v-col cols="12" md="4">
+                <v-text-field v-model.number="config.max_episode_size_gb" label="单集体积上限 GB（0 不限）"
+                  type="number" min="0" variant="outlined" density="compact"
+                  hint="整季包按集数折算单集体积" persistent-hint />
+              </v-col>
+              <v-col cols="12" md="4">
+                <v-text-field v-model.number="config.min_audio_tracks" label="最低音轨数（0 不查）"
+                  type="number" min="0" variant="outlined" density="compact" />
+              </v-col>
+              <v-col cols="6" md="4">
+                <v-switch v-model="config.require_subtitle" label="无字幕轨视为不达标"
+                  color="primary" inset hide-details />
+              </v-col>
             </v-row>
           </v-card-text>
         </v-card>
@@ -152,9 +170,31 @@
             <div class="text-subtitle-1 font-weight-bold mb-3">洗版执行</div>
             <v-row dense>
               <v-col cols="12" md="4">
+                <v-text-field v-model.number="config.batch_wash_limit" label="单次批量洗版上限（项）"
+                  type="number" min="1" max="200" variant="outlined" density="compact"
+                  hint="勾选/一键洗版单次最多提交项数，超出留待下次" persistent-hint />
+              </v-col>
+              <v-col cols="12" md="4">
+                <v-text-field v-model.number="config.auto_wash_limit" label="定时自动洗版上限（项/轮）"
+                  type="number" min="1" max="200" variant="outlined" density="compact"
+                  hint="定时洗版每轮最多提交项数" persistent-hint />
+              </v-col>
+              <v-col cols="12" md="4">
+                <v-text-field v-model.number="config.retry_window_days" label="提交后冷却窗口（天）"
+                  type="number" min="0" max="90" variant="outlined" density="compact"
+                  hint="窗口内不重复提交，过期可重试；0 不设窗口" persistent-hint />
+              </v-col>
+              <v-col cols="12" md="4">
                 <v-text-field v-model.number="config.season_cap" label="单季自动处理上限（集）"
                   type="number" min="0" variant="outlined" density="compact"
                   hint="超过上限的季跳过自动洗版，0 不限" persistent-hint />
+              </v-col>
+              <v-col cols="12" md="8">
+                <v-switch v-model="config.whole_season_wash" color="primary" inset hide-details
+                  label="完结剧整季洗版（已完结剧优先整季包、不按集过滤）" />
+                <div class="text-caption text-medium-emphasis">
+                  默认关。开启后仅对 Emby 标记已完结的剧生效，仍受批量/单季上限与更优版本条件约束。
+                </div>
               </v-col>
               <v-col cols="12" md="4">
                 <v-text-field v-model.number="config.max_candidates" label="候选显示数量"
@@ -224,7 +264,15 @@ const config = reactive({
   require_hdr: false,
   require_cnsub: false,
   min_channels: 0,
+  max_movie_size_gb: 0,
+  max_episode_size_gb: 0,
+  min_audio_tracks: 0,
+  require_subtitle: false,
   season_cap: 50,
+  batch_wash_limit: 20,
+  auto_wash_limit: 20,
+  retry_window_days: 7,
+  whole_season_wash: false,
   scan_cron: '',
   wash_cron: '',
   max_candidates: 20,
@@ -318,7 +366,15 @@ function saveConfig() {
     require_hdr: !!config.require_hdr,
     require_cnsub: !!config.require_cnsub,
     min_channels: Number(config.min_channels) || 0,
+    max_movie_size_gb: Number(config.max_movie_size_gb) || 0,
+    max_episode_size_gb: Number(config.max_episode_size_gb) || 0,
+    min_audio_tracks: Number(config.min_audio_tracks) || 0,
+    require_subtitle: !!config.require_subtitle,
     season_cap: Number(config.season_cap) || 0,
+    batch_wash_limit: Math.min(200, Math.max(1, Number(config.batch_wash_limit) || 20)),
+    auto_wash_limit: Math.min(200, Math.max(1, Number(config.auto_wash_limit) || 20)),
+    retry_window_days: Math.min(90, Math.max(0, Number(config.retry_window_days) || 0)),
+    whole_season_wash: !!config.whole_season_wash,
     scan_cron: String(config.scan_cron || '').trim(),
     wash_cron: String(config.wash_cron || '').trim(),
     max_candidates: Number(config.max_candidates) || 20,

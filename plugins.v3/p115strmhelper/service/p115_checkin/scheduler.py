@@ -1,7 +1,5 @@
-from datetime import date, datetime, timedelta
-from random import uniform
-from re import fullmatch as re_fullmatch
-from typing import Optional, Tuple
+from datetime import datetime, timedelta
+from typing import Optional
 
 from pytz import timezone as pytz_timezone
 
@@ -9,61 +7,16 @@ from app.sdk.logging import logger
 from app.sdk.config import settings
 
 from ...core.config import configer
+from ..checkin_window import next_run_decision, random_epoch_for_date
 
 
 _KEY_NEXT_RUN = "p115_checkin_next_run_ts"
 _KEY_LAST_DONE = "p115_checkin_last_done_date"
+_KEY_LAST_ATTEMPT = "p115_checkin_last_attempt_date"
 
 
 def _tz():
     return pytz_timezone(settings.TZ)
-
-
-def _parse_window_for_date(d: date, tz) -> Tuple[datetime, datetime]:
-    """
-    将配置的 HH:MM-HH:MM 转为当日本地时区起止时间
-    """
-    s = (configer.p115_checkin_time_range or "06:00-09:00").strip()
-    m = re_fullmatch(
-        r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)",
-        s,
-    )
-    if not m:
-        h1, m1, h2, m2 = 6, 0, 9, 0
-    else:
-        h1, m1, h2, m2 = (
-            int(m.group(1)),
-            int(m.group(2)),
-            int(m.group(3)),
-            int(m.group(4)),
-        )
-    start = tz.localize(datetime(d.year, d.month, d.day, h1, m1, 0))
-    end = tz.localize(datetime(d.year, d.month, d.day, h2, m2, 0))
-    return start, end
-
-
-def _random_epoch_for_date(d: date, tz) -> float:
-    """
-    在指定日期的窗口内均匀随机一个时刻
-    """
-    ws, we = _parse_window_for_date(d, tz)
-    return uniform(ws.timestamp(), we.timestamp())
-
-
-def _pick_next_run_epoch(now: datetime, tz) -> float:
-    """
-    根据当前时刻，在「当日或次日」窗口内随机下一次执行时间
-    """
-    today = now.date()
-    ws, we = _parse_window_for_date(today, tz)
-    tomorrow = today + timedelta(days=1)
-    wsn, wen = _parse_window_for_date(tomorrow, tz)
-
-    if now < ws:
-        return uniform(ws.timestamp(), we.timestamp())
-    if now < we:
-        return uniform(max(now.timestamp(), ws.timestamp()), we.timestamp())
-    return uniform(wsn.timestamp(), wen.timestamp())
 
 
 def _should_schedule() -> bool:
@@ -78,7 +31,9 @@ def p115_checkin_scheduler_tick(client) -> None:
     """
     由 cron（如每 5 分钟）调用：维护 next_run 并在到期时执行签到
 
-    :param client: P115Client 实例
+    每次 tick 先校验已排时刻是否仍落在当前窗口内：改窗口后遗留的
+    旧排期会被重排（窗口未到）或立即补签（窗口已开始/已过），
+    不再静默跳过整窗。
     """
     if not _should_schedule():
         return
@@ -86,6 +41,7 @@ def p115_checkin_scheduler_tick(client) -> None:
     tz = _tz()
     now = datetime.now(tz=tz)
     today_str = now.strftime("%Y-%m-%d")
+    range_str = configer.p115_checkin_time_range
 
     last_done = configer.get_plugin_data(_KEY_LAST_DONE)
     if isinstance(last_done, str):
@@ -105,33 +61,44 @@ def p115_checkin_scheduler_tick(client) -> None:
     except (TypeError, ValueError):
         next_ts = None
 
-    if last_done == today_str:
-        if next_ts is not None:
-            nr = datetime.fromtimestamp(next_ts, tz=tz)
-            if nr.date() > now.date():
-                return
-        tomorrow_d = (now + timedelta(days=1)).date()
-        configer.save_plugin_data(_KEY_NEXT_RUN, _random_epoch_for_date(tomorrow_d, tz))
+    last_attempt = configer.get_plugin_data(_KEY_LAST_ATTEMPT)
+    if isinstance(last_attempt, str):
+        last_attempt = last_attempt.strip()
+    else:
+        last_attempt = None
+
+    action, epoch = next_run_decision(
+        now,
+        tz,
+        range_str,
+        next_ts,
+        last_done == today_str,
+        attempted_today=last_attempt == today_str,
+    )
+    if action == "keep":
+        return
+    if action == "reschedule":
+        configer.save_plugin_data(_KEY_NEXT_RUN, epoch)
+        logger.info(
+            "【115 签到】排期不在当前窗口 %s 内，已重排下次执行时间戳 %s",
+            range_str,
+            epoch,
+        )
         return
 
-    if next_ts is None:
-        nxt = _pick_next_run_epoch(now, tz)
-        configer.save_plugin_data(_KEY_NEXT_RUN, nxt)
-        logger.debug("【115 签到】已安排下次执行时间戳 %s", nxt)
-        next_ts = nxt
-
-    if now.timestamp() < next_ts:
-        return
+    # 执行前先记 attempt：失败后决策靠它识别「今日已尝试」，
+    # 只 keep/reschedule 到明日，不再每个 tick 重跑整轮刷通知
+    configer.save_plugin_data(_KEY_LAST_ATTEMPT, today_str)
 
     from .job import run_p115_checkin_once
 
     ok, _detail = run_p115_checkin_once(client=client, manual=False, send_notify=True)
+    tomorrow_d = (now + timedelta(days=1)).date()
     if ok:
         configer.save_plugin_data(_KEY_LAST_DONE, today_str)
-        tomorrow_d = (now + timedelta(days=1)).date()
-        configer.save_plugin_data(
-            _KEY_NEXT_RUN,
-            _random_epoch_for_date(tomorrow_d, tz),
-        )
-    else:
-        configer.save_plugin_data(_KEY_NEXT_RUN, None)
+    # 失败也直接排明日窗口，不再清成 None；配合 last_attempt，
+    # 后续 tick 决策为 keep 等明日到点，不会每 5 分钟重试刷通知
+    configer.save_plugin_data(
+        _KEY_NEXT_RUN,
+        random_epoch_for_date(range_str, tomorrow_d, tz),
+    )

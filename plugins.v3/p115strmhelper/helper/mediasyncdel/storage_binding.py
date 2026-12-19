@@ -1,0 +1,206 @@
+"""
+同步删除的命名存储绑定解析与删除结果三态判定
+
+背景：插件的 storage_module 只是提供方类型枚举（如 u115），宿主存储链收到
+类型别名时按旧兼容行为取该类型第一个命名存储配置。多账号时分身实例会拿
+自己的路径去首账号查询，查不到又被清理器判为幂等成功，形成假成功。
+
+本模块只做纯判定，不依赖宿主：绑定解析、整理记录 dest_storage 归一、
+清理结果三态分类。宿主命名存储枚举由调用方注入，便于单测。
+"""
+
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
+
+# 同步删除允许的存储提供方类型（与清理器目录清理白名单一致）
+SYNC_DEL_STORAGE_TYPES = frozenset({"u115", "115网盘Plus", "CloudDrive储存"})
+
+
+class StorageBindingError(ValueError):
+    """
+    存储绑定解析失败：绑定失效、类型不符或跨账号，一律拒绝删除
+    """
+
+
+@dataclass(frozen=True)
+class ResolvedStorage:
+    """
+    解析后的同步删除目标存储
+
+    :param ref (str): 传给宿主存储链的引用（绑定实例 ID 或旧类型别名）
+    :param type (str): 提供方类型
+    :param name (str): 显示名（日志与通知用）
+    :param bound (bool): 是否绑定了具体命名存储实例
+    """
+
+    ref: str
+    type: str
+    name: str
+    bound: bool
+
+
+@dataclass(frozen=True)
+class DeleteOutcome:
+    """
+    单次网盘删除的三态结果
+
+    :param ok (bool): 是否可视为完成（未确认也为 True，但计 warning 不计 error）
+    :param status (str): deleted / already_absent / unverified_absent / failed
+    :param files_deleted (int): 复核确认删除的文件数（含残留与字幕）
+    :param absent_scope (str): 清理器标注的不存在范围（空/video/parent/dir）
+    :param media_files (int): 细分计数-媒体文件（清理器 files_deleted）
+    :param subtitles (int): 细分计数-字幕
+    :param leftovers (int): 细分计数-残留文件
+    :param dirs (int): 细分计数-清理的目录
+    """
+
+    ok: bool
+    status: str
+    files_deleted: int = 0
+    absent_scope: str = ""
+    media_files: int = 0
+    subtitles: int = 0
+    leftovers: int = 0
+    dirs: int = 0
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def _mask_id(value: str) -> str:
+    """存储实例 ID 只显示头尾，通知与日志里不暴露全量"""
+    text = str(value or "")
+    return text[:6] + "…" + text[-4:] if len(text) > 12 else text
+
+
+def _conf_value(conf: Any, key: str) -> Any:
+    if isinstance(conf, dict):
+        return conf.get(key)
+    return getattr(conf, key, None)
+
+
+def resolve_sync_del_storage(
+    bound_id: Optional[str],
+    storage_module: str,
+    storages: Optional[Iterable[Any]] = None,
+) -> ResolvedStorage:
+    """
+    解析同步删除目标存储，绑定时 fail-closed，绝不回落类型别名
+
+    :param bound_id (str): 配置的命名存储实例 ID，空表示旧行为
+    :param storage_module (str): 插件存储模块类型枚举
+    :param storages (Iterable): 宿主命名存储列表（带 id/type/name），绑定时必填
+
+    :return ResolvedStorage: 解析结果
+    """
+    bound = str(bound_id).strip() if bound_id else ""
+    if not bound:
+        return ResolvedStorage(
+            ref=storage_module, type=storage_module, name=storage_module, bound=False
+        )
+    if storages is None:
+        raise StorageBindingError(
+            f"已绑定存储实例 {_mask_id(bound)} 但无法枚举宿主命名存储，拒绝同步删除"
+        )
+    for conf in storages:
+        if str(_conf_value(conf, "id") or "") != bound:
+            continue
+        conf_type = str(_conf_value(conf, "type") or "")
+        if conf_type != storage_module:
+            raise StorageBindingError(
+                f"绑定存储 {_mask_id(bound)} 类型 {conf_type or '未知'} 与存储模块 "
+                f"{storage_module} 不一致，拒绝同步删除"
+            )
+        if conf_type not in SYNC_DEL_STORAGE_TYPES:
+            raise StorageBindingError(
+                f"绑定存储 {_mask_id(bound)} 类型 {conf_type} 不在同步删除白名单，拒绝同步删除"
+            )
+        name = str(_conf_value(conf, "name") or "").strip() or bound
+        return ResolvedStorage(ref=bound, type=conf_type, name=name, bound=True)
+    raise StorageBindingError(
+        f"绑定存储实例 {_mask_id(bound)} 不存在（可能已被删除或重建），拒绝同步删除，"
+        "不回落到同类型首个账号"
+    )
+
+
+def resolve_dest_storage(
+    dest_storage: Optional[str], resolved: ResolvedStorage
+) -> str:
+    """
+    归一整理记录的 dest_storage 到实际删除目标
+
+    未绑定时原样返回（旧行为）；已绑定时同类型别名替换为绑定 ID，
+    另一个实例 ID 或异类型别名视为跨账号，拒绝删除。
+
+    :param dest_storage (str): 整理记录中的目标存储引用
+    :param resolved (ResolvedStorage): 本实例解析后的绑定存储
+
+    :return str: 实际传给存储链的引用
+    """
+    if not resolved.bound:
+        return dest_storage
+    dest = str(dest_storage).strip() if dest_storage else ""
+    if dest == resolved.ref:
+        return dest
+    if dest == resolved.type:
+        # 旧整理记录只存类型别名，别名指向首账号正是本次事故来源
+        return resolved.ref
+    raise StorageBindingError(
+        f"整理记录目标存储 {dest or '空'} 与绑定存储 {resolved.name}"
+        f"（{_mask_id(resolved.ref)}）不一致，疑似跨账号，拒绝删除该条"
+    )
+
+
+def classify_cleanup_result(res: Any) -> DeleteOutcome:
+    """
+    把清理器结果分类为三态：已删除 / 目标已不存在 / 未确认
+
+    目标与父目录（或目录本身）均不存在且删除数为 0 时无法确认源文件
+    已删除（可能查错账号，也可能已被手动删除），标 unverified_absent
+    交调用方告警，不再报成功。
+
+    :param res (CleanupResult): 清理器返回结果
+
+    :return DeleteOutcome: 三态判定
+    """
+    media_files = len(getattr(res, "files_deleted", []) or [])
+    leftovers = len(getattr(res, "leftovers_deleted", []) or [])
+    subtitles = len(getattr(res, "subtitles_deleted", []) or [])
+    dirs = len(getattr(res, "dirs_deleted", []) or [])
+    files_deleted = media_files + leftovers + subtitles
+    absent_scope = str(getattr(res, "absent_scope", "") or "")
+    counts = {
+        "media_files": media_files,
+        "subtitles": subtitles,
+        "leftovers": leftovers,
+        "dirs": dirs,
+    }
+    if not getattr(res, "ok", False):
+        return DeleteOutcome(False, "failed", files_deleted, absent_scope, **counts)
+    if files_deleted >= 1 or getattr(res, "video_deleted", False):
+        return DeleteOutcome(True, "deleted", files_deleted, absent_scope, **counts)
+    if absent_scope in ("parent", "dir"):
+        return DeleteOutcome(
+            True, "unverified_absent", files_deleted, absent_scope, **counts
+        )
+    if absent_scope == "video" or getattr(res, "video_already_absent", False):
+        return DeleteOutcome(
+            True, "already_absent", files_deleted, absent_scope, **counts
+        )
+    # ok 但无删除数、无不存在标注：目录级空删等，按已删除处理
+    return DeleteOutcome(True, "deleted", files_deleted, absent_scope, **counts)
+
+
+def aggregate_delete_status(statuses: Iterable[str]) -> str:
+    """
+    聚合多次删除状态：未确认优先，其次已删除，再次已不存在
+
+    :param statuses (Iterable): 各次删除的 status
+
+    :return str: 聚合状态，无记录时为空字符串
+    """
+    seen = [s for s in statuses if s]
+    for candidate in ("unverified_absent", "deleted", "already_absent", "failed"):
+        if candidate in seen:
+            return candidate
+    return ""

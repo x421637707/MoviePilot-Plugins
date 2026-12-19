@@ -94,7 +94,7 @@ from .utils.url import UrlUtils
 
 from app.sdk.logging import logger
 from app.sdk.cache import cached, TTLCache
-from app.sdk.services import MediaServerHelper
+from app.sdk.services import MediaServerHelper, StorageHelper
 
 
 @sentry_manager.capture_all_class_exceptions
@@ -127,6 +127,21 @@ class Api:
             {"title": conf.name, "value": conf.name, "type": conf.type}
             for conf in mediaserver_helper.get_configs().values()
         ]
+
+        # 同步删除存储绑定选项：只暴露 id/name/type，绝不暴露连接配置
+        try:
+            config["sync_del_storages"] = [
+                {
+                    "title": conf.name,
+                    "value": conf.id,
+                    "type": conf.type,
+                }
+                for conf in StorageHelper().get_storagies()
+                if getattr(conf, "id", None)
+            ]
+        except Exception as e:
+            logger.warning(f"【配置】枚举命名存储失败: {e}")
+            config["sync_del_storages"] = []
 
         return config
 

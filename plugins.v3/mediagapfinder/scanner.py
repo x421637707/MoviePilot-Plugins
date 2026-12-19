@@ -28,12 +28,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "include_specials": False,  # 是否查第 0 季（特别篇）
     "scan_cron": "",
     "auto_subscribe": False,    # 定时扫描后自动给缺失季建 MP 订阅
+    "batch_subscribe_limit": 20,   # 单次批量订阅最多新建数（护栏，超出留待下次）
+    "auto_subscribe_limit": 20,    # 定时自动订阅单轮最多新建数（护栏）
     "max_candidates": 20,
     "downloader": "",
     "save_path": "",
 }
 
-IGNORE_TYPES = ("show", "season", "from_episode")
+# show 整剧 / season 整季 / from_episode 从第 N 集起查 /
+# movie 合集缺片单片永久忽略 / collection 整个合集永久忽略
+IGNORE_TYPES = ("show", "season", "from_episode", "movie", "collection")
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -65,6 +69,8 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
         "include_specials": bool(raw.get("include_specials")),
         "scan_cron": str(raw.get("scan_cron") or "").strip(),
         "auto_subscribe": bool(raw.get("auto_subscribe")),
+        "batch_subscribe_limit": min(200, max(1, _as_int(raw.get("batch_subscribe_limit"), 20))),
+        "auto_subscribe_limit": min(200, max(1, _as_int(raw.get("auto_subscribe_limit"), 20))),
         "max_candidates": min(50, max(1, _as_int(raw.get("max_candidates"), 20))),
         "downloader": str(raw.get("downloader") or "").strip(),
         "save_path": str(raw.get("save_path") or "").strip(),
@@ -72,7 +78,12 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
 
 
 def normalize_ignore_rules(raw: Any) -> List[Dict[str, Any]]:
-    """忽略规则：按 TMDB ID 记录；type=show 整剧 / season 整季 / from_episode 起查集。"""
+    """忽略规则：按 TMDB ID 记录。
+
+    type=show 整剧 / season 整季 / from_episode 起查集 /
+    movie 合集缺片单片（tmdb_id 为影片 ID）/
+    collection 整个合集（tmdb_id 为 TMDB 合集 ID）。
+    """
     if not isinstance(raw, list):
         return []
     by_key: Dict[str, Dict[str, Any]] = {}
@@ -86,13 +97,15 @@ def normalize_ignore_rules(raw: Any) -> List[Dict[str, Any]]:
         season = _as_int(entry.get("season"))
         if rule_type in ("season", "from_episode") and season < 0:
             continue
-        key = f"{tmdb_id}:{rule_type}:{season if rule_type != 'show' else 0}"
+        if rule_type not in ("season", "from_episode"):
+            season = 0
+        key = f"{tmdb_id}:{rule_type}:{season}"
         by_key[key] = {
             "key": key,
             "tmdb_id": tmdb_id,
             "title": str(entry.get("title") or ""),
             "type": rule_type,
-            "season": season if rule_type != "show" else 0,
+            "season": season,
             "start_episode": max(1, _as_int(entry.get("start_episode"), 1))
             if rule_type == "from_episode" else 0,
             "created_at": str(entry.get("created_at") or ""),
@@ -189,6 +202,9 @@ def judge_series(
             "whole_season": not (have & set(aired)),
             "latest_existing": max(have) if have else 0,
             "start_episode": start_episode,
+            # 订阅从首个缺集起订，避免只缺尾集时整季重新检索
+            "first_missing": missing[0],
+            "subscribe_start_episode": missing[0],
             "episode_names": {str(ep): episode_names.get(ep, "") for ep in missing},
         })
     return rows
@@ -198,19 +214,85 @@ def collection_missing(
     parts: List[Dict[str, Any]],
     owned_tmdb_ids: Set[str],
     today: Optional[date] = None,
+    ignore_rules: Optional[List[Dict[str, Any]]] = None,
+    collection_id: str = "",
 ) -> List[Dict[str, Any]]:
-    """合集缺片：已上映且库内没有的合集影片。未定档/未上映不算缺。"""
+    """合集缺片：已上映且库内没有的合集影片。未定档/未上映不算缺。
+
+    永久忽略：type=collection 且 tmdb_id=合集 ID 时整合集不报；
+    type=movie 且 tmdb_id=影片 ID 时该片不报。
+    """
+    rules = ignore_rules or []
+    if collection_id and any(
+            r.get("type") == "collection" and str(r.get("tmdb_id")) == str(collection_id)
+            for r in rules):
+        return []
+    ignored_movies = {str(r.get("tmdb_id")) for r in rules if r.get("type") == "movie"}
     today = today or date.today()
     missing = []
     for part in parts or []:
         tmdb_id = str(part.get("tmdb_id") or "").strip()
         if not tmdb_id.isdigit() or tmdb_id in owned_tmdb_ids:
             continue
+        if tmdb_id in ignored_movies:
+            continue
         release = parse_air_date(part.get("release_date"))
         if release is None or release > today:
             continue
         missing.append({**part, "tmdb_id": tmdb_id})
     return missing
+
+
+def cap_units(units: List[Dict[str, Any]], limit: int):
+    """批量/自动动作总量护栏：返回 (本次处理, 被上限截断数)。limit 至少 1。"""
+    limit = max(1, int(limit or 1))
+    return list(units[:limit]), max(0, len(units) - limit)
+
+
+def subscribe_start_episode(unit: Dict[str, Any]) -> int:
+    """订阅起始集 = 首个缺集（剧集）；电影返回 0。"""
+    if unit.get("kind") != "tv":
+        return 0
+    missing = unit.get("missing") or []
+    if missing:
+        return int(missing[0])
+    return int(unit.get("first_missing") or unit.get("start_episode") or 1)
+
+
+def apply_ignore_rule(units: List[Dict[str, Any]],
+                      rule: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """把新忽略规则立即应用到当前报告（不等下次扫描）。返回新列表，不改原对象。"""
+    rule_type = rule.get("type")
+    tmdb_id = str(rule.get("tmdb_id") or "")
+    season = _as_int(rule.get("season"))
+    result: List[Dict[str, Any]] = []
+    for unit in units or []:
+        if rule_type == "show" and unit.get("kind") == "tv" \
+                and str(unit.get("tmdb_id")) == tmdb_id:
+            continue
+        if rule_type == "season" and unit.get("kind") == "tv" \
+                and str(unit.get("tmdb_id")) == tmdb_id \
+                and _as_int(unit.get("season")) == season:
+            continue
+        if rule_type == "movie" and unit.get("kind") == "collection" \
+                and str(unit.get("tmdb_id")) == tmdb_id:
+            continue
+        if rule_type == "collection" and unit.get("kind") == "collection" \
+                and str(unit.get("collection_id") or "") == tmdb_id:
+            continue
+        if rule_type == "from_episode" and unit.get("kind") == "tv" \
+                and str(unit.get("tmdb_id")) == tmdb_id \
+                and _as_int(unit.get("season")) == season:
+            start = max(1, _as_int(rule.get("start_episode"), 1))
+            missing = [ep for ep in (unit.get("missing") or []) if int(ep) >= start]
+            if not missing:
+                continue
+            unit = {**unit, "missing": missing, "start_episode": start,
+                    "first_missing": missing[0],
+                    "subscribe_start_episode": missing[0],
+                    "whole_season": bool(unit.get("whole_season")) and missing[0] <= start}
+        result.append(unit)
+    return result
 
 
 def _norm_title(text: str) -> str:
@@ -251,19 +333,21 @@ def title_spec(title: str) -> Dict[str, Any]:
         "WEB-DL" if re.search(r"(?i)web-?dl", text) else \
         "WEBRip" if re.search(r"(?i)web-?rip", text) else ""
     score += 20 if source == "REMUX" else 10 if source == "BluRay" else 0
+    pack = bool(re.search(
+        r"(?i)complete|season\s*pack|全集|整季|合集|S\d{1,2}\s*[-~]\s*S?\d{1,2}\b", text))
     return {
         "height": height,
         "resolution": f"{height}p" if height else "未知",
         "codec": codec, "hdr": hdr, "cn_sub": cn_sub,
-        "source": source, "score": score,
+        "source": source, "score": score, "pack": pack,
     }
 
 
 class EmbyReader:
     """借 MoviePilot 已连接的 Emby 实例做只读访问。"""
 
-    FIELDS = ("ProviderIds,ProductionYear,Overview,PremiereDate,SeriesId,SeriesName,"
-              "ParentIndexNumber,IndexNumber")
+    FIELDS = ("ProviderIds,ProductionYear,SeriesId,SeriesName,"
+              "ParentIndexNumber,IndexNumber,IndexNumberEnd")
 
     def __init__(self) -> None:
         services = MediaServerHelper().get_services(type_filter="emby") or {}

@@ -3,6 +3,7 @@
 """
 
 import ast
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
@@ -13,6 +14,20 @@ from test_p115_cleanup import AUDIO, M, ROOT, SUB, VIDEO, FakeChain, mod
 
 
 PLUGIN = Path(__file__).resolve().parents[1]
+
+_binding_spec = importlib.util.spec_from_file_location(
+    "storage_binding_under_test",
+    PLUGIN / "helper/mediasyncdel/storage_binding.py",
+)
+binding = importlib.util.module_from_spec(_binding_spec)
+_binding_spec.loader.exec_module(binding)
+
+_notify_spec = importlib.util.spec_from_file_location(
+    "notify_text_under_test",
+    PLUGIN / "helper/mediasyncdel/notify_text.py",
+)
+notify_text = importlib.util.module_from_spec(_notify_spec)
+_notify_spec.loader.exec_module(notify_text)
 
 
 def _load_class(
@@ -117,7 +132,12 @@ class SyncDeleteEntryContracts(TestCase):
             sync_del_remove_versions=False,
             sync_del_mediaservers=[],
             storage_module="u115",
+            sync_del_storage_id=None,
         )
+        self.storages = [
+            SimpleNamespace(id="storage-main", type="u115", name="115网盘"),
+            SimpleNamespace(id="storage-jax", type="u115", name="115网盘-jax"),
+        ]
         self.settings = SimpleNamespace(
             RMT_MEDIAEXT=VIDEO, RMT_SUBEXT=SUB, RMT_AUDIOEXT=AUDIO
         )
@@ -144,6 +164,30 @@ class SyncDeleteEntryContracts(TestCase):
             ),
             "MediaType": SimpleNamespace(MOVIE="movie", TV="tv"),
             "MediaSource": SimpleNamespace(TMDB="tmdb"),
+            "MediaImageType": SimpleNamespace(Backdrop="backdrop", Poster="poster"),
+            "MessageType": SimpleNamespace(Plugin="plugin"),
+            "Optional": Optional,
+            "List": list,
+            "Dict": Dict,
+            "Any": Any,
+            "Tuple": tuple,
+            "DeleteOutcome": binding.DeleteOutcome,
+            "ResolvedStorage": binding.ResolvedStorage,
+            "StorageBindingError": binding.StorageBindingError,
+            "aggregate_delete_status": binding.aggregate_delete_status,
+            "aggregate_counts": notify_text.aggregate_counts,
+            "build_sync_del_notification": notify_text.build_sync_del_notification,
+            "classify_cleanup_result": binding.classify_cleanup_result,
+            "resolve_dest_storage": binding.resolve_dest_storage,
+            "resolve_sync_del_storage": binding.resolve_sync_del_storage,
+            "StorageHelper": lambda: SimpleNamespace(
+                get_storagies=lambda: self.storages
+            ),
+            "i18n": SimpleNamespace(translate=lambda key, **kw: key),
+            "post_message": Mock(),
+            "strftime": lambda *a: "2026-12-18 23:59:59",
+            "localtime": lambda *a: None,
+            "time": lambda: 0,
         }
         cls = _load_class(
             PLUGIN / "helper/mediasyncdel/__init__.py", "MediaSyncDelHelper", self.ns
@@ -261,3 +305,103 @@ class SyncDeleteEntryContracts(TestCase):
         self.assertEqual(self._sync()["error_cnt"], 0)
         self.helper._delete_transfer_history.assert_called_once_with(1)
         self.helper._save_sync_del_history.assert_called_once()
+
+
+    def _bound_sync(self, force=False):
+        """绑定 jax 存储后执行 __sync_del（转移记录由各用例注入）"""
+        return self.helper._MediaSyncDelHelper__sync_del(
+            media_type="Movie",
+            media_name="Movie",
+            media_path="/library/电影/Movie (2020)/Movie.mkv",
+            tmdb_id=42,
+            season_num=None,
+            episode_num=None,
+            media_suffix="mkv",
+            p115_library_path="/library#/not-existing-pr492#" + ROOT,
+            p115_force_delete_files=force,
+            del_source=False,
+            notify=False,
+            resolved_storage=binding.resolve_sync_del_storage(
+                "storage-jax", "u115", self.storages
+            ),
+        )
+
+    def test_bound_force_delete_uses_instance_id(self) -> None:
+        """
+        绑定后强制删除传实例 ID 而非类型别名，删的是 jax 账号文件
+        """
+        self.helper.storagechain = FakeChain(
+            [f"{M}/Movie.mkv"], storage="storage-jax"
+        )
+        self.helper._MediaSyncDelHelper__get_transfer_his = Mock(
+            return_value=("Movie", [])
+        )
+        self.helper._save_sync_del_history = Mock()
+        result = self._bound_sync(force=True)
+        self.assertEqual(result["error_cnt"], 0)
+        self.assertEqual(result["warning_cnt"], 0)
+        self.assertEqual(result["status"], "deleted")
+        self.assertEqual(result["storage_id"], "storage-jax")
+        self.assertEqual(self.helper.storagechain.files, set())
+
+    def test_unverified_absent_warns_and_writes_history(self) -> None:
+        """
+        目标与父目录均不存在：warning 计数、历史标 unverified_absent、不报完成
+        """
+        # jax 账号里根本没有该目录（模拟查错账号或已被手动删）
+        self.helper.storagechain = FakeChain([], storage="storage-jax")
+        self.helper.storagechain.dirs = {ROOT, "/115"}
+        self.helper._MediaSyncDelHelper__get_transfer_his = Mock(
+            return_value=("Movie", [])
+        )
+        self.helper._save_sync_del_history = Mock()
+        result = self._bound_sync(force=True)
+        self.assertEqual(result["error_cnt"], 0)
+        self.assertEqual(result["warning_cnt"], 1)
+        self.assertEqual(result["status"], "unverified_absent")
+        self.helper._save_sync_del_history.assert_called_once()
+        saved = self.helper._save_sync_del_history.call_args.args[0]
+        self.assertEqual(saved["status"], "unverified_absent")
+
+    def test_dest_storage_alias_replaced_by_bound_id(self) -> None:
+        """
+        旧整理记录 dest_storage 为类型别名时，绑定后替换为实例 ID 删除
+        """
+        self.helper.storagechain = FakeChain(
+            [f"{M}/Movie.mkv"], storage="storage-jax"
+        )
+        record = SimpleNamespace(
+            id=1, title="Movie", image=None, year=2020,
+            dest=f"{M}/Movie.mkv", dest_storage="u115",
+        )
+        self.helper._MediaSyncDelHelper__get_transfer_his = Mock(
+            return_value=("Movie", [record])
+        )
+        self.helper._delete_transfer_history = Mock(return_value=True)
+        self.helper._save_sync_del_history = Mock()
+        result = self._bound_sync()
+        self.assertEqual(result["error_cnt"], 0)
+        self.assertEqual(self.helper.storagechain.files, set())
+        self.helper._delete_transfer_history.assert_called_once_with(1)
+
+    def test_dest_storage_other_instance_rejected(self) -> None:
+        """
+        整理记录指向另一个实例 ID 时跨账号拒绝，不删文件不删记录
+        """
+        self.helper.storagechain = FakeChain(
+            [f"{M}/Movie.mkv"], storage="storage-jax"
+        )
+        record = SimpleNamespace(
+            id=1, title="Movie", image=None, year=2020,
+            dest=f"{M}/Movie.mkv", dest_storage="storage-main",
+        )
+        self.helper._MediaSyncDelHelper__get_transfer_his = Mock(
+            return_value=("Movie", [record])
+        )
+        self.helper._delete_transfer_history = Mock(return_value=True)
+        self.helper._save_sync_del_history = Mock()
+        result = self._bound_sync()
+        self.assertEqual(result["error_cnt"], 1)
+        self.assertEqual(self.helper.storagechain.files, {f"{M}/Movie.mkv"})
+        self.helper._delete_transfer_history.assert_not_called()
+        self.helper._save_sync_del_history.assert_not_called()
