@@ -98,6 +98,43 @@ class AddedItemCountTest(unittest.TestCase):
             self.assertIsNone(self.parse(value), repr(value))
 
 
+class DeletedItemCountTest(unittest.TestCase):
+    def parse(self, title):
+        return MediaServerNotifyCore._deleted_item_count({"Title": title})
+
+    def test_chinese_title(self):
+        self.assertEqual(self.parse("家庭媒体库上已删除了 22 项到 越狱兔"), 22)
+        self.assertEqual(self.parse("已删除了 1 项"), 1)
+
+    def test_english_title(self):
+        self.assertEqual(self.parse("Removed 22 items from Some Show"), 22)
+        self.assertEqual(self.parse("deleted 1 item from Some Show"), 1)
+
+    def test_unparseable(self):
+        for value in (None, 42, "", "已删除了 0 项", "已删除 越狱兔",
+                      "已添加了 22 项到 越狱兔"):
+            self.assertIsNone(self.parse(value), repr(value))
+
+
+class DeletedHeadingTest(unittest.TestCase):
+    def render(self, raw):
+        info = make_info(raw)
+        ctx = MediaServerNotifyCore._base_context(info, "library_deleted")
+        renderer = core.FieldTemplateRenderer(core.default_field_configs())
+        return renderer.render("library_deleted", ctx)
+
+    def test_heading_with_count_and_season_episode(self):
+        title, text = self.render(series_added_raw(
+            "S02 E01-E22", "家庭媒体库上已删除了 22 项到 越狱兔", name="越狱兔"))
+        self.assertIn("已删除 22 个文件", title)
+        self.assertIn("季集：S02E01-E22", text)
+
+    def test_heading_fallback_without_count(self):
+        title, text = self.render(series_added_raw("旧版本已移除", "已删除 越狱兔"))
+        self.assertEqual(title.splitlines()[0], "🗑️ 已删除")
+        self.assertNotIn("季集", text)
+
+
 class BaseContextTest(unittest.TestCase):
     def context(self, raw, action="library_added", **overrides):
         return MediaServerNotifyCore._base_context(make_info(raw, **overrides), action)
@@ -125,11 +162,27 @@ class BaseContextTest(unittest.TestCase):
         self.assertEqual(ctx["season_episode"], "")
         self.assertEqual(ctx["file_count"], "1")
 
-    def test_deleted_does_not_use_description(self):
-        # 删除事件 Description 格式未核实，不盲套兜底。
+    def test_deleted_uses_description_fallback(self):
+        # v3.1.10 起删除事件同样套 Description 兜底（严格整行锚定，
+        # 格式对不上保持为空；真实删除 payload 待诊断日志校准）。
         ctx = self.context(
             series_added_raw("S02 E16", "已删除"), action="library_deleted")
+        self.assertEqual(ctx["season_episode"], "S02E16")
+
+    def test_deleted_range_and_count(self):
+        ctx = self.context(
+            series_added_raw("S02 E01-E22\n\nTmdbId: 1",
+                             "家庭媒体库上已删除了 22 项到 越狱兔", name="越狱兔"),
+            action="library_deleted")
+        self.assertEqual(ctx["season_episode"], "S02E01-E22")
+        self.assertEqual(ctx["file_count"], "22")
+
+    def test_deleted_unparseable_falls_back(self):
+        ctx = self.context(
+            series_added_raw("旧版本已移除", "家庭媒体库上删除了 越狱兔"),
+            action="library_deleted")
         self.assertEqual(ctx["season_episode"], "")
+        self.assertEqual(ctx["file_count"], "")
 
     def test_episode_playback_regression(self):
         raw = {
@@ -208,6 +261,103 @@ class AggregateFlushTest(unittest.TestCase):
         self.queue(series_added_raw("", "新入库"))
         self.plugin._flush_aggregate("k")
         self.assertIn("已入库 2 个文件", self.sent[0]["title"])
+
+
+class StubPlugin(MediaServerNotifyCore):
+    _notification_type = "test"
+
+    def __init__(self):
+        self._initialize_core()
+        self._enabled = True
+        self._accepting_events = True
+        self._types = ["library_added", "library_deleted", "playback_started"]
+        self._aggregate_enabled = False
+        self._dedupe_library = 30
+        self._dedupe_playback = 30
+        self.sent = []
+        self.infos = []
+
+    def _service_allowed(self, info):
+        return True
+
+    def _enrich_context(self, info, context):
+        return None
+
+    def _log_info(self, message):
+        self.infos.append(message)
+
+    def _log_debug(self, message):
+        pass
+
+    def _log_error(self, message):
+        raise AssertionError(message)
+
+    def post_message(self, **kwargs):
+        self.sent.append(kwargs)
+
+    def fire(self, raw, event, **overrides):
+        info = make_info(raw, event=event, **overrides)
+        self.handle_webhook(SimpleNamespace(event_data=info))
+
+
+class DiagnosticLogTest(unittest.TestCase):
+    def test_deleted_empty_season_episode_logs_once(self):
+        plugin = StubPlugin()
+        raw = series_added_raw("旧版本已移除\n第二行", "家庭媒体库上删除了 越狱兔",
+                               name="越狱兔")
+        plugin.fire(raw, "library.deleted")
+        plugin.fire(dict(raw), "library.deleted")  # 重复事件被去重，不刷屏
+        self.assertEqual(len(plugin.infos), 1)
+        self.assertIn("action=library_deleted", plugin.infos[0])
+        self.assertIn("家庭媒体库上删除了 越狱兔", plugin.infos[0])
+        self.assertIn("旧版本已移除", plugin.infos[0])
+        self.assertNotIn("第二行", plugin.infos[0])
+        self.assertEqual(len(plugin.sent), 1)
+        self.assertIn("🗑️ 已删除", plugin.sent[0]["title"])
+
+    def test_deleted_with_season_episode_does_not_log(self):
+        plugin = StubPlugin()
+        plugin.fire(series_added_raw("S02 E01-E22", "已删除了 22 项到 越狱兔",
+                                     name="越狱兔"), "library.deleted")
+        self.assertEqual(plugin.infos, [])
+        self.assertIn("已删除 22 个文件", plugin.sent[0]["title"])
+        self.assertIn("季集：S02E01-E22", plugin.sent[0]["text"])
+
+    def test_added_empty_season_episode_logs(self):
+        plugin = StubPlugin()
+        plugin.fire(series_added_raw("TmdbId: 999", "已添加了 1 项到 某电影",
+                                     name="某电影"),
+                    "library.new", item_type="MOV")
+        self.assertEqual(len(plugin.infos), 1)
+        self.assertIn("action=library_added", plugin.infos[0])
+
+    def test_playback_does_not_log(self):
+        plugin = StubPlugin()
+        raw = {"Item": {"Id": "ep-1", "Name": "集", "Type": "Episode",
+                        "SeriesName": "剧", "ParentIndexNumber": 1,
+                        "IndexNumber": 2}}
+        plugin.fire(raw, "playback.start", item_id="ep-1",
+                    season_id=1, episode_id=2)
+        self.assertEqual(plugin.infos, [])
+
+    def test_diagnostic_truncates_long_fields(self):
+        plugin = StubPlugin()
+        plugin.fire(series_added_raw("x" * 300, "y" * 300), "library.deleted")
+        self.assertEqual(len(plugin.infos), 1)
+        self.assertNotIn("x" * 201, plugin.infos[0])
+        self.assertNotIn("y" * 201, plugin.infos[0])
+
+    def test_log_info_fallback_without_adapter(self):
+        # 宿主未提供 _log_info/_log_debug 时静默回落，不抛错。
+        MediaServerNotifyCore()._log_info("诊断")
+        captured = []
+
+        class DebugOnly(MediaServerNotifyCore):
+            def _log_debug(self, message):
+                captured.append(message)
+
+        DebugOnly()._log_info("诊断")
+        self.assertEqual(captured, ["诊断"])
 
 
 if __name__ == "__main__":

@@ -293,6 +293,11 @@ class FieldTemplateRenderer:
         if action == "library_added":
             count = str(context.get("file_count") or "1").strip()
             label = f"已入库 {count} 个文件"
+        elif action == "library_deleted":
+            # 删除项数解析不到时 file_count 为空，保持原标题「已删除」。
+            count = str(context.get("file_count") or "").strip()
+            if count:
+                label = f"已删除 {count} 个文件"
         return f"{ACTION_ICONS[action]} {label}"
 
 
@@ -514,6 +519,10 @@ class MediaServerNotifyCore:
                 self._match_library(info, context)
             if self._is_duplicate(info, action, context):
                 return
+            if action in {"library_added", "library_deleted"} and not str(
+                context.get("season_episode") or ""
+            ).strip():
+                self._log_payload_diagnostic(action, info)
             try:
                 self._enrich_context(info, context)
             except Exception as error:
@@ -526,6 +535,27 @@ class MediaServerNotifyCore:
             self._log_error(f"处理 Webhook 失败：{error}")
         finally:
             self._finish_operation()
+
+    def _log_payload_diagnostic(self, action: str, info: Any) -> None:
+        """入库/删除季集仍为空时记录 payload 格式样本，以便校准解析。
+
+        只记 Title 与 Description 首行（各截断 200 字符），不记整个
+        payload。删除事件格式未经真实留档核实，靠这条日志抓原文。
+        """
+        raw = self._raw_object(info)
+        title = raw.get("Title")
+        title = title[:200] if isinstance(title, str) else ""
+        description = raw.get("Description")
+        first_line = ""
+        if isinstance(description, str):
+            for candidate in description.splitlines():
+                if candidate.strip():
+                    first_line = candidate.strip()[:200]
+                    break
+        self._log_info(
+            "入库/删除通知季集解析为空，记录 payload 格式以便校准解析："
+            f"action={action} Title={title!r} Description首行={first_line!r}"
+        )
 
     def _begin_operation(self) -> Optional[int]:
         with self._condition:
@@ -656,7 +686,7 @@ class MediaServerNotifyCore:
 
     @staticmethod
     def _description_season_episode(raw: Mapping[str, Any]) -> str:
-        """解析 Emby 入库 Description 首行的季集摘要，失败返回空串。
+        """解析 Emby 入库/删除 Description 首行的季集摘要，失败返回空串。
 
         形如 ``S02 E16``、``S01 E13-E25``、
         ``S01 E01-E19, E21-E23, E25-E26, E28-E40``；严格锚定整行，
@@ -701,6 +731,26 @@ class MediaServerNotifyCore:
         count = int(match.group(1))
         return count if count > 0 else None
 
+    @staticmethod
+    def _deleted_item_count(raw: Mapping[str, Any]) -> Optional[int]:
+        """解析 Emby 删除 Title 里的删除项数，失败返回 None。
+
+        删除 payload 格式未经真实留档核实，按与入库镜像推断：
+        「已删除了 N 项」/ ``removed N items``；解析不到回落原标题。
+        """
+        title = raw.get("Title")
+        if not isinstance(title, str):
+            return None
+        match = re.search(r"(?:已)?删除了\s*(\d{1,6})\s*项", title)
+        if not match:
+            match = re.search(
+                r"(?:removed|deleted)\s+(\d{1,6})\s+items?\b", title, flags=re.IGNORECASE
+            )
+        if not match:
+            return None
+        count = int(match.group(1))
+        return count if count > 0 else None
+
     @classmethod
     def _base_context(cls, info: Any, action: str) -> Dict[str, Any]:
         raw = cls._raw_object(info)
@@ -728,11 +778,17 @@ class MediaServerNotifyCore:
             episode_name = item.get("Name") or item.get("title") or raw.get("Name")
             if episode_name and str(episode_name) not in str(title):
                 season_episode += f" - {episode_name}"
-        if not season_episode and action == "library_added":
-            # Emby library.new 聚合后 Item 是整部剧（Series 级），无季集字段；
-            # 季集只写在 payload 顶层 Description 首行，解析兜底。
+        if not season_episode and action in {"library_added", "library_deleted"}:
+            # Emby library.new/library.deleted 聚合后 Item 是整部剧（Series 级），
+            # 无季集字段；季集只写在 payload 顶层 Description 首行，解析兜底。
+            # 删除格式未经真实留档核实，严格整行锚定，格式对不上保持为空。
             season_episode = cls._description_season_episode(raw)
-        added_count = cls._added_item_count(raw) if action == "library_added" else None
+        if action == "library_added":
+            item_count = cls._added_item_count(raw)
+        elif action == "library_deleted":
+            item_count = cls._deleted_item_count(raw)
+        else:
+            item_count = None
         client = cls._first_text(
             getattr(info, "client", None), raw.get("ClientName"), raw.get("Client"),
             raw.get("App"), raw.get("AppName"), session.get("Client"),
@@ -794,10 +850,13 @@ class MediaServerNotifyCore:
             ),
             "event_details": cls._auth_details(raw) if action == "auth_failed" else "",
             "progress": progress,
-            # Emby 聚合入库一条事件可含多项，真实项数在 Title 里；
-            # 解析不到按 1 项计，聚合时再求和。
-            "_added_count": added_count or 1,
-            "file_count": str(added_count or 1),
+            # Emby 聚合入库/删除一条事件可含多项，真实项数在 Title 里；
+            # 入库解析不到按 1 项计、聚合时求和；删除解析不到 file_count
+            # 留空，标题回落「已删除」。
+            "_added_count": item_count or 1,
+            "file_count": (
+                str(item_count) if item_count else ""
+            ) if action == "library_deleted" else str(item_count or 1),
             "tmdb_url": "",
             "media_source": "",
             "media_id": "",
@@ -1039,3 +1098,11 @@ class MediaServerNotifyCore:
 
     def _log_error(self, message: str) -> None:
         raise NotImplementedError
+
+    def _log_info(self, message: str) -> None:
+        # 宿主适配未提供 info 日志时回落 debug；连 debug 也缺失则静默，
+        # 诊断日志缺失不能影响通知主流程。
+        try:
+            self._log_debug(message)
+        except Exception:
+            pass
