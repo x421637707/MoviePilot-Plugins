@@ -294,10 +294,13 @@ class FieldTemplateRenderer:
             count = str(context.get("file_count") or "1").strip()
             label = f"已入库 {count} 个文件"
         elif action == "library_deleted":
-            # 删除项数解析不到时 file_count 为空，保持原标题「已删除」。
+            # 删除项数解析不到时 file_count 为空；整剧删除（payload 无
+            # 季集无数量）单独区分，其余保持原标题「已删除」。
             count = str(context.get("file_count") or "").strip()
             if count:
                 label = f"已删除 {count} 个文件"
+            elif context.get("_whole_series_deleted"):
+                label = "已删除整剧"
         return f"{ACTION_ICONS[action]} {label}"
 
 
@@ -806,6 +809,46 @@ class MediaServerNotifyCore:
         count = int(match.group(1))
         return count if count > 0 else None
 
+    @staticmethod
+    def _is_whole_series_deleted(
+        info: Any,
+        item: Mapping[str, Any],
+        raw: Mapping[str, Any],
+        season_episode: str,
+        item_count: Optional[int],
+    ) -> bool:
+        """保守判定整剧删除：整剧措辞、无数量、无季集、Series 类。
+
+        整剧删除真实 Title（2026-12-20 诊断日志实锤）为
+        「已删除了 Z4Pro 中的 越狱」，Description 首行是简介，
+        payload 无季集无数量。部分移除措辞「已移除了…中的 N 项」
+        带数量、季集摘要，天然不命中。电影同措辞（Item=Movie）
+        不得误判为整剧；判定不了回落原标题，不抛错。
+        """
+        if season_episode or item_count is not None:
+            return False
+        title = raw.get("Title")
+        if not isinstance(title, str):
+            return False
+        if not re.fullmatch(r"已删除了\s*.+?\s*中的\s*.+", title.strip()):
+            return False
+        item_type = str(item.get("Type") or "").strip().lower()
+        if item_type in {"movie", "episode", "season"}:
+            return False
+        if item_type in {"series", "show"}:
+            return True
+        # Item 类型缺失时，宿主判定为剧集且无季集字段才算整剧。
+        if str(getattr(info, "item_type", "") or "").upper() not in {"TV", "SHOW"}:
+            return False
+        if getattr(info, "season_id", None) is not None or (
+            getattr(info, "episode_id", None) is not None
+        ):
+            return False
+        return all(
+            item.get(key) in (None, "")
+            for key in ("ParentIndexNumber", "parentIndex", "IndexNumber", "index")
+        )
+
     @classmethod
     def _base_context(cls, info: Any, action: str) -> Dict[str, Any]:
         raw = cls._raw_object(info)
@@ -912,6 +955,11 @@ class MediaServerNotifyCore:
             "file_count": (
                 str(item_count) if item_count else ""
             ) if action == "library_deleted" else str(item_count or 1),
+            "_whole_series_deleted": (
+                action == "library_deleted"
+                and cls._is_whole_series_deleted(
+                    info, item, raw, season_episode, item_count)
+            ),
             "tmdb_url": "",
             "media_source": "",
             "media_id": "",

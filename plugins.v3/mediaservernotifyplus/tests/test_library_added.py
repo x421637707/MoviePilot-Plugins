@@ -41,12 +41,12 @@ def make_info(raw, **overrides):
     return SimpleNamespace(**fields)
 
 
-def series_added_raw(description, title, item_id="series-1", name="背后"):
+def series_added_raw(description, title, item_id="series-1", name="背后", year=2025):
     return {
         "Title": title,
         "Description": description,
         "Event": "library.new",
-        "Item": {"Id": item_id, "Name": name, "Type": "Series", "ProductionYear": 2025},
+        "Item": {"Id": item_id, "Name": name, "Type": "Series", "ProductionYear": year},
     }
 
 
@@ -142,8 +142,8 @@ class DeletedItemCountTest(unittest.TestCase):
 
 
 class DeletedHeadingTest(unittest.TestCase):
-    def render(self, raw):
-        info = make_info(raw)
+    def render(self, raw, **overrides):
+        info = make_info(raw, **overrides)
         ctx = MediaServerNotifyCore._base_context(info, "library_deleted")
         renderer = core.FieldTemplateRenderer(core.default_field_configs())
         return renderer.render("library_deleted", ctx)
@@ -168,15 +168,61 @@ class DeletedHeadingTest(unittest.TestCase):
         self.assertIn(
             "季集：S01E01-E22 / S03E01-E13 / S04E01, E03-E21", text)
 
-    def test_heading_whole_series_deletion_falls_back(self):
+    def test_heading_whole_series_deletion(self):
         # 整剧删除：Title 为真实原文，Description 首行是剧集简介；
-        # 不误填季集/数量，标题回落「已删除」（标题区分未实现）。
+        # 不误填季集/数量，标题区分显示「已删除整剧」。
         title, text = self.render(series_added_raw(
             "一名男子被判入狱后策划越狱的故事简介。\n\nTmdbId: 2288",
             "已删除了 Z4Pro 中的 越狱", name="越狱"))
-        self.assertEqual(title.splitlines()[0], "🗑️ 已删除")
+        self.assertEqual(title.splitlines()[0], "🗑️ 已删除整剧")
+        self.assertIn("越狱", title.splitlines()[1])
         self.assertNotIn("季集", text)
         self.assertNotIn("个文件", title)
+
+    def test_heading_whole_series_deletion_talk_show_real_sample(self):
+        # 2026-12-20 16:41 真实整剧删除样本（诊断日志原文）：
+        # 与《越狱》同形态，Title 整剧措辞、Description 首行简介。
+        title, text = self.render(series_added_raw(
+            "《脱口秀大会》是由企鹅影视、上海笑果文化传媒有限公司"
+            "联合出品的脱口秀高手对战节目。",
+            "已删除了 Z4Pro 中的 脱口秀大会", name="脱口秀大会", year=2017))
+        self.assertEqual(title.splitlines()[0], "🗑️ 已删除整剧")
+        self.assertEqual(title.splitlines()[1], "脱口秀大会 (2017)")
+        self.assertNotIn("季集", text)
+        self.assertNotIn("个文件", title)
+
+    def test_heading_whole_series_without_item_type(self):
+        # Item 类型缺失、宿主判定 TV 且无季集字段时同样区分。
+        raw = series_added_raw(
+            "剧集简介。", "已删除了 Z4Pro 中的 越狱", name="越狱")
+        del raw["Item"]["Type"]
+        title, _ = self.render(raw)
+        self.assertEqual(title.splitlines()[0], "🗑️ 已删除整剧")
+
+    def test_heading_movie_same_wording_not_whole_series(self):
+        # 电影同措辞不得显示「整剧」，回落原标题。
+        raw = {
+            "Title": "已删除了 Z4Pro 中的 某电影",
+            "Description": "一部电影的简介。",
+            "Item": {"Id": "movie-1", "Name": "某电影", "Type": "Movie"},
+        }
+        title, _ = self.render(raw, item_type="MOV")
+        self.assertEqual(title.splitlines()[0], "🗑️ 已删除")
+
+    def test_heading_partial_removal_not_whole_series(self):
+        # 部分移除带数量与季集，绝不能误判整剧。
+        title, text = self.render(series_added_raw(
+            "S02 E01-E13", "Z4Pro 上已移除了 越狱兔 中的 13 项", name="越狱兔"))
+        self.assertIn("已删除 13 个文件", title)
+        self.assertNotIn("整剧", title)
+        self.assertIn("季集：S02E01-E13", text)
+
+    def test_heading_unknown_deletion_falls_back(self):
+        # 措辞对不上整剧形态时回落原标题，不抛错。
+        for bad_title in ("已删除 越狱", "删除了 Z4Pro 中的 越狱", "", None):
+            raw = series_added_raw("剧集简介。", bad_title, name="越狱")
+            title, _ = self.render(raw)
+            self.assertEqual(title.splitlines()[0], "🗑️ 已删除", repr(bad_title))
 
 
 class BaseContextTest(unittest.TestCase):
@@ -257,6 +303,7 @@ class BaseContextTest(unittest.TestCase):
             action="library_deleted")
         self.assertEqual(ctx["season_episode"], "")
         self.assertEqual(ctx["file_count"], "")
+        self.assertTrue(ctx["_whole_series_deleted"])
 
     def test_deleted_unparseable_falls_back(self):
         ctx = self.context(
