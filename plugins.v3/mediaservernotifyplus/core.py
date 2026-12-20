@@ -521,7 +521,7 @@ class MediaServerNotifyCore:
                 return
             if action in {"library_added", "library_deleted"} and not str(
                 context.get("season_episode") or ""
-            ).strip():
+            ).strip() and self._diagnostic_worth_logging(info):
                 self._log_payload_diagnostic(action, info)
             try:
                 self._enrich_context(info, context)
@@ -536,11 +536,51 @@ class MediaServerNotifyCore:
         finally:
             self._finish_operation()
 
+    @classmethod
+    def _diagnostic_worth_logging(cls, info: Any) -> bool:
+        """季集为空时是否值得记诊断日志：仅剧集类事件或带季集痕迹时。
+
+        电影入库/删除季集天然为空，每条都记会刷屏；故要求宿主
+        item_type 为 TV/SHOW、Item 类型为 Series/Season/Episode
+        （或带 SeriesName/SeriesId/季集序号字段）、宿主带
+        season_id/episode_id，或 Title/Description 首行含
+        ``SxxExx`` / 「第 N 季/集」痕迹。类型未知且无痕迹时不记，
+        避免把电影事件误当解析失败。
+        """
+        if str(getattr(info, "item_type", "") or "").upper() in {"TV", "SHOW"}:
+            return True
+        if getattr(info, "season_id", None) is not None or (
+            getattr(info, "episode_id", None) is not None
+        ):
+            return True
+        item = cls._raw_item(info)
+        if str(item.get("Type") or "").lower() in {"series", "season", "episode", "show"}:
+            return True
+        if any(
+            item.get(key) not in (None, "")
+            for key in ("SeriesName", "SeriesId", "ParentIndexNumber", "IndexNumber")
+        ):
+            return True
+        raw = cls._raw_object(info)
+        texts = []
+        title = raw.get("Title")
+        if isinstance(title, str):
+            texts.append(title)
+        description = raw.get("Description")
+        if isinstance(description, str):
+            for candidate in description.splitlines():
+                if candidate.strip():
+                    texts.append(candidate.strip())
+                    break
+        trace = r"[Ss]\d{1,3}\s*[Ee]\d{1,4}|第\s*\d+\s*[季集]"
+        return any(re.search(trace, text) for text in texts)
+
     def _log_payload_diagnostic(self, action: str, info: Any) -> None:
         """入库/删除季集仍为空时记录 payload 格式样本，以便校准解析。
 
         只记 Title 与 Description 首行（各截断 200 字符），不记整个
-        payload。删除事件格式未经真实留档核实，靠这条日志抓原文。
+        payload。调用前经 ``_diagnostic_worth_logging`` 收窄到剧集类
+        事件或带季集痕迹的事件，电影事件不刷屏。
         """
         raw = self._raw_object(info)
         title = raw.get("Title")
@@ -689,9 +729,13 @@ class MediaServerNotifyCore:
         """解析 Emby 入库/删除 Description 首行的季集摘要，失败返回空串。
 
         形如 ``S02 E16``、``S01 E13-E25``、
-        ``S01 E01-E19, E21-E23, E25-E26, E28-E40``；严格锚定整行，
-        规范化为 ``S02E16`` / ``S01E13-E25`` / 多段逗号分隔，不展开逐集。
-        Description 是本地化文本，格式对不上时保持为空，不抛错。
+        ``S01 E01-E19, E21-E23, E25-E26, E28-E40``；跨季聚合时各季
+        用斜杠分隔，如
+        ``S01 E01-E22 / S02 E01-E22 / S04 E01, E03-E22``（2026-12-20
+        诊断日志实锤）。严格锚定整行，规范化为 ``S02E16`` /
+        ``S01E13-E25``，多段保留原分隔符（逗号或斜杠）以保留季分组，
+        不展开逐集。Description 是本地化文本，格式对不上时保持为空，
+        不抛错。
         """
         description = raw.get("Description")
         if not isinstance(description, str):
@@ -704,18 +748,25 @@ class MediaServerNotifyCore:
         if not line:
             return ""
         segment = r"(?:[Ss](\d{1,3})\s*)?[Ee](\d{1,4})(?:\s*[-~]\s*[Ee]?(\d{1,4}))?"
-        if not re.fullmatch(segment + r"(?:\s*,\s*" + segment + r")*", line):
+        if not re.fullmatch(segment + r"(?:\s*[,/]\s*" + segment + r")*", line):
             return ""
+        # 逐段连同其前置分隔符一起取，输出时原样保留逗号/斜杠分组。
+        token = r"\s*(?:([,/])\s*)?" + segment
         parts: List[str] = []
-        for season, episode, episode_end in re.findall(segment, line):
+        separators: List[str] = []
+        for separator, season, episode, episode_end in re.findall(token, line):
             part = f"S{int(season):02d}E{int(episode):02d}" if season else f"E{int(episode):02d}"
             if episode_end:
                 part += f"-E{int(episode_end):02d}"
             parts.append(part)
+            separators.append(separator)
         # 首段必须带季号，否则不是季集摘要（如只有 E16 的残缺文本）。
         if not parts or not parts[0].startswith("S"):
             return ""
-        return ", ".join(parts)
+        result = parts[0]
+        for separator, part in zip(separators[1:], parts[1:]):
+            result += (" / " if separator == "/" else ", ") + part
+        return result
 
     @staticmethod
     def _added_item_count(raw: Mapping[str, Any]) -> Optional[int]:
@@ -735,13 +786,17 @@ class MediaServerNotifyCore:
     def _deleted_item_count(raw: Mapping[str, Any]) -> Optional[int]:
         """解析 Emby 删除 Title 里的删除项数，失败返回 None。
 
-        删除 payload 格式未经真实留档核实，按与入库镜像推断：
-        「已删除了 N 项」/ ``removed N items``；解析不到回落原标题。
+        部分移除的真实措辞（2026-12-20 诊断日志实锤）为
+        「Z4Pro 上已移除了 越狱 中的 55 项」；另保留与入库镜像推断的
+        「已删除了 N 项」/ ``removed N items`` 兼容。整剧删除 Title
+        「已删除了 Z4Pro 中的 越狱」无项数，解析不到回落原标题。
         """
         title = raw.get("Title")
         if not isinstance(title, str):
             return None
-        match = re.search(r"(?:已)?删除了\s*(\d{1,6})\s*项", title)
+        match = re.search(r"已移除了.+中的\s*(\d{1,6})\s*项", title)
+        if not match:
+            match = re.search(r"(?:已)?删除了\s*(\d{1,6})\s*项", title)
         if not match:
             match = re.search(
                 r"(?:removed|deleted)\s+(\d{1,6})\s+items?\b", title, flags=re.IGNORECASE
@@ -781,7 +836,7 @@ class MediaServerNotifyCore:
         if not season_episode and action in {"library_added", "library_deleted"}:
             # Emby library.new/library.deleted 聚合后 Item 是整部剧（Series 级），
             # 无季集字段；季集只写在 payload 顶层 Description 首行，解析兜底。
-            # 删除格式未经真实留档核实，严格整行锚定，格式对不上保持为空。
+            # 严格整行锚定，格式对不上（如整剧删除首行是简介）保持为空。
             season_episode = cls._description_season_episode(raw)
         if action == "library_added":
             item_count = cls._added_item_count(raw)

@@ -72,6 +72,22 @@ class DescriptionSeasonEpisodeTest(unittest.TestCase):
         self.assertEqual(self.parse("S1 E3-5"), "S01E03-E05")
         self.assertEqual(self.parse("s02e07"), "S02E07")
 
+    def test_cross_season_slash_separated_real_samples(self):
+        # 2026-12-20 诊断日志实锤：跨季聚合各季用「 / 」分隔，
+        # 季内多段仍用逗号；输出保留分隔符以保留季分组。
+        self.assertEqual(
+            self.parse("S01 E01-E22 / S02 E01-E22 / S03 E01-E13 / S04 E01, E03-E22"),
+            "S01E01-E22 / S02E01-E22 / S03E01-E13 / S04E01, E03-E22",
+        )
+        self.assertEqual(
+            self.parse("S01 E01-E22 / S03 E01-E13 / S04 E01, E03-E21"),
+            "S01E01-E22 / S03E01-E13 / S04E01, E03-E21",
+        )
+
+    def test_slash_garbage_not_filled(self):
+        for value in ("S01 E01 / 简介", "S01 E01/", "/ S01 E01", "S01 E01 // S02 E01"):
+            self.assertEqual(self.parse(value), "", repr(value))
+
     def test_movie_description_not_filled(self):
         self.assertEqual(self.parse("TmdbId: 12345"), "")
         self.assertEqual(self.parse("一部电影的简介\nS01 E01"), "")
@@ -106,13 +122,22 @@ class DeletedItemCountTest(unittest.TestCase):
         self.assertEqual(self.parse("家庭媒体库上已删除了 22 项到 越狱兔"), 22)
         self.assertEqual(self.parse("已删除了 1 项"), 1)
 
+    def test_real_partial_removal_wording(self):
+        # 2026-12-20 诊断日志实锤的部分移除真实措辞。
+        self.assertEqual(self.parse("Z4Pro 上已移除了 越狱 中的 55 项"), 55)
+        # 单季删除按同一真实措辞构造。
+        self.assertEqual(self.parse("Z4Pro 上已移除了 越狱兔 中的 13 项"), 13)
+
     def test_english_title(self):
         self.assertEqual(self.parse("Removed 22 items from Some Show"), 22)
         self.assertEqual(self.parse("deleted 1 item from Some Show"), 1)
 
     def test_unparseable(self):
         for value in (None, 42, "", "已删除了 0 项", "已删除 越狱兔",
-                      "已添加了 22 项到 越狱兔"):
+                      "已添加了 22 项到 越狱兔",
+                      # 整剧删除真实 Title：无项数，不误填。
+                      "已删除了 Z4Pro 中的 越狱",
+                      "Z4Pro 上已移除了 越狱 中的 0 项"):
             self.assertIsNone(self.parse(value), repr(value))
 
 
@@ -133,6 +158,25 @@ class DeletedHeadingTest(unittest.TestCase):
         title, text = self.render(series_added_raw("旧版本已移除", "已删除 越狱兔"))
         self.assertEqual(title.splitlines()[0], "🗑️ 已删除")
         self.assertNotIn("季集", text)
+
+    def test_heading_cross_season_real_deletion(self):
+        # 跨季删除真实样本：Description 首行与 Title 均为诊断日志原文。
+        title, text = self.render(series_added_raw(
+            "S01 E01-E22 / S03 E01-E13 / S04 E01, E03-E21",
+            "Z4Pro 上已移除了 越狱 中的 55 项", name="越狱"))
+        self.assertIn("已删除 55 个文件", title)
+        self.assertIn(
+            "季集：S01E01-E22 / S03E01-E13 / S04E01, E03-E21", text)
+
+    def test_heading_whole_series_deletion_falls_back(self):
+        # 整剧删除：Title 为真实原文，Description 首行是剧集简介；
+        # 不误填季集/数量，标题回落「已删除」（标题区分未实现）。
+        title, text = self.render(series_added_raw(
+            "一名男子被判入狱后策划越狱的故事简介。\n\nTmdbId: 2288",
+            "已删除了 Z4Pro 中的 越狱", name="越狱"))
+        self.assertEqual(title.splitlines()[0], "🗑️ 已删除")
+        self.assertNotIn("季集", text)
+        self.assertNotIn("个文件", title)
 
 
 class BaseContextTest(unittest.TestCase):
@@ -164,7 +208,7 @@ class BaseContextTest(unittest.TestCase):
 
     def test_deleted_uses_description_fallback(self):
         # v3.1.10 起删除事件同样套 Description 兜底（严格整行锚定，
-        # 格式对不上保持为空；真实删除 payload 待诊断日志校准）。
+        # 格式对不上保持为空；v3.1.11 按诊断日志实锤扩斜杠分隔）。
         ctx = self.context(
             series_added_raw("S02 E16", "已删除"), action="library_deleted")
         self.assertEqual(ctx["season_episode"], "S02E16")
@@ -176,6 +220,43 @@ class BaseContextTest(unittest.TestCase):
             action="library_deleted")
         self.assertEqual(ctx["season_episode"], "S02E01-E22")
         self.assertEqual(ctx["file_count"], "22")
+
+    def test_cross_season_added_real_sample(self):
+        # 跨季入库 78 项：Description 首行为诊断日志原文。
+        ctx = self.context(series_added_raw(
+            "S01 E01-E22 / S02 E01-E22 / S03 E01-E13 / S04 E01, E03-E22",
+            "家庭媒体库上已添加了 78 项到 越狱", name="越狱"))
+        self.assertEqual(
+            ctx["season_episode"],
+            "S01E01-E22 / S02E01-E22 / S03E01-E13 / S04E01, E03-E22")
+        self.assertEqual(ctx["file_count"], "78")
+
+    def test_cross_season_deleted_real_sample(self):
+        ctx = self.context(
+            series_added_raw(
+                "S01 E01-E22 / S03 E01-E13 / S04 E01, E03-E21",
+                "Z4Pro 上已移除了 越狱 中的 55 项", name="越狱"),
+            action="library_deleted")
+        self.assertEqual(
+            ctx["season_episode"],
+            "S01E01-E22 / S03E01-E13 / S04E01, E03-E21")
+        self.assertEqual(ctx["file_count"], "55")
+
+    def test_single_season_deleted_real_wording(self):
+        ctx = self.context(
+            series_added_raw("S02 E01-E13",
+                             "Z4Pro 上已移除了 越狱兔 中的 13 项", name="越狱兔"),
+            action="library_deleted")
+        self.assertEqual(ctx["season_episode"], "S02E01-E13")
+        self.assertEqual(ctx["file_count"], "13")
+
+    def test_whole_series_deleted_not_filled(self):
+        ctx = self.context(
+            series_added_raw("一名男子被判入狱后策划越狱的故事简介。",
+                             "已删除了 Z4Pro 中的 越狱", name="越狱"),
+            action="library_deleted")
+        self.assertEqual(ctx["season_episode"], "")
+        self.assertEqual(ctx["file_count"], "")
 
     def test_deleted_unparseable_falls_back(self):
         ctx = self.context(
@@ -323,13 +404,74 @@ class DiagnosticLogTest(unittest.TestCase):
         self.assertIn("已删除 22 个文件", plugin.sent[0]["title"])
         self.assertIn("季集：S02E01-E22", plugin.sent[0]["text"])
 
-    def test_added_empty_season_episode_logs(self):
+    def test_added_empty_season_episode_series_logs(self):
         plugin = StubPlugin()
-        plugin.fire(series_added_raw("TmdbId: 999", "已添加了 1 项到 某电影",
-                                     name="某电影"),
-                    "library.new", item_type="MOV")
+        plugin.fire(series_added_raw("旧版本已移除", "已添加了 1 项到 某剧",
+                                     name="某剧"),
+                    "library.new")
         self.assertEqual(len(plugin.infos), 1)
         self.assertIn("action=library_added", plugin.infos[0])
+
+    def test_movie_empty_season_episode_does_not_log(self):
+        # v3.1.11 收窄：电影季集天然为空，不记诊断日志刷屏。
+        plugin = StubPlugin()
+        raw = {
+            "Title": "已添加了 1 项到 某电影",
+            "Description": "TmdbId: 999",
+            "Event": "library.new",
+            "Item": {"Id": "movie-1", "Name": "某电影", "Type": "Movie"},
+        }
+        plugin.fire(raw, "library.new", item_type="MOV")
+        self.assertEqual(plugin.infos, [])
+        self.assertEqual(len(plugin.sent), 1)
+
+    def test_unknown_type_with_season_trace_logs(self):
+        # 类型未知但 Description 带季集痕迹且解析失败，仍记诊断。
+        plugin = StubPlugin()
+        raw = {
+            "Title": "已添加了 1 项到 某剧",
+            "Description": "S02 E16 完",
+            "Event": "library.new",
+            "Item": {"Id": "x-1", "Name": "某剧"},
+        }
+        plugin.fire(raw, "library.new", item_type="")
+        self.assertEqual(len(plugin.infos), 1)
+        self.assertIn("S02 E16 完", plugin.infos[0])
+
+    def test_unknown_type_without_trace_does_not_log(self):
+        plugin = StubPlugin()
+        raw = {
+            "Title": "已添加了 1 项到 某片",
+            "Description": "TmdbId: 999",
+            "Event": "library.new",
+            "Item": {"Id": "x-2", "Name": "某片"},
+        }
+        plugin.fire(raw, "library.new", item_type="")
+        self.assertEqual(plugin.infos, [])
+
+    def test_cross_season_deleted_real_sample_no_log(self):
+        plugin = StubPlugin()
+        plugin.fire(series_added_raw(
+            "S01 E01-E22 / S03 E01-E13 / S04 E01, E03-E21",
+            "Z4Pro 上已移除了 越狱 中的 55 项", name="越狱"),
+            "library.deleted")
+        self.assertEqual(plugin.infos, [])
+        self.assertIn("已删除 55 个文件", plugin.sent[0]["title"])
+        self.assertIn(
+            "季集：S01E01-E22 / S03E01-E13 / S04E01, E03-E21",
+            plugin.sent[0]["text"])
+
+    def test_whole_series_deleted_logs_but_falls_back(self):
+        # 整剧删除是剧集类事件，季集为空仍记一条诊断；通知不误填。
+        plugin = StubPlugin()
+        plugin.fire(series_added_raw(
+            "一名男子被判入狱后策划越狱的故事简介。",
+            "已删除了 Z4Pro 中的 越狱", name="越狱"),
+            "library.deleted")
+        self.assertEqual(len(plugin.infos), 1)
+        self.assertIn("已删除了 Z4Pro 中的 越狱", plugin.infos[0])
+        self.assertIn("🗑️ 已删除", plugin.sent[0]["title"])
+        self.assertNotIn("季集", plugin.sent[0]["text"])
 
     def test_playback_does_not_log(self):
         plugin = StubPlugin()
