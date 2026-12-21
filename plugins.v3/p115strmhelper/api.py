@@ -29,6 +29,7 @@ from .core.cache import idpathcacher, DirectoryCache, r302cacher
 from .core.aliyunpan import AliyunPanLogin
 from .core.p115 import get_pid_by_path, get_pickcode_by_path
 from .helper.life.test import MonitorLifeTest
+from .helper.mediasyncdel.storage_binding import enumerate_storages
 from .helper.strm import ApiSyncStrmHelper
 from .helper.strm.transfer import TransferStrmHelper
 from .db_manager.transfer_postprocess import TransferPostprocessStore
@@ -128,17 +129,28 @@ class Api:
             for conf in mediaserver_helper.get_configs().values()
         ]
 
-        # 同步删除存储绑定选项：只暴露 id/name/type，绝不暴露连接配置
+        # 同步删除存储绑定选项：只暴露 id/name/type，绝不暴露连接配置。
+        # 宿主枚举间歇返回空，enumerate_storages 做短重试+成功结果兜底，
+        # 避免下拉偶发无选项。
         try:
+            storages = enumerate_storages(
+                StorageHelper().get_storagies,
+                log=lambda msg: logger.warning(f"【配置】{msg}"),
+            )
             config["sync_del_storages"] = [
                 {
                     "title": conf.name,
                     "value": conf.id,
                     "type": conf.type,
                 }
-                for conf in StorageHelper().get_storagies()
+                for conf in storages
                 if getattr(conf, "id", None)
             ]
+            if storages and not config["sync_del_storages"]:
+                logger.warning(
+                    f"【配置】枚举到 {len(storages)} 个命名存储但均无 id，"
+                    "绑定下拉为空"
+                )
         except Exception as e:
             logger.warning(f"【配置】枚举命名存储失败: {e}")
             config["sync_del_storages"] = []

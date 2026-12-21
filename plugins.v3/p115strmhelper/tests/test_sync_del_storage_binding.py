@@ -81,6 +81,101 @@ class TestResolveSyncDelStorage(TestCase):
         self.assertEqual(resolved.name, "115网盘-jax")
 
 
+class TestEnumerateStorages(TestCase):
+    """宿主枚举间歇空/异常：短重试 + 最近成功结果兜底"""
+
+    def setUp(self):
+        binding.clear_storage_enum_cache()
+        self.now = [1000.0]
+        self.sleeps = []
+
+    def tearDown(self):
+        binding.clear_storage_enum_cache()
+
+    def _enumerate(self, fetch, **kw):
+        kw.setdefault("sleep", self.sleeps.append)
+        kw.setdefault("clock", lambda: self.now[0])
+        return binding.enumerate_storages(fetch, **kw)
+
+    @staticmethod
+    def _sequence(*results):
+        it = iter(results)
+
+        def fetch():
+            result = next(it)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return fetch
+
+    def test_normal_enumeration(self):
+        result = self._enumerate(lambda: STORAGES)
+        self.assertEqual([s.id for s in result], [s.id for s in STORAGES])
+        self.assertEqual(self.sleeps, [])
+
+    def test_empty_then_success_retries(self):
+        result = self._enumerate(self._sequence([], [], STORAGES))
+        self.assertEqual(len(result), len(STORAGES))
+        self.assertEqual(len(self.sleeps), 2)
+
+    def test_exception_then_success_retries(self):
+        result = self._enumerate(
+            self._sequence(RuntimeError("boom"), STORAGES)
+        )
+        self.assertEqual(len(result), len(STORAGES))
+
+    def test_persistent_empty_falls_back_to_cache(self):
+        self._enumerate(lambda: STORAGES)
+        self.now[0] += 60
+        result = self._enumerate(lambda: [])
+        self.assertEqual([s.id for s in result], [s.id for s in STORAGES])
+
+    def test_exception_falls_back_to_cache(self):
+        self._enumerate(lambda: STORAGES)
+        self.now[0] += 60
+
+        def boom():
+            raise RuntimeError("host down")
+
+        result = self._enumerate(boom)
+        self.assertEqual(len(result), len(STORAGES))
+
+    def test_expired_cache_not_used(self):
+        self._enumerate(lambda: STORAGES)
+        self.now[0] += 301
+        self.assertEqual(self._enumerate(lambda: []), [])
+
+    def test_persistent_empty_without_cache_returns_empty(self):
+        self.assertEqual(self._enumerate(lambda: []), [])
+        self.assertEqual(len(self.sleeps), 2)
+
+    def test_exception_without_cache_raises_enumeration_error(self):
+        def boom():
+            raise RuntimeError("host down")
+
+        with self.assertRaises(binding.StorageEnumerationError):
+            self._enumerate(boom)
+
+    def test_resolve_unaffected_by_transient_empty(self):
+        """枚举先空后恢复时 resolve 仍精确命中绑定实例"""
+        storages = self._enumerate(self._sequence([], STORAGES))
+        resolved = binding.resolve_sync_del_storage(
+            "storage-jax", "u115", storages or None
+        )
+        self.assertEqual(resolved.ref, "storage-jax")
+        self.assertTrue(resolved.bound)
+
+    def test_resolve_empty_enumeration_reports_unable_not_missing(self):
+        """枚举彻底为空传 None：报无法枚举而非绑定不存在，仍拒绝"""
+        storages = self._enumerate(lambda: [])
+        with self.assertRaises(binding.StorageBindingError) as ctx:
+            binding.resolve_sync_del_storage(
+                "storage-jax", "u115", storages or None
+            )
+        self.assertIn("无法枚举", str(ctx.exception))
+
+
 class TestResolveDestStorage(TestCase):
     def setUp(self):
         self.bound = binding.resolve_sync_del_storage(
@@ -461,3 +556,70 @@ class TestConfigCompat(TestCase):
         self.assertEqual(config.sync_del_storage_id, "storage-jax")
         dumped = config.model_dump(mode="json")
         self.assertEqual(dumped["sync_del_storage_id"], "storage-jax")
+
+
+class TestFrontendBindingSelect(TestCase):
+    """前端 dist 同步删除「绑定存储」下拉 patch 的存在性契约"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dist = (
+            PLUGIN
+            / "dist/assets/__federation_expose_Config-CROOrvzK.js"
+        ).read_text(encoding="utf-8")
+
+    def test_select_bound_to_config_field(self):
+        self.assertIn("syncDelStorageOptions", self.dist)
+        self.assertIn(
+            "modelValue:Ds(c).sync_del_storage_id", self.dist
+        )
+        self.assertIn(
+            '"onUpdate:modelValue":e=>Ds(c).sync_del_storage_id=e',
+            self.dist,
+        )
+        self.assertIn('title:"绑定存储"', self.dist)
+
+    def test_options_from_injected_storages_filtered_by_module(self):
+        self.assertIn("c.sync_del_storages", self.dist)
+        self.assertIn("t.type===c.storage_module", self.dist)
+        # 空选项文案须与后端语义一致：未绑定=按类型取首个（旧行为）
+        self.assertIn("不绑定（按存储类型取首个，多账号勿用）", self.dist)
+        self.assertIn("绑定失效时拒绝删除不回落", self.dist)
+
+    def test_defaults_present(self):
+        self.assertIn(
+            "sync_del_storage_id:null,sync_del_storages:[]", self.dist
+        )
+
+
+@skipUnless(_HAS_PYDANTIC, "无 pydantic 环境跳过配置模型测试")
+class TestFrontendSaveRoundtrip(TestConfigCompat):
+    """模拟前端整表提交：含 sync_del_storage_id 与注入的额外键"""
+
+    def test_frontend_payload_preserves_binding(self):
+        ConfigManager = self._load_config_manager()
+        payload = {
+            "sync_del_enabled": True,
+            "sync_del_storage_id": "storage-jax",
+            # get_config 注入、前端整表回传的额外键，后端应忽略不报错
+            "sync_del_storages": [
+                {"title": "115网盘-jax", "value": "storage-jax",
+                 "type": "u115"}
+            ],
+            "mediaservers": [
+                {"title": "Emby", "value": "Emby", "type": "emby"}
+            ],
+        }
+        config = ConfigManager.model_validate(payload)
+        self.assertEqual(config.sync_del_storage_id, "storage-jax")
+        dumped = config.model_dump(mode="json")
+        self.assertEqual(dumped["sync_del_storage_id"], "storage-jax")
+        self.assertNotIn("sync_del_storages", dumped)
+        self.assertNotIn("mediaservers", dumped)
+
+    def test_frontend_clear_binding_to_null(self):
+        ConfigManager = self._load_config_manager()
+        config = ConfigManager.model_validate(
+            {"sync_del_storage_id": None}
+        )
+        self.assertIsNone(config.sync_del_storage_id)

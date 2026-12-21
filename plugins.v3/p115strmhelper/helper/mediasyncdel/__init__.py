@@ -35,8 +35,10 @@ from .storage_binding import (
     DeleteOutcome,
     ResolvedStorage,
     StorageBindingError,
+    StorageEnumerationError,
     aggregate_delete_status,
     classify_cleanup_result,
+    enumerate_storages,
     resolve_dest_storage,
     resolve_sync_del_storage,
 )
@@ -886,7 +888,20 @@ class MediaSyncDelHelper:
         """
         storages = None
         if sync_del_storage_id and str(sync_del_storage_id).strip():
-            storages = StorageHelper().get_storagies()
+            # 宿主枚举间歇返回空：短重试+成功结果兜底；枚举彻底失败
+            # 传 None 让 resolve 报「无法枚举」而非误判绑定不存在，
+            # 两种情况都 fail-closed 拒绝删除。
+            try:
+                storages = (
+                    enumerate_storages(
+                        StorageHelper().get_storagies,
+                        log=lambda msg: logger.warning(f"【同步删除】{msg}"),
+                    )
+                    or None
+                )
+            except StorageEnumerationError as e:
+                logger.warning(f"【同步删除】{e}")
+                storages = None
         return resolve_sync_del_storage(
             sync_del_storage_id, configer.storage_module, storages
         )

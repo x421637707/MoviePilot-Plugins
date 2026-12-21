@@ -9,8 +9,10 @@
 清理结果三态分类。宿主命名存储枚举由调用方注入，便于单测。
 """
 
+import threading
+import time
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, List, Optional
 
 # 同步删除允许的存储提供方类型（与清理器目录清理白名单一致）
 SYNC_DEL_STORAGE_TYPES = frozenset({"u115", "115网盘Plus", "CloudDrive储存"})
@@ -20,6 +22,87 @@ class StorageBindingError(ValueError):
     """
     存储绑定解析失败：绑定失效、类型不符或跨账号，一律拒绝删除
     """
+
+
+class StorageEnumerationError(RuntimeError):
+    """
+    宿主命名存储枚举失败（异常且无可用缓存），与绑定不存在区分
+    """
+
+
+# 最近一次成功枚举的进程内缓存：宿主枚举间歇返回空/抛异常时兜底。
+# 只缓存 id/type/name 视图对象本身，绑定仍按精确 ID 校验，缓存不会
+# 把删除引向其他账号；存储被删后 ID 传给宿主链仍会失败，不误删。
+_ENUM_CACHE_TTL = 300.0
+_enum_cache_lock = threading.Lock()
+_enum_cache_at = 0.0
+_enum_cache_storages: List[Any] = []
+
+
+def clear_storage_enum_cache() -> None:
+    """清空枚举缓存（测试与配置变更后强制刷新用）"""
+    global _enum_cache_at, _enum_cache_storages
+    with _enum_cache_lock:
+        _enum_cache_at = 0.0
+        _enum_cache_storages = []
+
+
+def enumerate_storages(
+    fetch: Callable[[], Optional[Iterable[Any]]],
+    *,
+    retries: int = 3,
+    delay: float = 0.2,
+    cache_ttl: float = _ENUM_CACHE_TTL,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    log: Optional[Callable[[str], None]] = None,
+) -> List[Any]:
+    """
+    枚举宿主命名存储，容忍间歇空结果/异常
+
+    实测宿主 get_storagies() 会间歇返回空（系统 Storages 设置完好），
+    直接透传会让前端绑定下拉无选项、删除 resolve 误判绑定不存在。
+    策略：空/异常短重试；仍失败时回落到 TTL 内的最近成功结果；
+    无缓存且异常则抛 StorageEnumerationError，持续为空（无异常）
+    返回空列表交调用方区分。
+
+    :param fetch (Callable): 实际枚举函数（如 StorageHelper().get_storagies）
+    :return List: 存储配置列表（副本）
+    """
+    global _enum_cache_at, _enum_cache_storages
+    last_exc: Optional[Exception] = None
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            result = list(fetch() or [])
+        except Exception as e:  # 宿主枚举异常不直接透传，先重试/兜底
+            last_exc = e
+            result = []
+        if result:
+            with _enum_cache_lock:
+                _enum_cache_at = clock()
+                _enum_cache_storages = list(result)
+            return result
+        if attempt < attempts - 1:
+            sleep(delay)
+    with _enum_cache_lock:
+        cached = list(_enum_cache_storages)
+        cached_at = _enum_cache_at
+    if cached and clock() - cached_at <= cache_ttl:
+        if log:
+            reason = f"异常 {last_exc}" if last_exc else "返回空"
+            log(
+                f"命名存储枚举{reason}，使用 {clock() - cached_at:.0f} 秒前的"
+                f"成功结果兜底（{len(cached)} 个）"
+            )
+        return cached
+    if last_exc is not None:
+        raise StorageEnumerationError(
+            f"枚举宿主命名存储失败: {last_exc}"
+        ) from last_exc
+    if log:
+        log("命名存储枚举持续返回空且无可用缓存")
+    return []
 
 
 @dataclass(frozen=True)
