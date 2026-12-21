@@ -22,7 +22,7 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
     plugin_name = "媒体库通知（X魔改版）"
     plugin_desc = "极简配置可自定义的媒体库通知消息"
     plugin_icon = "mediaplay.png"
-    plugin_version = "3.1.12"
+    plugin_version = "3.1.13"
     plugin_author = "changzhanghs"
     author_url = "https://github.com/changzhanghs"
     plugin_config_prefix = "mediaservernotifyplus_"
@@ -48,6 +48,16 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
         except Exception as error:
             logger.debug(f"读取媒体服务器配置失败：{error}")
             return []
+
+    def _mtype_options(self) -> List[Dict[str, str]]:
+        # 场景值即中文名，以宿主 MessageType 枚举为准，不硬编码。
+        return [{"title": member.value, "value": member.value} for member in MessageType]
+
+    def _resolve_notification_type(self, value: str) -> Optional[MessageType]:
+        try:
+            return MessageType(value)
+        except Exception:
+            return None
 
     def _services(self, channel: Optional[str] = None) -> dict:
         try:

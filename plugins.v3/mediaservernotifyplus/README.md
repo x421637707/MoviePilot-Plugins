@@ -5,9 +5,9 @@
 ## 版本
 
 - MoviePilot V2：`2.1.6`
-- MoviePilot V3：`3.1.12`
+- MoviePilot V3：`3.1.13`
 - 插件 ID：`MediaServerNotifyPlus`
-- MoviePilot 通知类型固定为“媒体服务器”，消息渠道遵循 MoviePilot 全局设置。
+- 每类事件可在配置页单独选择 MoviePilot 通知场景（默认“媒体服务器”），消息渠道按所选场景遵循 MoviePilot 全局渠道订阅设置；选了未被任何渠道订阅的场景将不会发送。
 
 ## 配置界面
 

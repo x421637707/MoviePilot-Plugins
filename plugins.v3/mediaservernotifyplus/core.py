@@ -330,6 +330,7 @@ class MediaServerNotifyCore:
         self._library_records: List[Dict[str, Any]] = []
         self._field_configs = default_field_configs()
         self._renderer = FieldTemplateRenderer(self._field_configs)
+        self._route_types: Dict[str, str] = {}
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         """可重复调用地读取配置并重建运行状态。"""
@@ -337,6 +338,7 @@ class MediaServerNotifyCore:
             self._log_debug("旧通知任务停止超时，已隔离旧任务并重建配置")
         config = config or {}
         field_configs = normalize_field_configs(config.get("field_configs"))
+        route_types = self._normalize_route_types(config.get("route_types"))
         with self._condition:
             self._enabled = bool(config.get("enabled"))
             if "types" in config:
@@ -358,6 +360,7 @@ class MediaServerNotifyCore:
             self._flush_on_stop = bool(config.get("flush_on_stop", False))
             self._field_configs = field_configs
             self._renderer = FieldTemplateRenderer(field_configs)
+            self._route_types = route_types
             self._accepting_events = True
         self._refresh_library_records()
         if config.get("send_test"):
@@ -400,6 +403,8 @@ class MediaServerNotifyCore:
             "flush_on_stop": False,
             "preview_type": "library_added",
             "send_test": False,
+            "route_types": {},
+            "_mtype_options": self._mtype_options(),
             "_server_options": self._server_options(),
             "_action_meta": {
                 action: {
@@ -1107,7 +1112,7 @@ class MediaServerNotifyCore:
                 return
             # 校验和提交在同一临界区，停止不能插入两者之间。
             self.post_message(
-                mtype=self._notification_type,
+                mtype=self._route_type_for(action),
                 title=title,
                 text=body,
                 image=str(context.get("_image") or "").strip() or DEFAULT_NOTIFICATION_IMAGE,
@@ -1182,6 +1187,68 @@ class MediaServerNotifyCore:
 
     def stop_service(self) -> bool:
         return self._quiesce()
+
+    # 通知场景分流：配置 route_types 存宿主 MessageType 的值字符串，
+    # core 不 import 宿主枚举，合法值与枚举解析由适配入口注入。
+    def _default_route_value(self) -> str:
+        notification_type = getattr(self, "_notification_type", None)
+        return str(getattr(notification_type, "value", notification_type) or "")
+
+    def _mtype_options(self) -> List[Dict[str, str]]:
+        """可选通知场景（值+中文名）；适配入口以宿主枚举为准覆盖。"""
+        default = self._default_route_value()
+        return [{"title": default, "value": default}] if default else []
+
+    def _resolve_notification_type(self, value: str) -> Any:
+        """场景值字符串转宿主枚举；适配入口覆盖，无法解析返回 None。"""
+        if value and value == self._default_route_value():
+            return getattr(self, "_notification_type", None)
+        return None
+
+    def _normalize_route_types(self, raw: Any) -> Dict[str, str]:
+        """校验 route_types 配置；未知 action/非法场景值丢弃并记日志。
+
+        旧配置无此键时返回空表，全部 action 回落默认场景，行为不变。
+        """
+        if raw is None:
+            return {}
+        if not isinstance(raw, Mapping):
+            self._log_route_warning(f"route_types 配置不是对象，已忽略：{type(raw).__name__}")
+            return {}
+        valid_values = {
+            str(option.get("value") or "")
+            for option in self._mtype_options()
+            if isinstance(option, Mapping)
+        }
+        routes: Dict[str, str] = {}
+        for action, value in raw.items():
+            if action not in ACTION_LABELS:
+                self._log_route_warning(f"route_types 含未知事件 {action!r}，已忽略")
+                continue
+            text = str(value or "").strip()
+            if not text:
+                continue
+            if valid_values and text not in valid_values:
+                self._log_route_warning(
+                    f"route_types[{action}] 场景 {text!r} 不合法，已回落默认场景")
+                continue
+            routes[str(action)] = text
+        return routes
+
+    def _log_route_warning(self, message: str) -> None:
+        try:
+            self._log_debug(message)
+        except Exception:
+            pass
+
+    def _route_type_for(self, action: str) -> Any:
+        """按 action 查表选通知场景；未配置或解析失败回落默认场景。"""
+        value = (getattr(self, "_route_types", None) or {}).get(action)
+        if value:
+            resolved = self._resolve_notification_type(str(value))
+            if resolved is not None:
+                return resolved
+        return getattr(self, "_notification_type", None)
 
     # 以下方法由 V2/V3 适配入口实现。
     def _server_options(self) -> List[Dict[str, str]]:

@@ -25,6 +25,16 @@ const clone = value => JSON.parse(JSON.stringify(value || {}))
 export function normalizeNotificationModel(value) {
   const model = clone(value)
   model.field_configs = model.field_configs || {}
+  // 每类事件的通知场景（MessageType 值）；未知事件/非字符串值丢弃，
+  // 合法场景校验在后端，缺失时后端回落默认「媒体服务器」。
+  const routeTypes = {}
+  if (model.route_types && typeof model.route_types === 'object' && !Array.isArray(model.route_types)) {
+    for (const action of actionOrder) {
+      const route = model.route_types[action]
+      if (typeof route === 'string' && route.trim()) routeTypes[action] = route.trim()
+    }
+  }
+  model.route_types = routeTypes
   const defaults = model._default_field_configs || {}
 
   for (const action of actionOrder) {

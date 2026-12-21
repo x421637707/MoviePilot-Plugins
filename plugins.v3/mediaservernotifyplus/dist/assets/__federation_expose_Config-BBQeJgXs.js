@@ -28,6 +28,14 @@ const clone = value => JSON.parse(JSON.stringify(value || {}));
 function normalizeNotificationModel(value) {
   const model = clone(value);
   model.field_configs = model.field_configs || {};
+  const routeTypes = {};
+  if (model.route_types && typeof model.route_types === 'object' && !Array.isArray(model.route_types)) {
+    for (const action of actionOrder) {
+      const route = model.route_types[action];
+      if (typeof route === 'string' && route.trim()) routeTypes[action] = route.trim()
+    }
+  }
+  model.route_types = routeTypes;
   const defaults = model._default_field_configs || {};
 
   for (const action of actionOrder) {
@@ -245,6 +253,10 @@ const activeFields = computed(() => draft.value.field_configs?.[activeAction.val
 const activeMeta = computed(() => actionMeta(activeAction.value));
 const enabledTypes = computed(() => new Set(draft.value.types || []));
 const serverOptions = computed(() => draft.value._server_options || []);
+const mtypeOptions = computed(() => draft.value._mtype_options?.length
+  ? draft.value._mtype_options
+  : [{ title: '媒体服务器', value: '媒体服务器' }]);
+const groupRoute = ref({});
 const previewRows = computed(() => buildPreviewRows(activeFields.value, previewSample, draft.value.mediaservers?.[0]));
 const showsMedia = computed(() => !['auth_success', 'auth_failed', 'test'].includes(activeAction.value));
 const previewHeading = computed(() => activeAction.value === 'library_added'
@@ -296,6 +308,18 @@ function saveConfig() {
 }
 function enabledFieldCount(action) {
   return (draft.value.field_configs?.[action] || []).filter(row => row.enabled).length
+}
+function routeType(action) {
+  return draft.value.route_types?.[action] || '媒体服务器'
+}
+function setRouteType(action, value) {
+  if (!draft.value.route_types) draft.value.route_types = {};
+  draft.value.route_types[action] = value;
+}
+function applyGroupRoute(group) {
+  const value = groupRoute.value[group.label];
+  if (!value) return
+  group.actions.forEach(action => setRouteType(action, value));
 }
 
 return (_ctx, _cache) => {
@@ -443,6 +467,21 @@ return (_ctx, _cache) => {
             _cache[22] || (_cache[22] = _createElementVNode("p", { class: "preview-note" }, "仅用于展示排版，不会发送通知。", -1))
           ]),
           _createElementVNode("div", _hoisted_22, [
+            _createElementVNode("div", { class: "setting-block route-block" }, [
+              _createElementVNode("label", null, "通知场景"),
+              _createVNode(_component_VSelect, {
+                modelValue: routeType(activeAction.value),
+                items: mtypeOptions.value,
+                "item-title": "title",
+                "item-value": "value",
+                "aria-label": `${activeMeta.value.label}通知场景`,
+                density: "compact",
+                variant: "outlined",
+                "hide-details": "",
+                "onUpdate:modelValue": $event => (setRouteType(activeAction.value, $event))
+              }, null, 8, ["modelValue", "items", "aria-label"]),
+              _createElementVNode("small", null, "该类通知按所选场景投递到订阅了此场景的渠道。选了未被任何渠道订阅的场景将不会发送，请在 MP 通知设置里确认渠道场景订阅。")
+            ]),
             _createElementVNode("div", _hoisted_23, [
               _cache[24] || (_cache[24] = _createElementVNode("div", null, [
                 _createElementVNode("strong", null, "可通知内容"),
@@ -743,13 +782,45 @@ return (_ctx, _cache) => {
                     }, null, 8, ["modelValue"])
                   ])
                 ]),
+                _createElementVNode("div", { class: "setting-block" }, [
+                  _createElementVNode("label", null, "通知场景（按组批量套用）"),
+                  (_openBlock(), _createElementBlock(_Fragment, null, _renderList(actionGroups, (group) => {
+                    return (_openBlock(), _createElementBlock("div", {
+                      key: group.label,
+                      class: "settings-grid"
+                    }, [
+                      _createVNode(_component_VSelect, {
+                        modelValue: groupRoute.value[group.label],
+                        "onUpdate:modelValue": $event => ((groupRoute.value[group.label]) = $event),
+                        items: mtypeOptions.value,
+                        "item-title": "title",
+                        "item-value": "value",
+                        label: `${group.label}组场景`,
+                        placeholder: "选择场景",
+                        variant: "outlined",
+                        "hide-details": ""
+                      }, null, 8, ["modelValue", "items", "label"]),
+                      _createVNode(_component_VBtn, {
+                        variant: "tonal",
+                        disabled: !groupRoute.value[group.label],
+                        onClick: $event => (applyGroupRoute(group))
+                      }, {
+                        default: _withCtx(() => [
+                          _createTextVNode("套用到" + _toDisplayString(group.label) + "组", 1)
+                        ]),
+                        _: 2
+                      }, 1032, ["disabled", "onClick"])
+                    ]))
+                  }), 64)),
+                  _createElementVNode("small", null, "套用后组内每类事件的通知场景统一改为所选值，仍可在各事件面板单独调整。选了未被任何渠道订阅的场景将不会发送，请在 MP 通知设置里确认渠道场景订阅。")
+                ]),
                 _createElementVNode("div", _hoisted_42, [
                   _createVNode(_component_VIcon, {
                     class: "info-panel__icon",
                     icon: "mdi-information-outline",
                     size: "20"
                   }),
-                  _cache[37] || (_cache[37] = _createElementVNode("div", { class: "info-panel__content" }, "消息渠道遵循 MoviePilot 全局设置，通知类型固定为“媒体服务器”。", -1))
+                  _cache[37] || (_cache[37] = _createElementVNode("div", { class: "info-panel__content" }, "每类事件可在其面板单独选择通知场景（默认“媒体服务器”），渠道按场景订阅投递；要真正分开推送，还需在 MP 通知设置里调整各渠道订阅的场景。", -1))
                 ])
               ]),
               _: 1

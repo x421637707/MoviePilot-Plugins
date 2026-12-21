@@ -45,6 +45,10 @@ const activeFields = computed(() => draft.value.field_configs?.[activeAction.val
 const activeMeta = computed(() => actionMeta(activeAction.value))
 const enabledTypes = computed(() => new Set(draft.value.types || []))
 const serverOptions = computed(() => draft.value._server_options || [])
+const mtypeOptions = computed(() => draft.value._mtype_options?.length
+  ? draft.value._mtype_options
+  : [{ title: '媒体服务器', value: '媒体服务器' }])
+const groupRoute = ref({})
 const previewRows = computed(() => buildPreviewRows(activeFields.value, previewSample, draft.value.mediaservers?.[0]))
 const showsMedia = computed(() => !['auth_success', 'auth_failed', 'test'].includes(activeAction.value))
 const previewHeading = computed(() => activeAction.value === 'library_added'
@@ -96,6 +100,18 @@ function saveConfig() {
 }
 function enabledFieldCount(action) {
   return (draft.value.field_configs?.[action] || []).filter(row => row.enabled).length
+}
+function routeType(action) {
+  return draft.value.route_types?.[action] || '媒体服务器'
+}
+function setRouteType(action, value) {
+  if (!draft.value.route_types) draft.value.route_types = {}
+  draft.value.route_types[action] = value
+}
+function applyGroupRoute(group) {
+  const value = groupRoute.value[group.label]
+  if (!value) return
+  group.actions.forEach(action => setRouteType(action, value))
 }
 </script>
 
@@ -168,6 +184,21 @@ function enabledFieldCount(action) {
           </div>
 
           <div class="fields-pane">
+            <div class="setting-block route-block">
+              <label>通知场景</label>
+              <VSelect
+                :model-value="routeType(activeAction)"
+                :items="mtypeOptions"
+                item-title="title"
+                item-value="value"
+                :aria-label="`${activeMeta.label}通知场景`"
+                density="compact"
+                variant="outlined"
+                hide-details
+                @update:model-value="setRouteType(activeAction, $event)"
+              />
+              <small>该类通知按所选场景投递到订阅了此场景的渠道。选了未被任何渠道订阅的场景将不会发送，请在 MP 通知设置里确认渠道场景订阅。</small>
+            </div>
             <div class="field-list-heading">
               <div><strong>可通知内容</strong><span>点击上下箭头调整顺序，也可拖动排序；勾选字段或修改展示名称，预览实时更新。</span></div>
               <VBtn size="small" variant="text" prepend-icon="mdi-restore" @click="resetFields">恢复默认</VBtn>
@@ -289,9 +320,27 @@ function enabledFieldCount(action) {
             </div>
           </div>
 
+          <div class="setting-block">
+            <label>通知场景（按组批量套用）</label>
+            <div v-for="group in actionGroups" :key="group.label" class="settings-grid">
+              <VSelect
+                v-model="groupRoute[group.label]"
+                :items="mtypeOptions"
+                item-title="title"
+                item-value="value"
+                :label="`${group.label}组场景`"
+                placeholder="选择场景"
+                variant="outlined"
+                hide-details
+              />
+              <VBtn variant="tonal" :disabled="!groupRoute[group.label]" @click="applyGroupRoute(group)">套用到{{ group.label }}组</VBtn>
+            </div>
+            <small>套用后组内每类事件的通知场景统一改为所选值，仍可在各事件面板单独调整。选了未被任何渠道订阅的场景将不会发送，请在 MP 通知设置里确认渠道场景订阅。</small>
+          </div>
+
           <div class="info-panel" role="note">
             <VIcon class="info-panel__icon" icon="mdi-information-outline" size="20" />
-            <div class="info-panel__content">消息渠道遵循 MoviePilot 全局设置，通知类型固定为“媒体服务器”。</div>
+            <div class="info-panel__content">每类事件可在其面板单独选择通知场景（默认“媒体服务器”），渠道按场景订阅投递；要真正分开推送，还需在 MP 通知设置里调整各渠道订阅的场景。</div>
           </div>
         </VCardText>
         <VCardActions class="dialog-actions"><span>设置随主页面一起保存</span><VBtn color="primary" variant="flat" @click="settingsOpen = false">完成</VBtn></VCardActions>
@@ -353,6 +402,7 @@ h1 { margin: 3px 0 4px; font-size: clamp(28px, 4vw, 38px); line-height: 1.15; le
 .dialog-header { display: flex; align-items: center; gap: 13px; padding: 20px 22px 16px; border-bottom: 1px solid var(--line); }
 .dialog-title-icon { width: 42px; height: 42px; border-radius: 12px; }
 .dialog-body { padding: 20px 22px 22px !important; }
+.route-block { margin-bottom: 14px; }
 .field-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; margin: 0 0 10px; }
 .field-list-heading strong, .field-list-heading span { display: block; }
 .field-list-heading span { margin-top: 2px; color: rgba(var(--v-theme-on-surface), .52); font-size: 12px; }

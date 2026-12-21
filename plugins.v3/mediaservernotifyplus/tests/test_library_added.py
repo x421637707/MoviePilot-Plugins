@@ -549,5 +549,149 @@ class DiagnosticLogTest(unittest.TestCase):
         self.assertEqual(captured, ["诊断"])
 
 
+class RouteStubPlugin(StubPlugin):
+    """模拟宿主 MessageType：场景值即中文名，解析为同名字符串。"""
+
+    _notification_type = "媒体服务器"
+    _ROUTE_VALUES = ["资源下载", "整理入库", "订阅", "站点", "媒体服务器",
+                     "手动处理", "插件", "智能体", "其它"]
+
+    def __init__(self):
+        super().__init__()
+        self._types = list(core.ACTION_LABELS)
+        self.debugs = []
+
+    def _mtype_options(self):
+        return [{"title": value, "value": value} for value in self._ROUTE_VALUES]
+
+    def _resolve_notification_type(self, value):
+        return value if value in self._ROUTE_VALUES else None
+
+    def _log_debug(self, message):
+        self.debugs.append(message)
+
+    def _server_options(self):
+        return []
+
+    def update_config(self, config):
+        self.saved_config = config
+
+
+class RouteTypeTest(unittest.TestCase):
+    def make_plugin(self, config=None):
+        plugin = RouteStubPlugin()
+        plugin.init_plugin(config or {"enabled": True})
+        plugin._aggregate_enabled = False
+        return plugin
+
+    def test_default_all_media_server(self):
+        # 旧配置无 route_types 键：全部回落媒体服务器，行为不变。
+        plugin = self.make_plugin()
+        plugin.fire(series_added_raw("S02 E01-E13", "已添加了 13 项到 某剧"),
+                    "library.new")
+        plugin.fire(series_added_raw("S02 E01-E13", "已移除了 某剧 中的 13 项"),
+                    "library.deleted")
+        self.assertEqual([m["mtype"] for m in plugin.sent],
+                         ["媒体服务器", "媒体服务器"])
+
+    def test_per_action_route_lookup(self):
+        plugin = self.make_plugin({
+            "enabled": True,
+            "route_types": {
+                "library_added": "整理入库",
+                "library_deleted": "插件",
+                "playback_started": "其它",
+                "auth_failed": "手动处理",
+            },
+        })
+        plugin.fire(series_added_raw("S02 E01-E13", "已添加了 13 项到 某剧"),
+                    "library.new")
+        plugin.fire(series_added_raw("S02 E01-E13", "已移除了 某剧 中的 13 项"),
+                    "library.deleted")
+        raw = {"Item": {"Id": "ep-1", "Name": "集", "Type": "Episode",
+                        "SeriesName": "剧", "ParentIndexNumber": 1,
+                        "IndexNumber": 2}}
+        plugin.fire(raw, "playback.start", item_id="ep-1",
+                    season_id=1, episode_id=2)
+        plugin.fire({"Title": "登录失败", "Description": "说明"},
+                    "user.authenticationfailed")
+        self.assertEqual([m["mtype"] for m in plugin.sent],
+                         ["整理入库", "插件", "其它", "手动处理"])
+
+    def test_invalid_route_falls_back_and_logs(self):
+        plugin = self.make_plugin({
+            "enabled": True,
+            "route_types": {"library_added": "不存在的场景",
+                            "unknown_action": "插件",
+                            "library_deleted": " 插件 "},
+        })
+        self.assertEqual(plugin._route_types, {"library_deleted": "插件"})
+        self.assertTrue(any("不存在的场景" in line for line in plugin.debugs))
+        self.assertTrue(any("unknown_action" in line for line in plugin.debugs))
+        plugin.fire(series_added_raw("S02 E01-E13", "已添加了 13 项到 某剧"),
+                    "library.new")
+        self.assertEqual(plugin.sent[0]["mtype"], "媒体服务器")
+
+    def test_non_dict_route_types_ignored(self):
+        plugin = self.make_plugin({"enabled": True, "route_types": "插件"})
+        self.assertEqual(plugin._route_types, {})
+        plugin.fire(series_added_raw("S02 E01-E13", "已添加了 13 项到 某剧"),
+                    "library.new")
+        self.assertEqual(plugin.sent[0]["mtype"], "媒体服务器")
+
+    def test_template_test_follows_action_route(self):
+        plugin = self.make_plugin({
+            "enabled": True,
+            "route_types": {"library_added": "整理入库", "test": "插件"},
+        })
+        plugin._send_template_test("library_added")
+        plugin._send_template_test("test")
+        self.assertEqual([m["mtype"] for m in plugin.sent],
+                         ["整理入库", "插件"])
+
+    def test_aggregate_flush_uses_library_added_route(self):
+        plugin = self.make_plugin({
+            "enabled": True,
+            "route_types": {"library_added": "整理入库"},
+        })
+        for raw in (series_added_raw("S01 E13-E25", "已添加了 13 项到 某剧"),
+                    series_added_raw("S01 E26", "已添加了 1 项到 某剧")):
+            ctx = MediaServerNotifyCore._base_context(
+                make_info(raw), "library_added")
+            plugin._pending_messages.setdefault("k", []).append(ctx)
+        plugin._flush_aggregate("k")
+        self.assertEqual(len(plugin.sent), 1)
+        self.assertEqual(plugin.sent[0]["mtype"], "整理入库")
+
+    def test_get_form_route_defaults_and_options(self):
+        plugin = RouteStubPlugin()
+        _, defaults = plugin.get_form()
+        self.assertEqual(defaults["route_types"], {})
+        self.assertEqual(
+            [option["value"] for option in defaults["_mtype_options"]],
+            RouteStubPlugin._ROUTE_VALUES)
+
+    def test_save_roundtrip_preserves_route_types(self):
+        # 契约：前端 cleanPayload 只删 _ 前缀键，route_types 整表保留；
+        # 保存后的 payload 重新 init 读回一致，老配置保存不丢键。
+        routes = {"library_added": "整理入库", "auth_failed": "手动处理"}
+        draft = {"enabled": True, "route_types": dict(routes),
+                 "_mtype_options": [{"title": "插件", "value": "插件"}],
+                 "_action_meta": {}}
+        payload = {key: value for key, value in draft.items()
+                   if not key.startswith("_")}
+        self.assertEqual(payload["route_types"], routes)
+        plugin = self.make_plugin(payload)
+        self.assertEqual(plugin._route_types, routes)
+        # src 与 dist 都必须带 route_types 读写逻辑，防止只改一处。
+        plugin_dir = pathlib.Path(__file__).resolve().parent.parent
+        for relative in ("src/notificationModel.js",
+                         "src/components/Config.vue",
+                         "dist/assets/__federation_expose_Config-BBQeJgXs.js"):
+            text = (plugin_dir / relative).read_text(encoding="utf-8")
+            self.assertIn("route_types", text, relative)
+            self.assertIn("通知场景", text, relative)
+
+
 if __name__ == "__main__":
     unittest.main()
