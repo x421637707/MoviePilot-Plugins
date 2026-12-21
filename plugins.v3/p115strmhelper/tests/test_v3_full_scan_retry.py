@@ -17,9 +17,11 @@ DirectoryScanError = _scan.DirectoryScanError
 _upstream = {"__name__": "p115client.tool.iterdir"}
 exec("def get_ancestors(cache, pid):\n    return cache[pid]\n", _upstream)
 
+MISSING_ID = 2909903070567595380
 
-def _missing_directory() -> None:
-    _upstream["get_ancestors"]({}, 2909903070567595380)
+
+def _missing_directory(directory_id: int = MISSING_ID) -> None:
+    _upstream["get_ancestors"]({}, directory_id)
 
 
 def _item(file_id: int) -> Dict[str, Any]:
@@ -31,16 +33,32 @@ def _item(file_id: int) -> Dict[str, Any]:
     }
 
 
+def _affected_item(file_id: int, directory_id: int = MISSING_ID) -> Dict[str, Any]:
+    """缺失目录占位后产出的受影响文件，路径带占位段"""
+    return {
+        "id": file_id,
+        "parent_id": directory_id,
+        "name": f"{file_id}.mkv",
+        "path": f"/__p115_missing_dir_{directory_id}__/{file_id}.mkv",
+        "ancestors": [
+            {"id": 0, "parent_id": 0, "name": ""},
+            {
+                "id": directory_id,
+                "parent_id": 0,
+                "name": f"__p115_missing_dir_{directory_id}__",
+            },
+        ],
+    }
+
+
 class TestV3FullScanRetry(TestCase):
     """
-    验证目录缓存恢复、批次交付与重试边界
+    验证缺失目录跳过续扫、批次交付与未完成标记
     """
 
-    def test_retry_preserves_partial_batch_and_deduplicates_delivered_files(
-        self,
-    ) -> None:
+    def test_missing_directory_skips_affected_and_continues(self) -> None:
         """
-        重试补齐失败批次，已交付文件不重复，旧后台缓存不会污染重试
+        缺失目录下文件跳过计数，其余文件继续交付，已交付不重复
         """
         caches = []
         closed = []
@@ -51,8 +69,11 @@ class TestV3FullScanRetry(TestCase):
             attempt = len(caches)
             try:
                 if attempt == 2:
-                    self.assertEqual(cache, {})
-                    self.assertIsNot(cache, caches[0])
+                    # 重启时预置占位节点，旧扫描缓存不污染
+                    self.assertEqual(
+                        cache,
+                        {MISSING_ID: (f"__p115_missing_dir_{MISSING_ID}__", 0)},
+                    )
                     caches[0][99] = ("旧扫描迟到的目录", 0)
                     self.assertNotIn(99, cache)
                 cache[1] = ("media", 0)
@@ -61,6 +82,7 @@ class TestV3FullScanRetry(TestCase):
                 yield _item(3)
                 if attempt == 1:
                     _missing_directory()
+                yield _affected_item(9)
                 yield _item(4)
             finally:
                 closed.append(attempt)
@@ -69,16 +91,47 @@ class TestV3FullScanRetry(TestCase):
         scanner = FullScanIterator(object(), iterate, {"cid": 1}, 2, "/media", warn)
         batches = list(scanner)
         self.assertEqual(
-            [[item["id"] for item in batch] for batch in batches], [[1, 2], [3, 4]]
+            [[item["id"] for item in batch] for batch in batches],
+            [[1, 2], [3], [4]],
         )
         self.assertTrue(scanner.retried)
+        self.assertTrue(scanner.incomplete)
+        self.assertEqual(scanner.missing_directory_ids, [MISSING_ID])
+        self.assertEqual(scanner.skipped_count, 1)
         self.assertEqual(closed, [1, 2])
         warn.assert_called_once()
-        self.assertIn("重试（1/1）", warn.call_args.args[0])
+        self.assertIn("跳过该目录下的文件", warn.call_args.args[0])
+        self.assertIn(str(MISSING_ID), warn.call_args.args[0])
 
-    def test_second_missing_directory_reports_actionable_error(self) -> None:
+    def test_multiple_missing_directories_each_skipped(self) -> None:
         """
-        持续缺失只尝试两次并保留原始异常
+        多个缺失目录逐个占位跳过，汇总 ID 与跳过数
+        """
+        attempts = []
+
+        def iterate(client: Any, **kwargs: Any) -> Iterator[Dict]:
+            attempts.append(kwargs["id_to_dirnode"])
+            yield _item(1)
+            if len(attempts) == 1:
+                _missing_directory(111)
+            yield _affected_item(8, 111)
+            if len(attempts) == 2:
+                _missing_directory(222)
+            yield _affected_item(9, 222)
+            yield _item(2)
+
+        scanner = FullScanIterator(object(), iterate, {}, 2, "/media", MagicMock())
+        batches = list(scanner)
+        self.assertEqual(
+            [item["id"] for batch in batches for item in batch], [1, 2]
+        )
+        self.assertEqual(scanner.missing_directory_ids, [111, 222])
+        self.assertEqual(scanner.skipped_count, 2)
+        self.assertEqual(len(attempts), 3)
+
+    def test_same_missing_directory_after_placeholder_stops(self) -> None:
+        """
+        占位后同一目录仍失败则停止并保留原始异常
         """
         iterate = MagicMock(side_effect=lambda *args, **kwargs: _missing_directory())
         scanner = FullScanIterator(object(), iterate, {}, 2, "/媒体库", MagicMock())
@@ -86,14 +139,24 @@ class TestV3FullScanRetry(TestCase):
             list(scanner)
         self.assertEqual(iterate.call_count, 2)
         self.assertIsInstance(caught.exception.__cause__, KeyError)
-        for text in (
-            "/媒体库",
-            "重试 1 次",
-            "2909903070567595380",
-            "115 网页端",
-            "不会清理",
-        ):
+        for text in ("/媒体库", str(MISSING_ID), "占位跳过后仍", "不会清理"):
             self.assertIn(text, str(caught.exception))
+
+    def test_too_many_missing_directories_stops(self) -> None:
+        """
+        缺失目录超过上限判定目录树大面积损坏并停止
+        """
+        counter = [0]
+
+        def iterate(client: Any, **kwargs: Any) -> Iterator[Dict]:
+            counter[0] += 1
+            _missing_directory(1000 + counter[0])
+            yield _item(1)  # pragma: no cover
+
+        scanner = FullScanIterator(object(), iterate, {}, 2, "/media", MagicMock())
+        with self.assertRaisesRegex(DirectoryScanError, "缺失目录已达 32 个"):
+            list(scanner)
+        self.assertEqual(len(scanner.missing_directory_ids), 32)
 
     def test_unrelated_errors_do_not_retry(self) -> None:
         """
@@ -110,9 +173,9 @@ class TestV3FullScanRetry(TestCase):
                 iterate.assert_called_once()
                 warn.assert_not_called()
 
-    def test_retry_network_failure_is_reported_without_a_third_attempt(self) -> None:
+    def test_network_failure_after_skip_is_reported_as_is(self) -> None:
         """
-        重试遇到不同错误时显示真实原因并停止
+        跳过续扫后遇到不同错误原样抛出，不再整批重试
         """
         attempts = []
 
@@ -123,13 +186,14 @@ class TestV3FullScanRetry(TestCase):
             raise TimeoutError("读取超时")
 
         scanner = FullScanIterator(object(), iterate, {}, 1, "/media", MagicMock())
-        with self.assertRaisesRegex(DirectoryScanError, "TimeoutError：读取超时"):
+        with self.assertRaisesRegex(TimeoutError, "读取超时"):
             list(scanner)
         self.assertEqual(len(attempts), 2)
+        self.assertEqual(scanner.missing_directory_ids, [MISSING_ID])
 
     def test_normal_scan_passes_parameters_and_isolates_cache(self) -> None:
         """
-        正常扫描保留参数，末尾不足一批也正常交付
+        正常扫描保留参数，末尾不足一批也正常交付，无跳过标记
         """
         shared = {9: ("其他任务", 0)}
         kwargs = {
@@ -142,12 +206,14 @@ class TestV3FullScanRetry(TestCase):
         scanner = FullScanIterator(object(), iterate, kwargs, 2, "/media", MagicMock())
         self.assertEqual(list(scanner), [(_item(1),)])
         self.assertFalse(scanner.retried)
+        self.assertFalse(scanner.incomplete)
+        self.assertEqual(scanner.skipped_count, 0)
         self.assertEqual(shared, {9: ("其他任务", 0)})
         self.assertEqual(iterate.call_args.kwargs, dict(kwargs, id_to_dirnode={}))
 
     def test_failed_scan_does_not_delete_or_report_success(self) -> None:
         """
-        真实全量流程失败后保留文件，通知与历史显示扫描未完成
+        占位后仍失败时保留文件，通知与历史显示扫描未完成
         """
         from test_v3_full_worker_lifecycle import TestV3FullWorkerLifecycle
 
@@ -178,16 +244,14 @@ class TestV3FullScanRetry(TestCase):
             "StrmExecHistoryManager"
         ].append_run.call_args.kwargs
         self.assertFalse(history["success"])
-        self.assertIn("清理目录缓存并重试 1 次后", history["error"])
+        self.assertIn("占位跳过后仍扫描失败", history["error"])
         notification = fixture.fixture.namespace["post_message"].call_args.kwargs
         self.assertIn("未完成", notification["title"])
-        self.assertIn("115 网页端", notification["text"])
+        self.assertIn("不会清理", notification["text"])
 
-    def test_recovered_strm_scan_skips_cleanup_and_processes_remaining_files(
-        self,
-    ) -> None:
+    def test_partial_skip_scan_skips_cleanup_and_reports_incomplete(self) -> None:
         """
-        恢复成功继续处理剩余文件，跳过混合扫描结果的删除操作
+        部分跳过继续处理其余文件，跳过清理且结果标记未完成
         """
         from test_v3_full_worker_lifecycle import TestV3FullWorkerLifecycle
 
@@ -201,6 +265,7 @@ class TestV3FullScanRetry(TestCase):
             yield _item(1)
             if len(attempts) == 1:
                 _missing_directory()
+            yield _affected_item(9)
             yield _item(2)
 
         fixture.namespace["iter_files_skim"] = iterate
@@ -212,21 +277,24 @@ class TestV3FullScanRetry(TestCase):
             return_value=(set(), {"1", "2"})
         )
         helper.mediainfodownloader.batch_auto_downloader.return_value = (0, 0, {})
-        self.assertTrue(helper.generate_strm_files(f"{fixture.temporary.name}#/media"))
+        self.assertFalse(helper.generate_strm_files(f"{fixture.temporary.name}#/media"))
         self.assertEqual(len(attempts), 2)
         self.assertEqual(helper.total_count, 2)
         self.assertEqual(helper._FullSyncStrmHelper__process_single_item.call_count, 2)
         helper._FullSyncStrmHelper__apply_remove_unless_strm_path.assert_not_called()
         helper.local_tree.compare_trees.assert_not_called()
-        self.assertIsNone(helper.scan_error)
+        self.assertEqual(helper.scan_skipped_count, 1)
+        self.assertEqual(helper.scan_missing_directory_ids, [MISSING_ID])
+        self.assertIn("跳过 1 个文件", helper.scan_error)
+        self.assertIn("未清理失效文件", helper.scan_error)
 
-    def test_database_cleanup_requires_an_uninterrupted_scan(self) -> None:
+    def test_database_cleanup_requires_a_complete_scan(self) -> None:
         """
-        数据库扫描恢复或失败都不删除幽灵记录，正常扫描仍会清理
+        数据库扫描部分跳过或失败都不删除幽灵记录，正常扫描仍会清理
         """
         from test_v3_full_worker_lifecycle import TestV3FullWorkerLifecycle
 
-        for mode in ("normal", "recovered", "failed"):
+        for mode in ("normal", "partial", "failed"):
             with self.subTest(mode=mode):
                 fixture = TestV3FullWorkerLifecycle()
                 fixture.setUp()
@@ -236,8 +304,10 @@ class TestV3FullScanRetry(TestCase):
                 def iterate(*args: Any, **kwargs: Any) -> Iterator[Dict]:
                     attempts.append(kwargs)
                     yield _item(1)
-                    if mode == "failed" or mode == "recovered" and len(attempts) == 1:
+                    if mode == "failed" or mode == "partial" and len(attempts) == 1:
                         _missing_directory()
+                    if mode == "partial":
+                        yield _affected_item(9)
 
                 fixture.namespace["iter_files_skim"] = iterate
                 helper = fixture.helper
@@ -248,7 +318,11 @@ class TestV3FullScanRetry(TestCase):
                 helper._FullSyncStrmHelper__process_db_item.assert_called_once()
                 if mode == "normal":
                     helper.databasehelper.remove_ghost_records.assert_called_once()
+                    self.assertTrue(result)
+                    self.assertIsNone(helper.scan_error)
                 else:
                     helper.databasehelper.remove_ghost_records.assert_not_called()
-                if mode == "failed":
                     self.assertFalse(result)
+                if mode == "partial":
+                    self.assertEqual(helper.scan_skipped_count, 1)
+                    self.assertIn("跳过 1 个文件", helper.scan_error)

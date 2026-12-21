@@ -98,6 +98,9 @@ class FullSyncStrmHelper:
         self._deferred_cleanup_paths: List[str] = []
         self._deferred_cleanup_flags: Optional[Tuple[bool, bool]] = None
         self.strm_cleanup_deferred_count = 0
+        self.scan_error: Optional[str] = None
+        self.scan_skipped_count = 0
+        self.scan_missing_directory_ids: List[int] = []
         self.databasehelper = FileDbHelper()
         self.download_mediainfo_list = []
 
@@ -690,6 +693,9 @@ class FullSyncStrmHelper:
 
         :param full_sync_strm_paths (str): 全量同步路径配置字符串
         """
+        self.scan_error = None
+        self.scan_skipped_count = 0
+        self.scan_missing_directory_ids = []
         media_paths = full_sync_strm_paths.split("\n")
         for path in media_paths:
             if not path:
@@ -707,6 +713,7 @@ class FullSyncStrmHelper:
                     f"【全量STRM生成】网盘媒体目录 ID 获取成功: {pan_media_dir} {parent_id}"
                 )
             except Exception as e:
+                self.scan_error = f"无法找到网盘目录“{pan_media_dir}”：{e}"
                 sentry_manager.sentry_hub.capture_exception(e)
                 logger.error(
                     f"【全量STRM生成】网盘媒体目录 ID 获取失败: {pan_media_dir} {e}"
@@ -761,6 +768,7 @@ class FullSyncStrmHelper:
                 self.elapsed_time += end_time - start_time
                 self.total_db_write_count += len(seen_file_ids) + len(seen_folder_ids)
             except Exception as e:
+                self.scan_error = f"目录“{pan_media_dir}”扫描未完成：{e}"
                 sentry_manager.sentry_hub.capture_exception(e)
                 logger.error(
                     f"【全量STRM生成】全量更新数据库失败: {pan_media_dir} {e}",
@@ -768,9 +776,15 @@ class FullSyncStrmHelper:
                 )
                 return False
 
-            if scanner.retried:
+            if scanner.incomplete:
+                self.scan_skipped_count += scanner.skipped_count
+                self.scan_missing_directory_ids.extend(
+                    scanner.missing_directory_ids
+                )
                 logger.warning(
-                    f"【全量STRM生成】{pan_media_dir} 重试扫描完成，为避免误删，"
+                    f"【全量STRM生成】{pan_media_dir} 扫描部分跳过："
+                    f"缺失目录 ID {scanner.missing_directory_ids}，"
+                    f"跳过 {scanner.skipped_count} 个文件，为避免误删，"
                     "本次跳过幽灵数据库记录清理，请在目录稳定后重新全量同步"
                 )
                 continue
@@ -788,9 +802,18 @@ class FullSyncStrmHelper:
             except Exception as e:
                 logger.warning(f"【全量STRM生成】清除幽灵记录失败: {pan_media_dir} {e}")
 
+        if self.scan_missing_directory_ids:
+            self.scan_error = (
+                "扫描部分跳过未完成：缺失目录 ID "
+                f"{self.scan_missing_directory_ids}，"
+                f"跳过 {self.scan_skipped_count} 个文件，"
+                "本次未清理幽灵数据库记录，请在 115 网页端检查目录后重新全量同步"
+            )
+            logger.warning(f"【全量STRM生成】{self.scan_error}")
         logger.info(
             f"【全量STRM生成】全量更新数据库完成，时间 {self.elapsed_time:.6f} 秒，数据库写入量 {self.total_db_write_count} 条"
         )
+        return not bool(self.scan_error)
 
     def generate_strm_files(self, full_sync_strm_paths: str) -> bool:
         """
@@ -799,6 +822,8 @@ class FullSyncStrmHelper:
         :param full_sync_strm_paths (str): 全量同步路径配置字符串
         """
         self.scan_error = None
+        self.scan_skipped_count = 0
+        self.scan_missing_directory_ids = []
         rust = configer.full_sync_process_rust
         media_paths = full_sync_strm_paths.split("\n")
 
@@ -1123,9 +1148,15 @@ class FullSyncStrmHelper:
                         )
                         return False
 
-                    if scanner.retried:
+                    if scanner.incomplete:
+                        self.scan_skipped_count += scanner.skipped_count
+                        self.scan_missing_directory_ids.extend(
+                            scanner.missing_directory_ids
+                        )
                         logger.warning(
-                            f"【全量STRM生成】{pan_media_dir} 重试扫描完成，为避免误删，"
+                            f"【全量STRM生成】{pan_media_dir} 扫描部分跳过："
+                            f"缺失目录 ID {scanner.missing_directory_ids}，"
+                            f"跳过 {scanner.skipped_count} 个文件，为避免误删，"
                             "本次跳过失效文件清理，请在目录稳定后重新全量同步"
                         )
                         if local_tree_task_thread is not None:
@@ -1243,13 +1274,21 @@ class FullSyncStrmHelper:
             )
             self.mediaserver_helper.refresh_mediaserver(refresh_all=True)
 
+        if self.scan_missing_directory_ids:
+            self.scan_error = (
+                "扫描部分跳过未完成：缺失目录 ID "
+                f"{self.scan_missing_directory_ids}，"
+                f"跳过 {self.scan_skipped_count} 个文件，"
+                "本次未清理失效文件，请在 115 网页端检查目录后重新全量同步"
+            )
+
         self.result_print()
 
         logger.debug(
             f"【全量STRM生成】时间 {self.elapsed_time:.6f} 秒，总迭代文件数量 {self.total_count} 个，数据库写入量 {self.total_db_write_count} 条"
         )
 
-        return True
+        return not bool(self.scan_error)
 
     def result_print(self):
         """
@@ -1275,6 +1314,11 @@ class FullSyncStrmHelper:
         if self.strm_cleanup_deferred_count != 0:
             logger.warn(
                 f"【全量STRM生成】另有 {self.strm_cleanup_deferred_count} 个失效 STRM 已排队待二次确认后删除"
+            )
+        if getattr(self, "scan_skipped_count", 0):
+            logger.warn(
+                f"【全量STRM生成】缺失目录 {self.scan_missing_directory_ids} "
+                f"下 {self.scan_skipped_count} 个文件已跳过，本次扫描未完成、未清理失效文件"
             )
 
     def get_generate_total(self) -> Tuple[int, int, int, int, int, int]:
@@ -1302,6 +1346,7 @@ class FullSyncStrmHelper:
                     "mediainfo_fail_count": self.mediainfo_fail_count,
                     "remove_unless_strm_count": self.remove_unless_strm_count,
                     "strm_cleanup_deferred_count": self.strm_cleanup_deferred_count,
+                    "scan_skipped_count": getattr(self, "scan_skipped_count", 0),
                 },
                 elapsed_sec=float(self.elapsed_time),
                 total_iterated=int(self.total_count),

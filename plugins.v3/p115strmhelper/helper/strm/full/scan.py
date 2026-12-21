@@ -1,5 +1,17 @@
 from itertools import batched
-from typing import Any, Callable, Dict, Iterator, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Set, Tuple
+
+
+# 缺失目录占位节点名前缀：重启迭代时预置到 id_to_dirnode，
+# 使 p115client 能为受影响文件拼出带占位段的路径，随后按占位段过滤跳过。
+_PLACEHOLDER_PREFIX = "__p115_missing_dir_"
+_PLACEHOLDER_SUFFIX = "__"
+# 单次扫描最多跳过的缺失目录数，超过则判定目录树大面积损坏并停止
+_MAX_MISSING_DIRECTORIES = 32
+
+
+def _placeholder_name(directory_id: int) -> str:
+    return f"{_PLACEHOLDER_PREFIX}{directory_id}{_PLACEHOLDER_SUFFIX}"
 
 
 def _is_missing_directory(error: Exception) -> bool:
@@ -24,16 +36,26 @@ def _is_missing_directory(error: Exception) -> bool:
 
 class DirectoryScanError(RuntimeError):
     """
-    目录扫描恢复失败，携带可直接展示的错误说明
+    目录扫描无法继续，携带可直接展示的错误说明
     """
 
 
 class FullScanIterator:
     """
-    分批扫描网盘文件，目录节点缺失时重建任务缓存并重试一次
+    分批扫描网盘文件，目录节点缺失时跳过受影响文件并继续扫描其余部分
+
+    p115client 的迭代器在祖先链缺节点时抛 KeyError 且生成器随之结束，
+    无法原地续扫。因此记录缺失目录 ID 后重启迭代：重启时把缺失 ID
+    以占位节点预置进 id_to_dirnode，受影响文件会带占位路径产出，
+    在此过滤跳过并计数；已交付文件按 ID 去重，不会重复处理。
+    不再做旧版「清缓存整批重试一次」——同一缺失节点重试必然再失败，
+    只会重复覆盖已生成文件。
 
     Attributes:
-        retried: 是否已执行缓存重建重试，用于禁止不稳定扫描后的删除操作
+        retried: 是否因缺失目录重启过迭代（兼容旧调用方）
+        missing_directory_ids: 本次扫描跳过的缺失目录 ID（按发现顺序）
+        skipped_count: 因缺失目录被跳过的文件数（按文件 ID 去重）
+        incomplete: 是否存在跳过，扫描结果不完整、禁止失效清理
     """
 
     def __init__(
@@ -55,62 +77,87 @@ class FullScanIterator:
         self._path = path
         self._warn = warn
         self.retried = False
+        self.missing_directory_ids: List[int] = []
+        self.skipped_count = 0
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.missing_directory_ids)
+
+    def _is_affected(self, item: Dict[str, Any]) -> bool:
+        """
+        文件路径或祖先链含缺失目录占位段时判定为受影响文件
+        """
+        if not self.missing_directory_ids:
+            return False
+        path = str(item.get("path") or "")
+        if _PLACEHOLDER_PREFIX in path:
+            return True
+        for ancestor in item.get("ancestors") or ():
+            if isinstance(ancestor, dict) and str(
+                ancestor.get("name") or ""
+            ).startswith(_PLACEHOLDER_PREFIX):
+                return True
+        return False
 
     def __iter__(self) -> Iterator[Tuple[Dict[str, Any], ...]]:
         """
-        只交付完整读取的批次，重试时跳过已经交付的文件
+        交付完整读取的批次；缺失目录下的文件跳过计数，其余继续交付
 
-        :raises DirectoryScanError: 清理缓存后扫描仍然失败
+        :raises DirectoryScanError: 缺失目录过多或同一目录占位后仍失败
+        :raises Exception: 非缺失目录类错误原样抛出
 
         :yields Tuple: 待处理的文件批次
         """
         delivered: Set[str] = set()
-        for attempt in range(2):
-            # 使用新的任务缓存，避免共享缓存清理或旧扫描后台线程影响重试
-            kwargs = dict(self._kwargs, id_to_dirnode={})
+        skipped: Set[str] = set()
+        placeholders: Dict[int, Tuple[str, int]] = {}
+        while True:
+            # 每轮使用新的任务缓存并预置占位节点，避免共享缓存污染
+            kwargs = dict(self._kwargs, id_to_dirnode=dict(placeholders))
             source = None
-            batches = None
             try:
-                while True:
-                    try:
-                        if batches is None:
-                            source = iter(self._iter_func(self._client, **kwargs))
-                            batches = iter(batched(source, self._batch_size))
-                        batch = next(batches)
-                    except StopIteration:
-                        return
-                    except Exception as error:
-                        missing_directory = _is_missing_directory(error)
-                        if attempt:
-                            detail = (
-                                f"仍缺少目录信息（目录 ID：{error.args[0]}）"
-                                if missing_directory
-                                else f"遇到新的错误（{type(error).__name__}：{error}）"
-                            )
-                            raise DirectoryScanError(
-                                f"网盘目录“{self._path}”清理目录缓存并重试 1 次后，{detail}，"
-                                "本次扫描已停止，已提交的文件仍会完成处理。"
-                                "请在 115 网页端检查目录是否可访问、是否有移动或删除，"
-                                "待网盘整理完成后重新运行；若持续失败，请附完整日志反馈。"
-                                "本次不会清理该目录的失效文件"
-                            ) from error
-                        if not missing_directory:
-                            raise
-                        self.retried = True
-                        self._warn(
-                            f"【全量STRM生成】网盘目录“{self._path}”的目录信息不完整"
-                            f"（缺失目录 ID：{error.args[0]}），正在清理本次任务的目录缓存"
-                            "并从头重试（1/1），已提交的文件会自动跳过"
-                        )
-                        break
+                source = iter(self._iter_func(self._client, **kwargs))
+                for batch in batched(source, self._batch_size):
                     pending = []
                     for item in batch:
                         file_id = str(item["id"])
-                        if file_id not in delivered:
-                            pending.append(item)
-                            delivered.add(file_id)
+                        if file_id in delivered or file_id in skipped:
+                            continue
+                        if self._is_affected(item):
+                            skipped.add(file_id)
+                            self.skipped_count = len(skipped)
+                            continue
+                        pending.append(item)
+                        delivered.add(file_id)
                     if pending:
                         yield tuple(pending)
+                return
+            except Exception as error:
+                if not _is_missing_directory(error):
+                    raise
+                directory_id = int(error.args[0])
+                if directory_id in placeholders:
+                    raise DirectoryScanError(
+                        f"网盘目录“{self._path}”缺失目录 ID {directory_id} "
+                        "占位跳过后仍扫描失败，本次扫描已停止，"
+                        "已提交的文件仍会完成处理。本次不会清理该目录的失效文件"
+                    ) from error
+                if len(placeholders) >= _MAX_MISSING_DIRECTORIES:
+                    raise DirectoryScanError(
+                        f"网盘目录“{self._path}”缺失目录已达 "
+                        f"{_MAX_MISSING_DIRECTORIES} 个（最新 ID {directory_id}），"
+                        "目录树可能大面积损坏，本次扫描已停止，"
+                        "已提交的文件仍会完成处理。本次不会清理该目录的失效文件"
+                    ) from error
+                placeholders[directory_id] = (_placeholder_name(directory_id), 0)
+                self.missing_directory_ids.append(directory_id)
+                self.retried = True
+                self._warn(
+                    f"【全量STRM生成】网盘目录“{self._path}”的目录信息不完整"
+                    f"（缺失目录 ID：{directory_id}），将跳过该目录下的文件"
+                    "并继续扫描其余部分，本次扫描标记未完成且不清理失效文件"
+                )
             finally:
                 close = getattr(source, "close", None)
                 if close is not None:
