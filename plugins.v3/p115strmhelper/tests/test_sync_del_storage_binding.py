@@ -31,6 +31,7 @@ binding = _load(
 STORAGES = [
     SimpleNamespace(id="storage-main", type="u115", name="115网盘"),
     SimpleNamespace(id="storage-jax", type="u115", name="115网盘-jax"),
+    SimpleNamespace(id="storage-plus", type="115网盘Plus", name="115网盘Plus"),
     SimpleNamespace(id="storage-local", type="local", name="本地"),
 ]
 
@@ -57,9 +58,34 @@ class TestResolveSyncDelStorage(TestCase):
             binding.resolve_sync_del_storage("storage-gone", "u115", STORAGES)
 
     def test_type_mismatch_rejected(self):
+        # 非白名单类型仍拒绝（与 storage_module 是否一致无关）
         with self.assertRaises(binding.StorageBindingError):
             binding.resolve_sync_del_storage(
                 "storage-local", "u115", STORAGES
+            )
+
+    def test_cross_type_binding_plus_module_binds_u115(self):
+        # 主实例 storage_module=Plus 绑 u115 同账号通道：自由选择
+        resolved = binding.resolve_sync_del_storage(
+            "storage-main", "115网盘Plus", STORAGES
+        )
+        self.assertEqual(resolved.ref, "storage-main")
+        self.assertEqual(resolved.type, "u115")
+        self.assertTrue(resolved.bound)
+
+    def test_cross_type_binding_u115_module_binds_plus(self):
+        # 分身 storage_module=u115 绑 Plus：同样放行，按绑定实际类型执行
+        resolved = binding.resolve_sync_del_storage(
+            "storage-plus", "u115", STORAGES
+        )
+        self.assertEqual(resolved.ref, "storage-plus")
+        self.assertEqual(resolved.type, "115网盘Plus")
+        self.assertEqual(resolved.name, "115网盘Plus")
+
+    def test_cross_type_missing_id_still_rejected(self):
+        with self.assertRaises(binding.StorageBindingError):
+            binding.resolve_sync_del_storage(
+                "storage-gone", "115网盘Plus", STORAGES
             )
 
     def test_non_whitelist_type_rejected(self):
@@ -208,9 +234,18 @@ class TestResolveDestStorage(TestCase):
         with self.assertRaises(binding.StorageBindingError):
             binding.resolve_dest_storage("storage-main", self.bound)
 
-    def test_other_type_alias_rejected(self):
-        with self.assertRaises(binding.StorageBindingError):
-            binding.resolve_dest_storage("115网盘Plus", self.bound)
+    def test_other_type_alias_normalized_to_bound(self):
+        # 跨类型绑定后旧整理记录的异类型别名归一到绑定实例
+        self.assertEqual(
+            binding.resolve_dest_storage("115网盘Plus", self.bound),
+            "storage-jax",
+        )
+        cross = binding.resolve_sync_del_storage(
+            "storage-plus", "u115", STORAGES
+        )
+        self.assertEqual(
+            binding.resolve_dest_storage("u115", cross), "storage-plus"
+        )
         with self.assertRaises(binding.StorageBindingError):
             binding.resolve_dest_storage(None, self.bound)
 
@@ -579,9 +614,18 @@ class TestFrontendBindingSelect(TestCase):
         )
         self.assertIn('title:"绑定存储"', self.dist)
 
-    def test_options_from_injected_storages_filtered_by_module(self):
+    def test_options_list_all_115_storages_no_module_filter(self):
         self.assertIn("c.sync_del_storages", self.dist)
-        self.assertIn("t.type===c.storage_module", self.dist)
+        # 列出全部 115 存储自由选择，不再按 storage_module 过滤；
+        # local 等非 115 类型不进选项，当前绑定占位保留
+        self.assertIn(
+            '("u115"===t.type||"115网盘Plus"===t.type'
+            "||t.value===c.sync_del_storage_id)",
+            self.dist,
+        )
+        self.assertNotIn("t.type===c.storage_module", self.dist)
+        # 选项标签带类型区分
+        self.assertIn('title:t.title+"（"+t.type+"）"', self.dist)
         # 空选项文案须与后端语义一致：未绑定=按类型取首个（旧行为）
         self.assertIn("不绑定（按存储类型取首个，多账号勿用）", self.dist)
         self.assertIn("绑定失效时拒绝删除不回落", self.dist)

@@ -20,7 +20,7 @@ SYNC_DEL_STORAGE_TYPES = frozenset({"u115", "115网盘Plus", "CloudDrive储存"}
 
 class StorageBindingError(ValueError):
     """
-    存储绑定解析失败：绑定失效、类型不符或跨账号，一律拒绝删除
+    存储绑定解析失败：绑定失效、类型不在白名单或跨账号，一律拒绝删除
     """
 
 
@@ -171,7 +171,9 @@ def resolve_sync_del_storage(
     解析同步删除目标存储，绑定时 fail-closed，绝不回落类型别名
 
     :param bound_id (str): 配置的命名存储实例 ID，空表示旧行为
-    :param storage_module (str): 插件存储模块类型枚举
+    :param storage_module (str): 插件存储模块类型枚举，仅空绑定旧行为用；
+        已绑定时允许与之不同类型的 115 存储（u115 与 115网盘Plus
+        同账号双通道可自由选择），删除按绑定存储实际类型执行
     :param storages (Iterable): 宿主命名存储列表（带 id/type/name），绑定时必填
 
     :return ResolvedStorage: 解析结果
@@ -189,11 +191,9 @@ def resolve_sync_del_storage(
         if str(_conf_value(conf, "id") or "") != bound:
             continue
         conf_type = str(_conf_value(conf, "type") or "")
-        if conf_type != storage_module:
-            raise StorageBindingError(
-                f"绑定存储 {_mask_id(bound)} 类型 {conf_type or '未知'} 与存储模块 "
-                f"{storage_module} 不一致，拒绝同步删除"
-            )
+        # 允许跨类型绑定（storage_module=Plus 绑 u115、反之亦然）：
+        # 删除链路全程透传绑定存储的 ref/type，清理器白名单含两类；
+        # 账号正确性由用户显式绑定声明，失效仍 fail-closed 不回落。
         if conf_type not in SYNC_DEL_STORAGE_TYPES:
             raise StorageBindingError(
                 f"绑定存储 {_mask_id(bound)} 类型 {conf_type} 不在同步删除白名单，拒绝同步删除"
@@ -212,8 +212,9 @@ def resolve_dest_storage(
     """
     归一整理记录的 dest_storage 到实际删除目标
 
-    未绑定时原样返回（旧行为）；已绑定时同类型别名替换为绑定 ID，
-    另一个实例 ID 或异类型别名视为跨账号，拒绝删除。
+    未绑定时原样返回（旧行为）；已绑定时任一 115 类型别名替换为
+    绑定 ID（别名本身不标识账号，账号以用户显式绑定为准，跨类型
+    绑定时整理记录的旧别名同样归一），另一个实例 ID 视为跨账号拒绝。
 
     :param dest_storage (str): 整理记录中的目标存储引用
     :param resolved (ResolvedStorage): 本实例解析后的绑定存储
@@ -225,8 +226,9 @@ def resolve_dest_storage(
     dest = str(dest_storage).strip() if dest_storage else ""
     if dest == resolved.ref:
         return dest
-    if dest == resolved.type:
-        # 旧整理记录只存类型别名，别名指向首账号正是本次事故来源
+    if dest in SYNC_DEL_STORAGE_TYPES:
+        # 旧整理记录只存类型别名，别名指向首账号正是本次事故来源；
+        # 跨类型绑定时别名与绑定类型不同同样归一到绑定实例
         return resolved.ref
     raise StorageBindingError(
         f"整理记录目标存储 {dest or '空'} 与绑定存储 {resolved.name}"
