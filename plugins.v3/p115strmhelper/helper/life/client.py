@@ -67,7 +67,7 @@ class MonitorLife:
         9: "browse_audio",       浏览音频 无操作
         10: "browse_document",   浏览文档 无操作
         14: "receive_files",     接收文件 生成 STRM;写入数据库
-        17: "new_folder",        创建新目录 写入数据库
+        17: "new_folder",        创建新目录 写入数据库;命中待整理目录时触发网盘整理
         18: "copy_folder",       复制文件夹 生成 STRM;写入数据库
         19: "folder_label",      标签文件夹 无操作
         20: "folder_rename",     重命名文件夹 重命名本地文件夹;更新数据库
@@ -2309,12 +2309,49 @@ class MonitorLife:
                     )
                     continue
                 file_path = Path(dir_path) / file_name
-                # 待整理目录跳过处理
+                # 待整理目录触发网盘整理：分享转存文件夹只发 new_folder
+                # 事件、无文件事件跟随，命中时复用 media_transfer 的
+                # 文件夹递归投递（与 type18 copy_folder 经 create 投递一致）
                 if configer.pan_transfer_enabled and configer.pan_transfer_paths:
                     if PathUtils.get_run_transfer_path(
                         paths=configer.pan_transfer_paths,
                         transfer_path=file_path.as_posix(),
                     ):
+                        # 未识别目录仍跳过，避免误整理（与 create 顺序一致）
+                        if configer.pan_transfer_unrecognized_path and (
+                            PathUtils.has_prefix(
+                                file_path.as_posix(),
+                                configer.pan_transfer_unrecognized_path,
+                            )
+                        ):
+                            continue
+                        # 同一文件夹已投递过整理时不重复触发；media_transfer
+                        # 会把顶层文件夹 ID 记入 delete_pan_transfer_list，
+                        # 直到其删除事件被消费为止
+                        if (
+                            str(event["file_id"])
+                            in pantransfercacher.delete_pan_transfer_list
+                        ):
+                            logger.debug(
+                                f"【网盘整理】{file_path} 已投递过整理，"
+                                "跳过重复触发"
+                            )
+                            continue
+                        logger.info(
+                            f"【网盘整理】new_folder 命中待整理目录，"
+                            f"触发整理: {file_path}"
+                        )
+                        # 与 move 迁入待整理目录一致，稍等转存落盘再遍历；
+                        # type18 现行无延迟，此处 3 秒仅降低刚落盘未可见的
+                        # 概率，不保证内容完整（见 PREP.md 残余风险）
+                        sleep(3)
+                        self.media_transfer(
+                            # new_folder 语义即文件夹；归一 file_category
+                            # 保证 media_transfer 走文件夹递归分支
+                            event={**event, "file_category": 0},
+                            file_path=file_path,
+                            rmt_mediaext=self.rmt_mediaext,
+                        )
                         continue
                 # 未识别目录跳过处理
                 if configer.pan_transfer_unrecognized_path:
