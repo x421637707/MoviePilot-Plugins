@@ -330,3 +330,47 @@ class TestRE0CheckinFlow(TestCase):
         self.assertEqual(
             page.evaluate.call_args.args[0], checkin.STOP_RESULT_OBSERVER_JS
         )
+
+
+class TestRestorePageAndProviderRegex(TestCase):
+    """账号恢复页判定与偏好网盘正则标志回归"""
+
+    def test_restore_url_detection(self) -> None:
+        for url in (
+            "https://re0.me/restore",
+            "https://re0.me/restore/",
+            "https://re0.me/restore/confirm?x=1",
+        ):
+            self.assertTrue(checkin.is_restore_page_url(url), url)
+        for url in (
+            "https://re0.me/",
+            "https://re0.me/login",
+            "https://re0.me/restorex",
+            "",
+        ):
+            self.assertFalse(checkin.is_restore_page_url(url), url)
+
+    def test_restore_result_detection(self) -> None:
+        self.assertTrue(
+            checkin.is_restore_checkin_result(checkin.RESTORE_PAGE_MESSAGE)
+        )
+        self.assertFalse(checkin.is_restore_checkin_result("赌狗签到操作超时"))
+
+    def test_dismiss_dialogs_on_restore_page_errors_clearly(self) -> None:
+        page = MagicMock()
+        page.url = "https://re0.me/restore"
+        with self.assertRaisesRegex(RuntimeError, "账号恢复页"):
+            checkin._dismiss_home_dialogs(page, MagicMock())
+        page.locator.assert_not_called()
+
+    def test_provider_regex_uses_js_compatible_flags(self) -> None:
+        dialog = MagicMock()
+        providers = dialog.locator.return_value
+        providers.locator.return_value.count.return_value = 0
+        checkin._ensure_preferred_provider(dialog, MagicMock())
+        pattern = providers.locator.return_value.filter.call_args.kwargs["has_text"]
+        self.assertNotIn("(?i)", pattern.pattern)
+        self.assertTrue(pattern.flags & checkin.IGNORECASE)
+        for text in ("115 网盘", "115 Drive", "115 drive", "115网盘"):
+            self.assertRegex(text, pattern)
+        self.assertNotRegex("115 云盘", pattern)

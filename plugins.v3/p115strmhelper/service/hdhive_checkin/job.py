@@ -14,6 +14,7 @@ from ...helper.hdhive.browser import (
     HDHiveError,
     HDHivePlaywrightClient,
     is_negative_checkin_result,
+    is_restore_checkin_result,
 )
 from ...utils.sentry import sentry_manager
 from .scheduler import _KEY_LAST_DONE
@@ -77,6 +78,10 @@ def run_hdhive_checkin_once(
                     tz = pytz_timezone(settings.TZ)
                     today_str = datetime.now(tz=tz).strftime("%Y-%m-%d")
                     configer.save_plugin_data(_KEY_LAST_DONE, today_str)
+                break
+            if is_restore_checkin_result(detail):
+                # 账号恢复页拦截重试无意义，立即明确报错等人工恢复
+                logger.warning("【RE0 签到】%s 被账号恢复页拦截，不再重试：%s", label, detail)
                 break
             if attempt < _HDHIVE_CHECKIN_MAX_RETRIES:
                 logger.warning(

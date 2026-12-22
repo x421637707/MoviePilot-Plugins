@@ -227,7 +227,8 @@ class P115Cleaner:
             # 115网盘Plus 父目录列表的 path 可能缺斜杠：path == 父目录路径 + name
             # （文件夹名与文件名粘连），而 name 本身正确。仅当粘连形态逐字成立时
             # 归一化为父目录/name；归一后仍须通过下方全部校验，且目标还要与严格
-            # 查询的 identity 全字段一致才放行，其余形态照旧拒绝（fail-closed）。
+            # 查询的 identity 一致才放行（modify_time 除外，见 _identity），
+            # 其余形态照旧拒绝（fail-closed）。
             if (
                 parent_path != "/"
                 and isinstance(name, str)
@@ -255,13 +256,18 @@ class P115Cleaner:
 
     @staticmethod
     def _identity(item: Any) -> Tuple[Any, ...]:
+        # 不比对 modify_time：115网盘Plus 严格查询取 mtime（整理 move 时刻）、
+        # 目录列表取 ctime（转存创建时刻），转存后又被 move 的文件两值必不同，
+        # 逐字比对会把同一文件误判为状态矛盾而拒绝删除（2026-12-22 真机实锤，
+        # 差 16021 秒）。path+type+fileid+storage+size+pickcode 已唯一锁定
+        # 文件：计划后被替换必换 fileid/pickcode，size 多半也变；其余字段
+        # 不一致照旧拒绝（fail-closed），pickcode 不做缺失降级。
         return (
             _posix(item.path),
             item.type,
             str(item.fileid),
             item.storage,
             getattr(item, "size", None) if item.type == "file" else None,
-            getattr(item, "modify_time", None) if item.type == "file" else None,
             getattr(item, "pickcode", None),
         )
 

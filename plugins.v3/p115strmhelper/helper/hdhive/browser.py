@@ -90,6 +90,33 @@ CHECKIN_BUTTON_SELECTORS = {
     True: 'button:has(path[d^="M3 3m0 2a2 2 0 0 1 2 -2h14"]):visible',
 }
 
+RESTORE_PAGE_MESSAGE = (
+    "RE0 账号被站点跳转到账号恢复页（/restore），签到未执行；"
+    "请在浏览器登录 re0.me 走完账号恢复流程后再签到"
+)
+
+
+def is_restore_page_url(url: str) -> bool:
+    """
+    判断 URL 是否落在 RE0 账号恢复页
+
+    :param url (str): 当前页面 URL
+    :return bool: 路径为 /restore（可带尾斜杠/子路径）时为 True
+    """
+    path = urlparse(url if isinstance(url, str) else "").path.rstrip("/")
+    return path == "/restore" or path.startswith("/restore/")
+
+
+def is_restore_checkin_result(detail: str) -> bool:
+    """
+    判断签到失败文案是否为账号恢复页拦截（重试无意义）
+
+    :param detail (str): 签到结果文案
+    :return bool: 是恢复页拦截返回 True
+    """
+    return detail.startswith(RESTORE_PAGE_MESSAGE)
+
+
 _CHECKIN_NEGATIVE_REWARD_PREFIX = "签到完成但积分减少："
 _CHECKIN_NEGATIVE_REWARD_PATTERNS = (
     re_compile(r"(?:获得|奖励)\s*[-−]\s*\d+\s*(?:积分|points?)", IGNORECASE),
@@ -249,7 +276,9 @@ def _ensure_preferred_provider(dialog: Any, debug: Any) -> None:
     if providers.locator('input[type="checkbox"]:checked').count():
         return
     provider = providers.locator('[data-slot="checkbox"]').filter(
-        has_text=re_compile(r"(?i)^115\s*(网盘|Drive)$")
+        # Playwright 把正则转交 JS 执行，Python 内联标志 (?i) 在 JS 无效，
+        # 必须用 flags 参数传递 IGNORECASE
+        has_text=re_compile(r"^115\s*(网盘|Drive)$", IGNORECASE)
     )
     checkbox = provider.locator('input[type="checkbox"]')
     # 站点嵌套 label 的鼠标点击不能可靠切换状态，使用输入框的原生键盘交互
@@ -275,6 +304,8 @@ def _wait_for_preference_save(page: Any, dialog: Any, debug: Any) -> None:
 
 
 def _dismiss_home_dialogs(page: Any, debug: Any) -> None:
+    if is_restore_page_url(getattr(page, "url", "")):
+        raise RuntimeError(RESTORE_PAGE_MESSAGE)
     menu = page.locator(USER_MENU_SELECTOR).first
     menu.wait_for(state="visible", timeout=30000)
     dismiss = page.get_by_role(
@@ -285,6 +316,8 @@ def _dismiss_home_dialogs(page: Any, debug: Any) -> None:
     )
     deadline = monotonic() + 45
     while True:
+        if is_restore_page_url(getattr(page, "url", "")):
+            raise RuntimeError(RESTORE_PAGE_MESSAGE)
         visible_dialogs = page.locator('[role="dialog"]:visible')
         if not visible_dialogs.count():
             return
@@ -1484,6 +1517,8 @@ class HDHivePlaywrightClient:
 
         try:
             page.wait_for_url(lambda url: "/login" not in url, timeout=30000)
+            if is_restore_page_url(page.url):
+                raise HDHiveLoginError(RESTORE_PAGE_MESSAGE)
             return True
         except PlaywrightTimeoutError:
             page_hint = ""
@@ -1523,6 +1558,8 @@ class HDHivePlaywrightClient:
                     self._wait_for_cloudflare(page, debug)
                 else:
                     self._goto(page, self.DEFAULT_BASE_URL, debug)
+                if is_restore_page_url(page.url):
+                    raise HDHiveLoginError(RESTORE_PAGE_MESSAGE)
                 if urlparse(page.url).path.rstrip("/") == self.LOGIN_PAGE:
                     raise HDHiveLoginError(
                         "RE0 登录已失效，请检查账户密码", login_redirect=True
