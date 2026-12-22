@@ -36,6 +36,10 @@ function normalizeNotificationModel(value) {
     }
   }
   model.route_types = routeTypes;
+  model.wash_reconcile_enabled = model.wash_reconcile_enabled !== false;
+  const washInterval = Number(model.wash_reconcile_interval_minutes);
+  model.wash_reconcile_interval_minutes =
+    Number.isFinite(washInterval) && washInterval > 0 ? Math.max(5, Math.floor(washInterval)) : 30;
   const defaults = model._default_field_configs || {};
 
   for (const action of actionOrder) {
@@ -762,6 +766,31 @@ return (_ctx, _cache) => {
                     "hide-details": ""
                   }, null, 8, ["modelValue"])
                 ]),
+                _createElementVNode("div", _hoisted_39, [
+                  _createElementVNode("div", null, [
+                    _createElementVNode("strong", null, "洗版只读对账（验证中）"),
+                    _createElementVNode("span", null, "定时对比 Emby 条目文件变化，只记日志不发通知，用于评估洗版汇总的误报率")
+                  ]),
+                  _createVNode(_component_VSwitch, {
+                    modelValue: draft.value.wash_reconcile_enabled,
+                    "onUpdate:modelValue": $event => ((draft.value.wash_reconcile_enabled) = $event),
+                    color: "primary",
+                    "hide-details": ""
+                  }, null, 8, ["modelValue"])
+                ]),
+                (draft.value.wash_reconcile_enabled)
+                  ? (_openBlock(), _createBlock(_component_VTextField, {
+                      key: 0,
+                      modelValue: draft.value.wash_reconcile_interval_minutes,
+                      "onUpdate:modelValue": $event => ((draft.value.wash_reconcile_interval_minutes) = $event),
+                      modelModifiers: { number: true },
+                      label: "对账间隔（分钟，最小 5）",
+                      type: "number",
+                      min: "5",
+                      variant: "outlined",
+                      "hide-details": ""
+                    }, null, 8, ["modelValue"]))
+                  : _createCommentVNode("", true),
                 _createElementVNode("div", _hoisted_40, [
                   _cache[36] || (_cache[36] = _createElementVNode("label", null, "测试通知", -1)),
                   _createElementVNode("div", _hoisted_41, [

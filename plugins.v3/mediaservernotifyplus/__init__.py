@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 
 from app.schemas.types import EventType, MediaImageType, MediaSource, MediaType, MessageType
 from app.sdk.events import Event, eventmanager
@@ -22,7 +25,7 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
     plugin_name = "媒体库通知（X魔改版）"
     plugin_desc = "极简配置可自定义的媒体库通知消息"
     plugin_icon = "mediaplay.png"
-    plugin_version = "3.1.13"
+    plugin_version = "3.1.14"
     plugin_author = "changzhanghs"
     author_url = "https://github.com/changzhanghs"
     plugin_config_prefix = "mediaservernotifyplus_"
@@ -231,6 +234,74 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
             return
         if image and str(image).strip():
             context["_image"] = str(image).strip()
+
+    # 洗版只读对账适配：凭据只从宿主媒体服务器配置进程内读取，
+    # 不落日志；仅支持 Emby（Jellyfin/Plex 字段口径未验证，跳过）。
+    def _wash_emby_configs(self) -> Dict[str, Tuple[str, str]]:
+        configs: Dict[str, Tuple[str, str]] = {}
+        for name, info in self._services().items():
+            channel = str(getattr(info, "channel", "") or "").lower()
+            if channel and channel != "emby":
+                continue
+            raw = getattr(getattr(info, "config", None), "config", None) or {}
+            host = str(raw.get("host") or "")
+            apikey = str(raw.get("apikey") or "")
+            if not host or not apikey:
+                continue
+            if not host.endswith("/"):
+                host += "/"
+            if not host.startswith("http"):
+                host = "http://" + host
+            configs[name] = (host, apikey)
+        return configs
+
+    def _wash_servers(self) -> List[str]:
+        return list(self._wash_emby_configs())
+
+    def _wash_fetch_items(self, server_name: str, since_iso: Optional[str],
+                          start: int, limit: int) -> Tuple[int, List[Dict[str, Any]]]:
+        host, apikey = self._wash_emby_configs()[server_name]
+        params: Dict[str, Any] = {
+            "api_key": apikey,
+            "Recursive": "true",
+            "IncludeItemTypes": "Movie,Episode",
+            "Fields": ("Path,DateCreated,DateModified,MediaSources,SeriesName,"
+                       "ParentIndexNumber,IndexNumber,ProductionYear"),
+            "StartIndex": start,
+            "Limit": limit,
+            "SortBy": "DateModified",
+            "SortOrder": "Ascending",
+        }
+        if since_iso:
+            params["MinDateLastSaved"] = since_iso
+        response = httpx.get(host + "emby/Items", params=params, timeout=60)
+        response.raise_for_status()
+        data = response.json() or {}
+        items = data.get("Items") or []
+        total = int(data.get("TotalRecordCount") or len(items))
+        return total, [item for item in items if isinstance(item, dict)]
+
+    def _wash_state_path(self) -> Path:
+        return Path(self.get_data_path()) / "wash_reconcile_state.json"
+
+    def _wash_state_load(self) -> Optional[Dict[str, Any]]:
+        path = self._wash_state_path()
+        if not path.exists():
+            return None
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except Exception as error:
+            logger.info(f"[wash-reconcile] 快照读取失败，重建基线：{error}")
+            return {"corrupt": True}
+
+    def _wash_state_save(self, state: Dict[str, Any]) -> None:
+        path = self._wash_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        with tmp.open("w", encoding="utf-8") as handle:
+            json.dump(state, handle, ensure_ascii=False)
+        tmp.replace(path)
 
     @staticmethod
     def _log_debug(message: str) -> None:

@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
@@ -308,6 +310,79 @@ class TemplateError(ValueError):
     """通知字段配置不合法。"""
 
 
+# 洗版只读对账（dry-run）：Emby library.new 只报真新增，洗版替换已有
+# 条目文件不发事件。对账主动拉 Emby Items 与本地快照比对，只记日志
+# 不发通知，先积累候选/噪音比例再决定是否做洗版汇总通知。
+WASH_LOG_PREFIX = "[wash-reconcile]"
+WASH_PAGE_SIZE = 1000
+WASH_OVERLAP_SECONDS = 300
+WASH_CANDIDATE_LOG_LIMIT = 200
+WASH_FIRST_DELAY_SECONDS = 60
+
+
+def _wash_hash(value: Any) -> str:
+    text = str(value or "")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else ""
+
+
+def wash_snapshot_entry(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """把 Emby Item 压成快照条目；路径只存哈希与文件名，不存完整路径。"""
+    sources = item.get("MediaSources")
+    sources = sources if isinstance(sources, list) else []
+    primary = sources[0] if sources and isinstance(sources[0], Mapping) else {}
+    path = str(item.get("Path") or primary.get("Path") or "")
+    filename = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] if path else ""
+    try:
+        size = int(primary.get("Size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    series = str(item.get("SeriesName") or "").strip()
+    name = str(item.get("Name") or "").strip()
+    label = series or name
+    season, episode = item.get("ParentIndexNumber"), item.get("IndexNumber")
+    if series and season is not None and episode is not None:
+        try:
+            label = f"{series} S{int(season):02d}E{int(episode):02d}"
+        except (TypeError, ValueError):
+            pass
+    elif not series and item.get("ProductionYear"):
+        label = f"{name} ({item.get('ProductionYear')})"
+    return {
+        "p": _wash_hash(path),
+        "f": filename,
+        "s": size,
+        "m": _wash_hash(primary.get("Id")),
+        "n": len(sources),
+        "c": str(item.get("DateCreated") or ""),
+        "d": str(item.get("DateModified") or ""),
+        "t": str(item.get("Type") or ""),
+        "label": label,
+    }
+
+
+def wash_classify(old: Optional[Mapping[str, Any]],
+                  new: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    """分类单个条目：new 新增 / candidate 洗版候选 / noise 刷新噪音 /
+    unchanged 未变化。候选判定只看 path/size/media source 变化，
+    仅 DateModified 变化是刮削刷新类噪音。"""
+    if old is None:
+        return "new", []
+    changes = []
+    if old.get("p") != new.get("p"):
+        changes.append("path")
+    if int(old.get("s") or 0) != int(new.get("s") or 0):
+        changes.append("size")
+    if old.get("m") != new.get("m"):
+        changes.append("media_source")
+    if int(old.get("n") or 0) != int(new.get("n") or 0):
+        changes.append("source_count")
+    if changes:
+        return "candidate", changes
+    if str(old.get("d") or "") != str(new.get("d") or ""):
+        return "noise", []
+    return "unchanged", []
+
+
 class MediaServerNotifyCore:
     """V2/V3 共用的事件路由、去重、聚合和字段排版逻辑。"""
 
@@ -331,6 +406,10 @@ class MediaServerNotifyCore:
         self._field_configs = default_field_configs()
         self._renderer = FieldTemplateRenderer(self._field_configs)
         self._route_types: Dict[str, str] = {}
+        self._wash_enabled = True
+        self._wash_interval_minutes = 30
+        self._wash_timer: Optional[threading.Timer] = None
+        self._wash_running = False
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         """可重复调用地读取配置并重建运行状态。"""
@@ -361,8 +440,15 @@ class MediaServerNotifyCore:
             self._field_configs = field_configs
             self._renderer = FieldTemplateRenderer(field_configs)
             self._route_types = route_types
+            self._wash_enabled = bool(config.get("wash_reconcile_enabled", True))
+            try:
+                wash_interval = int(config.get("wash_reconcile_interval_minutes") or 30)
+            except (TypeError, ValueError):
+                wash_interval = 30
+            self._wash_interval_minutes = max(5, wash_interval)
             self._accepting_events = True
         self._refresh_library_records()
+        self._schedule_wash_reconcile(WASH_FIRST_DELAY_SECONDS)
         if config.get("send_test"):
             self._send_template_test(str(config.get("preview_type") or "library_added"))
             saved_config = dict(config)
@@ -404,6 +490,8 @@ class MediaServerNotifyCore:
             "preview_type": "library_added",
             "send_test": False,
             "route_types": {},
+            "wash_reconcile_enabled": True,
+            "wash_reconcile_interval_minutes": 30,
             "_mtype_options": self._mtype_options(),
             "_server_options": self._server_options(),
             "_action_meta": {
@@ -1153,6 +1241,8 @@ class MediaServerNotifyCore:
             self._accepting_events = False
             self._generation += 1
             timers = set(self._owned_timers) | set(self._aggregate_timers.values())
+            if getattr(self, "_wash_timer", None) is not None:
+                timers.add(self._wash_timer)
             pending_keys = list(self._pending_messages)
             for timer in timers:
                 timer.cancel()
@@ -1250,7 +1340,209 @@ class MediaServerNotifyCore:
                 return resolved
         return getattr(self, "_notification_type", None)
 
+    # 洗版只读对账（dry-run）：只记日志，绝不调用 post_message。
+    def _schedule_wash_reconcile(self, delay_seconds: float) -> None:
+        with self._condition:
+            if not (self._enabled and self._wash_enabled and self._accepting_events):
+                return
+            generation = self._generation
+            timer = threading.Timer(
+                max(1.0, delay_seconds), self._wash_timer_callback, [generation])
+            timer.daemon = True
+            self._wash_timer = timer
+            self._owned_timers.add(timer)
+        timer.start()
+
+    def _wash_timer_callback(self, generation: int) -> None:
+        timer = threading.current_thread()
+        try:
+            with self._condition:
+                if generation != self._generation or not self._accepting_events:
+                    return
+                if self._wash_running:
+                    return
+                self._wash_running = True
+            try:
+                self._run_wash_reconcile(generation)
+            except Exception as error:  # 单轮失败只记日志，不崩插件不重试
+                self._log_info(f"{WASH_LOG_PREFIX} 对账失败：{type(error).__name__}: {error}")
+            finally:
+                with self._condition:
+                    self._wash_running = False
+            self._schedule_wash_reconcile(self._wash_interval_minutes * 60)
+        finally:
+            with self._condition:
+                self._owned_timers.discard(timer)  # type: ignore[arg-type]
+
+    def _wash_alive(self, generation: int) -> bool:
+        with self._condition:
+            return generation == self._generation and self._accepting_events
+
+    def _run_wash_reconcile(self, generation: int) -> None:
+        servers = self._wash_servers()
+        if not servers:
+            self._log_info(f"{WASH_LOG_PREFIX} 无可用 Emby 服务器，跳过本轮")
+            return
+        state = self._wash_state_load()
+        if not isinstance(state, dict) or not isinstance(state.get("servers"), dict):
+            if state is not None:
+                self._log_info(f"{WASH_LOG_PREFIX} 快照损坏或格式不符，重建基线")
+            state = {"version": 1, "servers": {}}
+        changed = False
+        for server_name in servers:
+            if not self._wash_alive(generation):
+                return
+            server_state = state["servers"].get(server_name)
+            try:
+                if not isinstance(server_state, dict) or not isinstance(
+                        server_state.get("items"), dict):
+                    server_state = self._wash_build_baseline(server_name, generation)
+                    if server_state is None:
+                        continue
+                else:
+                    server_state = self._wash_incremental(
+                        server_name, server_state, generation)
+                    if server_state is None:
+                        continue
+            except Exception as error:
+                self._log_info(
+                    f"{WASH_LOG_PREFIX} server={server_name} 对账失败："
+                    f"{type(error).__name__}: {error}")
+                continue
+            state["servers"][server_name] = server_state
+            changed = True
+        if changed:
+            self._wash_state_save(state)
+
+    def _wash_fetch_all(self, server_name: str, since_iso: Optional[str],
+                        generation: int) -> Optional[List[Dict[str, Any]]]:
+        """分页拉取条目；中途停机返回 None。"""
+        items: List[Dict[str, Any]] = []
+        start = 0
+        while True:
+            if not self._wash_alive(generation):
+                return None
+            total, page = self._wash_fetch_items(
+                server_name, since_iso, start, WASH_PAGE_SIZE)
+            items.extend(page)
+            start += len(page)
+            if not page or start >= total:
+                return items
+
+    @staticmethod
+    def _wash_field_coverage(items: List[Dict[str, Any]]) -> Tuple[float, float]:
+        if not items:
+            return 0.0, 0.0
+        with_path = sum(1 for item in items
+                        if item.get("Path") or (item.get("MediaSources") or [{}])[0].get("Path")
+                        if isinstance(item, Mapping))
+        with_size = sum(1 for item in items
+                        if (item.get("MediaSources") or [{}])[0].get("Size")
+                        if isinstance(item, Mapping))
+        return with_path / len(items), with_size / len(items)
+
+    def _wash_build_baseline(self, server_name: str,
+                             generation: int) -> Optional[Dict[str, Any]]:
+        started = time.monotonic()
+        run_start = datetime.now(timezone.utc)
+        items = self._wash_fetch_all(server_name, None, generation)
+        if items is None:
+            return None
+        path_cov, size_cov = self._wash_field_coverage(items)
+        if items and (path_cov < 0.5 or size_cov < 0.5):
+            # 字段不足以区分洗版与刷新时拒绝假对账，不保存基线。
+            self._log_info(
+                f"{WASH_LOG_PREFIX} server={server_name} 基线中止：字段覆盖不足 "
+                f"path={path_cov:.2f} size={size_cov:.2f} items={len(items)}")
+            return None
+        snapshot: Dict[str, Dict[str, Any]] = {}
+        max_modified = ""
+        for item in items:
+            item_id = str(item.get("Id") or "")
+            if not item_id:
+                continue
+            entry = wash_snapshot_entry(item)
+            snapshot[item_id] = entry
+            max_modified = max(max_modified, entry["d"])
+        watermark = max_modified or run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        self._log_info(
+            f"{WASH_LOG_PREFIX} server={server_name} 基线建立 items={len(snapshot)} "
+            f"path_cov={path_cov:.2f} size_cov={size_cov:.2f} "
+            f"elapsed={time.monotonic() - started:.1f}s watermark={watermark}")
+        return {"items": snapshot, "watermark": watermark,
+                "baseline_at": run_start.isoformat()}
+
+    def _wash_incremental(self, server_name: str, server_state: Dict[str, Any],
+                          generation: int) -> Optional[Dict[str, Any]]:
+        started = time.monotonic()
+        run_start = datetime.now(timezone.utc)
+        snapshot: Dict[str, Dict[str, Any]] = server_state["items"]
+        watermark = str(server_state.get("watermark") or "")
+        since_iso = None
+        if watermark:
+            try:
+                parsed = datetime.fromisoformat(watermark.replace("Z", "+00:00"))
+                since_iso = (parsed - timedelta(seconds=WASH_OVERLAP_SECONDS)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.000Z")
+            except ValueError:
+                since_iso = watermark
+        items = self._wash_fetch_all(server_name, since_iso, generation)
+        if items is None:
+            return None
+        counts = {"candidate": 0, "noise": 0, "new": 0, "unchanged": 0}
+        candidate_lines: List[str] = []
+        max_modified = watermark
+        for item in items:
+            item_id = str(item.get("Id") or "")
+            if not item_id:
+                continue
+            entry = wash_snapshot_entry(item)
+            old = snapshot.get(item_id)
+            kind, changes = wash_classify(old, entry)
+            counts[kind] += 1
+            if kind == "candidate" and len(candidate_lines) < WASH_CANDIDATE_LOG_LIMIT:
+                candidate_lines.append(
+                    f"{WASH_LOG_PREFIX} candidate server={server_name} "
+                    f"label={entry['label']} changes={','.join(changes)} "
+                    f"size={int(old.get('s') or 0)}->{entry['s']} "
+                    f"file={old.get('f') or ''}->{entry['f']}")
+            snapshot[item_id] = entry
+            max_modified = max(max_modified, entry["d"])
+        # 增量模式不判删除：快照中未再出现的条目保留，靠现有删除事件；
+        # 条目若日后以新 Id 重现只会计为新增，不会误报洗版候选。
+        new_watermark = max(
+            max_modified, run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")) \
+            if items else run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        for line in candidate_lines:
+            self._log_info(line)
+        if counts["candidate"] > len(candidate_lines):
+            self._log_info(
+                f"{WASH_LOG_PREFIX} candidate 明细已截断 "
+                f"shown={len(candidate_lines)} total={counts['candidate']}")
+        self._log_info(
+            f"{WASH_LOG_PREFIX} server={server_name} 汇总 "
+            f"candidate={counts['candidate']} noise={counts['noise']} "
+            f"new={counts['new']} unchanged={counts['unchanged']} "
+            f"fetched={len(items)} snapshot={len(snapshot)} "
+            f"elapsed={time.monotonic() - started:.1f}s watermark={new_watermark}")
+        server_state["watermark"] = new_watermark
+        server_state["updated_at"] = run_start.isoformat()
+        return server_state
+
     # 以下方法由 V2/V3 适配入口实现。
+    def _wash_servers(self) -> List[str]:
+        return []
+
+    def _wash_fetch_items(self, server_name: str, since_iso: Optional[str],
+                          start: int, limit: int) -> Tuple[int, List[Dict[str, Any]]]:
+        raise NotImplementedError
+
+    def _wash_state_load(self) -> Optional[Dict[str, Any]]:
+        return getattr(self, "_wash_memory_state", None)
+
+    def _wash_state_save(self, state: Dict[str, Any]) -> None:
+        self._wash_memory_state = state
+
     def _server_options(self) -> List[Dict[str, str]]:
         raise NotImplementedError
 

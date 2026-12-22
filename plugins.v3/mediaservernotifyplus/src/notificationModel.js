@@ -35,6 +35,11 @@ export function normalizeNotificationModel(value) {
     }
   }
   model.route_types = routeTypes
+  // 洗版只读对账（dry-run）：默认开启只记日志，间隔下限 5 分钟。
+  model.wash_reconcile_enabled = model.wash_reconcile_enabled !== false
+  const washInterval = Number(model.wash_reconcile_interval_minutes)
+  model.wash_reconcile_interval_minutes =
+    Number.isFinite(washInterval) && washInterval > 0 ? Math.max(5, Math.floor(washInterval)) : 30
   const defaults = model._default_field_configs || {}
 
   for (const action of actionOrder) {

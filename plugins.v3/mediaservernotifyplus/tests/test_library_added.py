@@ -693,5 +693,143 @@ class RouteTypeTest(unittest.TestCase):
             self.assertIn("通知场景", text, relative)
 
 
+def wash_item(item_id="ep-1", path="/media/剧/S01E01.mkv", size=1000,
+              modified="2026-12-22T01:00:00.000Z", source_id="src-1"):
+    return {
+        "Id": item_id, "Name": "第 1 集", "Type": "Episode",
+        "SeriesName": "某剧", "ParentIndexNumber": 1, "IndexNumber": 1,
+        "Path": path, "DateCreated": "2026-12-01T00:00:00.000Z",
+        "DateModified": modified,
+        "MediaSources": [{"Id": source_id, "Path": path, "Size": size}],
+    }
+
+
+class WashStubPlugin(RouteStubPlugin):
+    """洗版对账 mock：内存快照 + 脚本化 Emby 分页响应。"""
+
+    def __init__(self, pages):
+        super().__init__()
+        self.pages = pages  # list of item lists, consumed per fetch round
+        self.fetch_calls = []
+        self.saved_state = None
+
+    def _wash_servers(self):
+        return ["家庭媒体库"]
+
+    def _wash_fetch_items(self, server_name, since_iso, start, limit):
+        self.fetch_calls.append((server_name, since_iso, start, limit))
+        items = self.pages[0] if self.pages else []
+        return len(items), items[start:start + limit]
+
+    def _wash_state_load(self):
+        return self.saved_state
+
+    def _wash_state_save(self, state):
+        self.saved_state = state
+
+    def run_round(self):
+        self._accepting_events = True
+        self._run_wash_reconcile(self._generation)
+        if self.pages:
+            self.pages.pop(0)
+
+
+class WashReconcileTest(unittest.TestCase):
+    def make_plugin(self, pages, config=None):
+        plugin = WashStubPlugin(pages)
+        plugin.init_plugin(config or {"enabled": True,
+                                      "wash_reconcile_enabled": False})
+        plugin.infos = []
+        return plugin
+
+    def test_classify_three_kinds(self):
+        old = core.wash_snapshot_entry(wash_item())
+        self.assertEqual(core.wash_classify(None, old), ("new", []))
+        washed = core.wash_snapshot_entry(
+            wash_item(path="/media/剧/S01E01.2160p.mkv", size=2000,
+                      modified="2026-12-22T02:00:00.000Z", source_id="src-2"))
+        kind, changes = core.wash_classify(old, washed)
+        self.assertEqual(kind, "candidate")
+        self.assertEqual(changes, ["path", "size", "media_source"])
+        refreshed = core.wash_snapshot_entry(
+            wash_item(modified="2026-12-22T03:00:00.000Z"))
+        self.assertEqual(core.wash_classify(old, refreshed), ("noise", []))
+        self.assertEqual(core.wash_classify(old, dict(old)), ("unchanged", []))
+
+    def test_baseline_first_run_no_candidates_no_notify(self):
+        plugin = self.make_plugin([[wash_item(), wash_item("ep-2")]])
+        plugin.run_round()
+        self.assertEqual(plugin.sent, [])
+        self.assertTrue(any("基线建立 items=2" in line for line in plugin.infos))
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        self.assertEqual(len(state["items"]), 2)
+        self.assertTrue(state["watermark"])
+        # 快照不存完整路径，只存哈希与文件名。
+        entry = state["items"]["ep-1"]
+        self.assertNotIn("/media/", str(entry))
+        self.assertEqual(entry["f"], "S01E01.mkv")
+
+    def test_incremental_counts_and_watermark_advance(self):
+        plugin = self.make_plugin([
+            [wash_item(), wash_item("ep-2"), wash_item("ep-3")],
+            [wash_item(path="/media/剧/S01E01.2160p.mkv", size=2000,
+                       modified="2026-12-22T05:00:00.000Z", source_id="src-9"),
+             wash_item("ep-2", modified="2026-12-22T05:01:00.000Z"),
+             wash_item("ep-4", modified="2026-12-22T05:02:00.000Z")],
+        ])
+        plugin.run_round()
+        first_watermark = plugin.saved_state["servers"]["家庭媒体库"]["watermark"]
+        plugin.run_round()
+        self.assertEqual(plugin.sent, [])
+        summary = [line for line in plugin.infos if "汇总" in line]
+        self.assertEqual(len(summary), 1)
+        self.assertIn("candidate=1 noise=1 new=1", summary[0])
+        candidate = [line for line in plugin.infos if "candidate server=" in line]
+        self.assertEqual(len(candidate), 1)
+        self.assertIn("某剧 S01E01", candidate[0])
+        self.assertIn("size=1000->2000", candidate[0])
+        self.assertNotIn("/media/", candidate[0])
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        self.assertGreaterEqual(state["watermark"], first_watermark)
+        self.assertEqual(len(state["items"]), 4)  # ep-3 未出现不判删除、保留
+        # 第二轮增量查询带 since（watermark 减重叠窗口）。
+        self.assertIsNotNone(plugin.fetch_calls[-1][1])
+
+    def test_corrupt_state_rebuilds_baseline(self):
+        plugin = self.make_plugin([[wash_item()]])
+        plugin.saved_state = {"corrupt": True}
+        plugin.run_round()
+        self.assertTrue(any("重建基线" in line for line in plugin.infos))
+        self.assertTrue(any("基线建立" in line for line in plugin.infos))
+
+    def test_field_coverage_insufficient_aborts_baseline(self):
+        bare = {"Id": "x", "Name": "无路径", "Type": "Movie",
+                "DateModified": "2026-12-22T01:00:00.000Z"}
+        plugin = self.make_plugin([[bare]])
+        plugin.run_round()
+        self.assertTrue(any("字段覆盖不足" in line for line in plugin.infos))
+        self.assertIsNone(plugin.saved_state)
+
+    def test_config_defaults_floor_and_roundtrip(self):
+        plugin = WashStubPlugin([])
+        plugin.init_plugin({"enabled": True, "wash_reconcile_enabled": False,
+                            "wash_reconcile_interval_minutes": 1,
+                            "route_types": {"library_added": "整理入库"}})
+        self.assertFalse(plugin._wash_enabled)
+        self.assertEqual(plugin._wash_interval_minutes, 5)
+        self.assertEqual(plugin._route_types, {"library_added": "整理入库"})
+        _, defaults = plugin.get_form()
+        self.assertTrue(defaults["wash_reconcile_enabled"])
+        self.assertEqual(defaults["wash_reconcile_interval_minutes"], 30)
+        # src 与 dist 都带洗版对账开关，防止只改一处。
+        plugin_dir = pathlib.Path(__file__).resolve().parent.parent
+        for relative in ("src/notificationModel.js",
+                         "src/components/Config.vue",
+                         "dist/assets/__federation_expose_Config-BBQeJgXs.js"):
+            text = (plugin_dir / relative).read_text(encoding="utf-8")
+            self.assertIn("wash_reconcile_enabled", text, relative)
+            self.assertIn("洗版只读对账", text, relative)
+
+
 if __name__ == "__main__":
     unittest.main()
