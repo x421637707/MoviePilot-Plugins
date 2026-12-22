@@ -185,6 +185,27 @@ class ConfigManager(BaseModel):
             return value.strip() or None
         return value
 
+    @field_validator("sync_del_storage_ids", mode="before")
+    @classmethod
+    def _normalize_sync_del_storage_ids(cls, value: Any) -> List[str]:
+        # 白名单归一：None→[]、单字符串→单元素、strip/去空/去重保序；
+        # 上限 16 防误填整表，超限直接校验失败不静默截断（删除放行集合
+        # 必须与用户勾选逐字一致）
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("sync_del_storage_ids 必须是存储实例 ID 列表")
+        result: List[str] = []
+        for item in value:
+            text = str(item).strip() if item is not None else ""
+            if text and text not in result:
+                result.append(text)
+        if len(result) > 16:
+            raise ValueError("sync_del_storage_ids 最多 16 个存储实例")
+        return result
+
     @field_validator(
         "cron_full_sync_strm", "increment_sync_cron", "cron_clear", mode="before"
     )
@@ -952,7 +973,11 @@ class ConfigManager(BaseModel):
     )
     sync_del_storage_id: Optional[str] = Field(
         default=None,
-        description="同步删除绑定的命名存储实例 ID（空=按 storage_module 类型取首个配置，旧行为；多账号时分身实例应填本账号存储的 ID）",
+        description="同步删除主绑定的命名存储实例 ID（空=按 storage_module 类型取首个配置，旧行为；多账号时分身实例应填本账号存储的 ID；强制删除/后缀识别/别名兜底走主绑定）",
+    )
+    sync_del_storage_ids: List[str] = Field(
+        default_factory=list,
+        description="同步删除同时放行的同账号其他通道命名存储实例 ID 列表（主绑定自动并入放行集合；整理记录 dest 在集合内才放行并按 dest 通道删除，集合外实例拒绝）",
     )
 
     share_strm_overwrite_check_enabled: bool = Field(

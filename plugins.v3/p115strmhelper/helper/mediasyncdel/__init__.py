@@ -34,13 +34,15 @@ from .notify_text import aggregate_counts, build_sync_del_notification
 from .storage_binding import (
     DeleteOutcome,
     ResolvedStorage,
+    ResolvedStorageSet,
     StorageBindingError,
     StorageEnumerationError,
     aggregate_delete_status,
     classify_cleanup_result,
     enumerate_storages,
-    resolve_dest_storage,
-    resolve_sync_del_storage,
+    normalize_storage_ids,
+    resolve_dest_storage_in_set,
+    resolve_sync_del_storages,
 )
 from ...core.config import configer
 from ...core.i18n import i18n
@@ -878,16 +880,22 @@ class MediaSyncDelHelper:
             dir_cleanup_storages=dir_cleanup_storages,
         )
 
-    def __resolve_sync_del_storage(
-        self, sync_del_storage_id: Optional[str]
-    ) -> ResolvedStorage:
+    def __resolve_sync_del_storages(
+        self,
+        sync_del_storage_id: Optional[str],
+        sync_del_storage_ids: Optional[List[str]] = None,
+    ) -> ResolvedStorageSet:
         """
-        解析同步删除目标存储；绑定时枚举宿主命名存储精确匹配，失败抛错
+        解析同步删除主绑定 + 白名单放行集合；绑定时枚举宿主命名存储
+        精确匹配，任一失效整体抛错 fail-closed
 
-        :param sync_del_storage_id (str): 绑定的命名存储实例 ID，空=旧行为
+        :param sync_del_storage_id (str): 主绑定实例 ID，空=旧行为
+        :param sync_del_storage_ids (list): 白名单放行实例 ID 列表
         """
         storages = None
-        if sync_del_storage_id and str(sync_del_storage_id).strip():
+        if (sync_del_storage_id and str(sync_del_storage_id).strip()) or (
+            normalize_storage_ids(sync_del_storage_ids)
+        ):
             # 宿主枚举间歇返回空：短重试+成功结果兜底；枚举彻底失败
             # 传 None 让 resolve 报「无法枚举」而非误判绑定不存在，
             # 两种情况都 fail-closed 拒绝删除。
@@ -902,8 +910,11 @@ class MediaSyncDelHelper:
             except StorageEnumerationError as e:
                 logger.warning(f"【同步删除】{e}")
                 storages = None
-        return resolve_sync_del_storage(
-            sync_del_storage_id, configer.storage_module, storages
+        return resolve_sync_del_storages(
+            sync_del_storage_id,
+            sync_del_storage_ids,
+            configer.storage_module,
+            storages,
         )
 
     def __delete_p115_files(
@@ -985,6 +996,7 @@ class MediaSyncDelHelper:
         p115_library_path: Optional[str],
         p115_force_delete_files: bool,
         sync_del_storage_id: Optional[str] = None,
+        sync_del_storage_ids: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         通过Webhook事件同步删除媒体
@@ -995,8 +1007,9 @@ class MediaSyncDelHelper:
         :param del_source (bool): 是否删除源文件
         :param p115_library_path (str): 115 网盘媒体库路径映射
         :param p115_force_delete_files (bool): 115 网盘强制删除
-        :param sync_del_storage_id (str): 绑定的命名存储实例 ID（入队快照），
+        :param sync_del_storage_id (str): 主绑定命名存储实例 ID（入队快照），
             空=旧行为按 storage_module 类型取首个配置
+        :param sync_del_storage_ids (list): 白名单放行实例 ID（入队快照）
         """
         if not enabled:
             return None
@@ -1076,7 +1089,9 @@ class MediaSyncDelHelper:
         # 入口解析一次绑定存储，整条链透传，避免同一任务内多次解析不一致；
         # 绑定失效是硬错误：拒绝删除并通知，绝不回落同类型首个账号
         try:
-            resolved_storage = self.__resolve_sync_del_storage(sync_del_storage_id)
+            resolved_storages = self.__resolve_sync_del_storages(
+                sync_del_storage_id, sync_del_storage_ids
+            )
         except Exception as e:
             logger.error(f"【同步删除】{media_name} 存储绑定解析失败，拒绝删除: {e}")
             if notify:
@@ -1127,7 +1142,7 @@ class MediaSyncDelHelper:
                 )
                 if not media_suffix:
                     media_suffix = self.__get_p115_media_suffix(
-                        media_path, p115_library_path, resolved_storage.ref
+                        media_path, p115_library_path, resolved_storages.primary.ref
                     )
                     if not media_suffix:
                         logger.warn(
@@ -1179,7 +1194,7 @@ class MediaSyncDelHelper:
                     json_object.get("Item", {}).get("Type"),
                     json_object.get("Item", {}).get("IsFolder"),
                 ),
-                resolved_storage=resolved_storage,
+                resolved_storage=resolved_storages,
             )
             if result:
                 results.append(result)
@@ -1200,7 +1215,7 @@ class MediaSyncDelHelper:
         del_source: bool,
         notify: bool,
         allow_dir: bool = False,
-        resolved_storage: Optional[ResolvedStorage] = None,
+        resolved_storage: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         执行同步删除
@@ -1216,13 +1231,19 @@ class MediaSyncDelHelper:
         :param p115_force_delete_files (bool): 115 网盘 强制删除
         :param del_source (bool): 是否删除源文件
         :param notify (bool): 是否通知
-        :param resolved_storage (ResolvedStorage): 入口解析的绑定存储，
-            空时按当前配置解析（兼容直接调用）
+        :param resolved_storage: 入口解析的主绑定+白名单集合
+            （ResolvedStorageSet；兼容单 ResolvedStorage 直接调用），
+            空时按当前配置解析
         """
+        if isinstance(resolved_storage, ResolvedStorage):
+            resolved_storage = ResolvedStorageSet(
+                primary=resolved_storage, allowed=(resolved_storage,)
+            )
         if resolved_storage is None:
             try:
-                resolved_storage = self.__resolve_sync_del_storage(
-                    getattr(configer, "sync_del_storage_id", None)
+                resolved_storage = self.__resolve_sync_del_storages(
+                    getattr(configer, "sync_del_storage_id", None),
+                    getattr(configer, "sync_del_storage_ids", None),
                 )
             except Exception as e:
                 logger.error(
@@ -1235,6 +1256,13 @@ class MediaSyncDelHelper:
                     "status": "failed",
                     "media_name": media_name,
                 }
+        primary_storage = resolved_storage.primary
+        executed_storages: List[ResolvedStorage] = []
+
+        def _note_executed(storage: ResolvedStorage) -> None:
+            if storage.ref not in [item.ref for item in executed_storages]:
+                executed_storages.append(storage)
+
         if not media_type:
             logger.error(
                 f"【同步删除】{media_name} 同步删除失败，未获取到媒体类型，请检查媒体是否刮削"
@@ -1306,14 +1334,15 @@ class MediaSyncDelHelper:
             if not transfer_history:
                 if p115_force_delete_files:
                     logger.warn(f"【同步删除】{media_name} 强制删除网盘媒体文件")
+                    _note_executed(primary_storage)
                     outcome = self.__delete_p115_files(
-                        storage=resolved_storage.ref,
+                        storage=primary_storage.ref,
                         file_path=media_path,
                         media_name=media_name,
                         library_root=p115_root,
                         allow_dir=allow_dir,
-                        storage_type=resolved_storage.type,
-                        storage_name=resolved_storage.name,
+                        storage_type=primary_storage.type,
+                        storage_name=primary_storage.name,
                     )
                     delete_statuses.append(outcome.status)
                     outcomes.append(outcome)
@@ -1343,26 +1372,21 @@ class MediaSyncDelHelper:
                 image = transferhis.image or image
                 year = transferhis.year
 
-                # 整理记录 dest_storage 归一：绑定时同类型别名替换为绑定 ID，
-                # 另一个实例 ID 视为跨账号拒绝，防删错账号
+                # 整理记录 dest_storage 判定：实例 ID 在白名单集合内放行并
+                # 按 dest 自己的通道执行；类型别名归同类型条目/主绑定；
+                # 集合外实例 ID 视为跨账号拒绝，防删错账号
                 try:
-                    dest_storage_ref = resolve_dest_storage(
+                    dest_storage = resolve_dest_storage_in_set(
                         transferhis.dest_storage, resolved_storage
                     )
                 except StorageBindingError as e:
                     logger.error(f"【同步删除】{media_name} {e}")
                     error_cnt += 1
                     continue
-                dest_storage_type = (
-                    resolved_storage.type
-                    if resolved_storage.bound
-                    else transferhis.dest_storage
-                )
-                dest_storage_name = (
-                    resolved_storage.name
-                    if resolved_storage.bound
-                    else transferhis.dest_storage
-                )
+                dest_storage_ref = dest_storage.ref
+                dest_storage_type = dest_storage.type
+                dest_storage_name = dest_storage.name
+                _note_executed(dest_storage)
 
                 # 先精确清理网盘并复核，成功后才删转移记录；失败保留记录便于重试
                 outcome = self.__delete_p115_files(
@@ -1460,8 +1484,14 @@ class MediaSyncDelHelper:
             "unverified_paths": unverified_paths,
             "status": aggregate_delete_status(delete_statuses)
             or ("failed" if error_cnt else "deleted"),
-            "storage_id": resolved_storage.ref if resolved_storage.bound else None,
-            "storage_name": resolved_storage.name,
+            "storage_id": primary_storage.ref if primary_storage.bound else None,
+            "storage_ids": [
+                item.ref for item in executed_storages if item.bound
+            ],
+            "storage_name": (
+                "、".join(item.name for item in executed_storages)
+                or primary_storage.name
+            ),
             "image": image,
             "year": year,
             "media_type": media_type_enum,
@@ -1495,8 +1525,11 @@ class MediaSyncDelHelper:
                 else 0,
                 transfer_record_deleted=transfer_record_deleted,
                 forced=not transfer_history,
-                storage_name=resolved_storage.name,
-                storage_bound=resolved_storage.bound,
+                storage_name=(
+                    "、".join(item.name for item in executed_storages)
+                    or primary_storage.name
+                ),
+                storage_bound=primary_storage.bound,
                 del_torrent_cnt=len(set(del_torrent_hashs)),
                 stop_torrent_cnt=stop_cnt,
                 torrent_error_cnt=torrent_error_cnt,

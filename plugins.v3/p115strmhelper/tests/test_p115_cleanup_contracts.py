@@ -133,10 +133,14 @@ class SyncDeleteEntryContracts(TestCase):
             sync_del_mediaservers=[],
             storage_module="u115",
             sync_del_storage_id=None,
+            sync_del_storage_ids=[],
         )
         self.storages = [
             SimpleNamespace(id="storage-main", type="u115", name="115网盘"),
             SimpleNamespace(id="storage-jax", type="u115", name="115网盘-jax"),
+            SimpleNamespace(
+                id="storage-plus", type="115网盘Plus", name="115网盘Plus"
+            ),
         ]
         self.settings = SimpleNamespace(
             RMT_MEDIAEXT=VIDEO, RMT_SUBEXT=SUB, RMT_AUDIOEXT=AUDIO
@@ -173,13 +177,17 @@ class SyncDeleteEntryContracts(TestCase):
             "Tuple": tuple,
             "DeleteOutcome": binding.DeleteOutcome,
             "ResolvedStorage": binding.ResolvedStorage,
+            "ResolvedStorageSet": binding.ResolvedStorageSet,
             "StorageBindingError": binding.StorageBindingError,
             "aggregate_delete_status": binding.aggregate_delete_status,
             "aggregate_counts": notify_text.aggregate_counts,
             "build_sync_del_notification": notify_text.build_sync_del_notification,
             "classify_cleanup_result": binding.classify_cleanup_result,
-            "resolve_dest_storage": binding.resolve_dest_storage,
-            "resolve_sync_del_storage": binding.resolve_sync_del_storage,
+            "normalize_storage_ids": binding.normalize_storage_ids,
+            "resolve_dest_storage_in_set": binding.resolve_dest_storage_in_set,
+            "resolve_sync_del_storages": binding.resolve_sync_del_storages,
+            "enumerate_storages": binding.enumerate_storages,
+            "StorageEnumerationError": binding.StorageEnumerationError,
             "StorageHelper": lambda: SimpleNamespace(
                 get_storagies=lambda: self.storages
             ),
@@ -405,3 +413,69 @@ class SyncDeleteEntryContracts(TestCase):
         self.assertEqual(self.helper.storagechain.files, {f"{M}/Movie.mkv"})
         self.helper._delete_transfer_history.assert_not_called()
         self.helper._save_sync_del_history.assert_not_called()
+    def _allowlist_sync(self, dest_storage, chain_storage, force=False):
+        """主绑定 u115 + 白名单 Plus 后执行 __sync_del"""
+        self.helper.storagechain = FakeChain(
+            [f"{M}/Movie.mkv"], storage=chain_storage
+        )
+        records = []
+        if not force:
+            records = [
+                SimpleNamespace(
+                    id=1, title="Movie", image=None, year=2020,
+                    dest=f"{M}/Movie.mkv", dest_storage=dest_storage,
+                )
+            ]
+        self.helper._MediaSyncDelHelper__get_transfer_his = Mock(
+            return_value=("Movie", records)
+        )
+        self.helper._delete_transfer_history = Mock(return_value=True)
+        self.helper._save_sync_del_history = Mock()
+        return self.helper._MediaSyncDelHelper__sync_del(
+            media_type="Movie",
+            media_name="Movie",
+            media_path="/library/电影/Movie (2020)/Movie.mkv",
+            tmdb_id=42,
+            season_num=None,
+            episode_num=None,
+            media_suffix="mkv",
+            p115_library_path="/library#/not-existing-pr492#" + ROOT,
+            p115_force_delete_files=force,
+            del_source=False,
+            notify=False,
+            resolved_storage=binding.resolve_sync_del_storages(
+                "storage-main", ["storage-plus"], "115网盘Plus", self.storages
+            ),
+        )
+
+    def test_allowlist_plus_record_deleted_via_plus_channel(self) -> None:
+        """网盘整理 Plus 记录：主绑定 u115+白名单 Plus 放行，走 Plus 通道删"""
+        result = self._allowlist_sync("storage-plus", "storage-plus")
+        self.assertEqual(result["error_cnt"], 0)
+        self.assertEqual(result["status"], "deleted")
+        self.assertEqual(result["storage_ids"], ["storage-plus"])
+        self.assertEqual(result["storage_name"], "115网盘Plus")
+        self.assertEqual(self.helper.storagechain.files, set())
+        self.helper._delete_transfer_history.assert_called_once_with(1)
+
+    def test_allowlist_u115_record_deleted_via_u115_channel(self) -> None:
+        """正常 MP 整理 u115 记录：走 u115 通道删，不受白名单 Plus 影响"""
+        result = self._allowlist_sync("storage-main", "storage-main")
+        self.assertEqual(result["error_cnt"], 0)
+        self.assertEqual(result["storage_ids"], ["storage-main"])
+        self.assertEqual(result["storage_name"], "115网盘")
+        self.assertEqual(self.helper.storagechain.files, set())
+
+    def test_allowlist_jax_record_rejected_zero_delete(self) -> None:
+        """jax 记录不在白名单：拒绝且零删除、不删整理记录"""
+        result = self._allowlist_sync("storage-jax", "storage-jax")
+        self.assertEqual(result["error_cnt"], 1)
+        self.assertEqual(self.helper.storagechain.files, {f"{M}/Movie.mkv"})
+        self.helper._delete_transfer_history.assert_not_called()
+
+    def test_allowlist_forced_delete_uses_primary(self) -> None:
+        """无记录强制删除走主绑定 u115，不走白名单 Plus"""
+        result = self._allowlist_sync(None, "storage-main", force=True)
+        self.assertEqual(result["error_cnt"], 0)
+        self.assertEqual(result["storage_ids"], ["storage-main"])
+        self.assertEqual(self.helper.storagechain.files, set())

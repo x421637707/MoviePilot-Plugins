@@ -1869,6 +1869,9 @@ class P115StrmHelper(_PluginBase):
                     sync_del_storage_id=getattr(
                         configer, "sync_del_storage_id", None
                     ),
+                    sync_del_storage_ids=list(
+                        getattr(configer, "sync_del_storage_ids", None) or []
+                    ),
                 )
             )
 

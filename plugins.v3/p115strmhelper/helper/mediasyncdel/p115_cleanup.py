@@ -218,10 +218,28 @@ class P115Cleaner:
         if items is None:
             raise RuntimeError(f"目录列表失败: {item.path}")
         result = list(items)
-        parent = PurePosixPath(_posix(item.path))
+        parent_path = _posix(item.path)
+        parent = PurePosixPath(parent_path)
         seen = set()
         for child in result:
             path = _posix(getattr(child, "path", ""))
+            name = getattr(child, "name", None)
+            # 115网盘Plus 父目录列表的 path 可能缺斜杠：path == 父目录路径 + name
+            # （文件夹名与文件名粘连），而 name 本身正确。仅当粘连形态逐字成立时
+            # 归一化为父目录/name；归一后仍须通过下方全部校验，且目标还要与严格
+            # 查询的 identity 全字段一致才放行，其余形态照旧拒绝（fail-closed）。
+            if (
+                parent_path != "/"
+                and isinstance(name, str)
+                and name
+                and "/" not in name
+                and path == parent_path + name
+            ):
+                path = parent_path + "/" + name
+                try:
+                    child.path = type(child.path)(path)
+                except Exception:
+                    child.path = path
             if (
                 getattr(child, "type", None) not in {"file", "dir"}
                 or not path_is_canonical(path)

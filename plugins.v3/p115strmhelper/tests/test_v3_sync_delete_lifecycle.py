@@ -35,6 +35,7 @@ class TestV3SyncDeleteLifecycle(TestCase):
         self.config.sync_del_p115_library_path = "/library=>/cloud"
         self.config.sync_del_p115_force_delete_files = False
         self.config.sync_del_storage_id = "storage-jax"
+        self.config.sync_del_storage_ids = ["storage-plus"]
         self.plugin = SimpleNamespace()
         root = Path(__file__).resolve().parents[1]
         for name in ("sync_del_by_webhook", "download_file_del_sync"):
@@ -108,11 +109,14 @@ class TestV3SyncDeleteLifecycle(TestCase):
                 "p115_library_path": "/library=>/cloud",
                 "p115_force_delete_files": False,
                 "sync_del_storage_id": "storage-jax",
+                "sync_del_storage_ids": ["storage-plus"],
             },
         )
         # 入队后改配置不影响已入队任务的绑定快照
         self.config.sync_del_storage_id = "storage-other"
+        self.config.sync_del_storage_ids.append("storage-main")
         self.assertEqual(task.sync_del_storage_id, "storage-jax")
+        self.assertEqual(task.sync_del_storage_ids, ["storage-plus"])
         self.assertEqual(self.service._sync_operations, {})
 
     def test_original_filters_and_exceptions_are_preserved(self) -> None:

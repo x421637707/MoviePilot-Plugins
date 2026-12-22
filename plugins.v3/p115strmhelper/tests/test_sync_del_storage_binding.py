@@ -425,7 +425,10 @@ class TestWebhookQueueSnapshot(TestCase):
             sys.modules[spec.name] = wq
             spec.loader.exec_module(wq)
 
-            config = SimpleNamespace(sync_del_storage_id="storage-jax")
+            config = SimpleNamespace(
+                sync_del_storage_id="storage-main",
+                sync_del_storage_ids=["storage-plus"],
+            )
             task = wq.SyncDelWebhookTask(
                 event_data=SimpleNamespace(),
                 enabled=True,
@@ -434,9 +437,11 @@ class TestWebhookQueueSnapshot(TestCase):
                 p115_library_path="/library#/mp#/115",
                 p115_force_delete_files=True,
                 sync_del_storage_id=config.sync_del_storage_id,
+                sync_del_storage_ids=list(config.sync_del_storage_ids),
             )
             # 入队后改配置，已入队任务仍用快照值
             config.sync_del_storage_id = "storage-other"
+            config.sync_del_storage_ids = ["storage-jax"]
 
             queue_obj = wq.SyncDelWebhookQueue()
             worker = threading.Thread(target=queue_obj._worker, daemon=True)
@@ -445,7 +450,10 @@ class TestWebhookQueueSnapshot(TestCase):
             self.assertTrue(done.wait(timeout=5))
             queue_obj._queue.put(queue_obj._SENTINEL)
             worker.join(timeout=5)
-            self.assertEqual(received["sync_del_storage_id"], "storage-jax")
+            self.assertEqual(received["sync_del_storage_id"], "storage-main")
+            self.assertEqual(
+                received["sync_del_storage_ids"], ["storage-plus"]
+            )
         finally:
             for key, value in saved.items():
                 if value is None:
@@ -612,7 +620,7 @@ class TestFrontendBindingSelect(TestCase):
             '"onUpdate:modelValue":e=>Ds(c).sync_del_storage_id=e',
             self.dist,
         )
-        self.assertIn('title:"绑定存储"', self.dist)
+        self.assertIn('title:"绑定存储（主绑定）"', self.dist)
 
     def test_options_list_all_115_storages_no_module_filter(self):
         self.assertIn("c.sync_del_storages", self.dist)
@@ -632,7 +640,9 @@ class TestFrontendBindingSelect(TestCase):
 
     def test_defaults_present(self):
         self.assertIn(
-            "sync_del_storage_id:null,sync_del_storages:[]", self.dist
+            "sync_del_storage_id:null,sync_del_storage_ids:[],"
+            "sync_del_storages:[]",
+            self.dist,
         )
 
 
@@ -667,3 +677,219 @@ class TestFrontendSaveRoundtrip(TestConfigCompat):
             {"sync_del_storage_id": None}
         )
         self.assertIsNone(config.sync_del_storage_id)
+
+
+class TestResolveSyncDelStorages(TestCase):
+    """主绑定 + 白名单集合解析与 dest 判定"""
+
+    def _set(self, primary="storage-main", allowed=("storage-plus",)):
+        return binding.resolve_sync_del_storages(
+            primary, list(allowed), "115网盘Plus", STORAGES
+        )
+
+    def test_primary_plus_allowlist_set(self):
+        resolved = self._set()
+        self.assertEqual(resolved.primary.ref, "storage-main")
+        self.assertEqual(
+            [item.ref for item in resolved.allowed],
+            ["storage-main", "storage-plus"],
+        )
+        self.assertTrue(resolved.bound)
+
+    def test_old_single_binding_behavior_unchanged(self):
+        resolved = binding.resolve_sync_del_storages(
+            "storage-jax", [], "u115", STORAGES
+        )
+        self.assertEqual([i.ref for i in resolved.allowed], ["storage-jax"])
+        dest = binding.resolve_dest_storage_in_set("u115", resolved)
+        self.assertEqual(dest.ref, "storage-jax")
+        with self.assertRaises(binding.StorageBindingError):
+            binding.resolve_dest_storage_in_set("storage-main", resolved)
+
+    def test_unbound_legacy_passthrough(self):
+        resolved = binding.resolve_sync_del_storages(None, [], "u115", STORAGES)
+        self.assertFalse(resolved.bound)
+        dest = binding.resolve_dest_storage_in_set("u115", resolved)
+        self.assertEqual((dest.ref, dest.type, dest.bound), ("u115", "u115", False))
+
+    def test_allowlist_only_first_becomes_primary(self):
+        resolved = binding.resolve_sync_del_storages(
+            None, ["storage-plus", "storage-main"], "u115", STORAGES
+        )
+        self.assertEqual(resolved.primary.ref, "storage-plus")
+        self.assertEqual(
+            [i.ref for i in resolved.allowed],
+            ["storage-plus", "storage-main"],
+        )
+
+    def test_primary_duplicated_in_allowlist_deduped(self):
+        resolved = self._set(allowed=("storage-main", "storage-plus", "storage-plus"))
+        self.assertEqual(
+            [i.ref for i in resolved.allowed],
+            ["storage-main", "storage-plus"],
+        )
+
+    def test_invalid_allowlist_id_rejects_whole_set(self):
+        with self.assertRaises(binding.StorageBindingError):
+            self._set(allowed=("storage-gone",))
+        with self.assertRaises(binding.StorageBindingError):
+            self._set(allowed=("storage-local",))
+        with self.assertRaises(binding.StorageBindingError):
+            binding.resolve_sync_del_storages(
+                "storage-main", ["storage-plus"], "u115", None
+            )
+
+    def test_dest_plus_record_allowed_via_plus(self):
+        dest = binding.resolve_dest_storage_in_set("storage-plus", self._set())
+        self.assertEqual((dest.ref, dest.type), ("storage-plus", "115网盘Plus"))
+
+    def test_dest_u115_record_allowed_via_u115(self):
+        dest = binding.resolve_dest_storage_in_set("storage-main", self._set())
+        self.assertEqual((dest.ref, dest.type), ("storage-main", "u115"))
+
+    def test_dest_jax_and_outside_and_empty_rejected(self):
+        for dest in ("storage-jax", "storage-other", "", None):
+            with self.assertRaises(binding.StorageBindingError):
+                binding.resolve_dest_storage_in_set(dest, self._set())
+
+    def test_alias_routes_to_same_type_entry(self):
+        resolved = self._set()
+        self.assertEqual(
+            binding.resolve_dest_storage_in_set("u115", resolved).ref,
+            "storage-main",
+        )
+        self.assertEqual(
+            binding.resolve_dest_storage_in_set("115网盘Plus", resolved).ref,
+            "storage-plus",
+        )
+
+    def test_alias_without_same_type_falls_back_primary(self):
+        resolved = binding.resolve_sync_del_storages(
+            "storage-jax", [], "u115", STORAGES
+        )
+        self.assertEqual(
+            binding.resolve_dest_storage_in_set("115网盘Plus", resolved).ref,
+            "storage-jax",
+        )
+
+    def test_alias_same_type_multiple_rejected(self):
+        resolved = binding.resolve_sync_del_storages(
+            "storage-main", ["storage-jax"], "u115", STORAGES
+        )
+        with self.assertRaises(binding.StorageBindingError):
+            binding.resolve_dest_storage_in_set("u115", resolved)
+        # 实例 ID 精确命中仍放行（歧义只针对别名）
+        self.assertEqual(
+            binding.resolve_dest_storage_in_set("storage-jax", resolved).ref,
+            "storage-jax",
+        )
+
+    def test_normalize_storage_ids(self):
+        self.assertEqual(binding.normalize_storage_ids(None), [])
+        self.assertEqual(binding.normalize_storage_ids(" a "), ["a"])
+        self.assertEqual(
+            binding.normalize_storage_ids([" a", "", None, "a", "b"]),
+            ["a", "b"],
+        )
+
+
+@skipUnless(_HAS_PYDANTIC, "无 pydantic 环境跳过配置模型测试")
+class TestAllowlistConfigCompat(TestCase):
+    _load_config_manager = TestConfigCompat._load_config_manager
+
+    def test_old_config_without_allowlist_defaults_empty(self):
+        ConfigManager = self._load_config_manager()
+        config = ConfigManager.model_validate(
+            {"sync_del_storage_id": "storage-main"}
+        )
+        self.assertEqual(config.sync_del_storage_ids, [])
+
+    def test_allowlist_normalized_deduped(self):
+        ConfigManager = self._load_config_manager()
+        config = ConfigManager.model_validate(
+            {"sync_del_storage_ids": [" storage-plus ", "", "storage-plus"]}
+        )
+        self.assertEqual(config.sync_del_storage_ids, ["storage-plus"])
+        dumped = config.model_dump(mode="json")
+        self.assertEqual(dumped["sync_del_storage_ids"], ["storage-plus"])
+
+    def test_allowlist_single_string_wrapped_and_none_empty(self):
+        ConfigManager = self._load_config_manager()
+        self.assertEqual(
+            ConfigManager.model_validate(
+                {"sync_del_storage_ids": "storage-plus"}
+            ).sync_del_storage_ids,
+            ["storage-plus"],
+        )
+        self.assertEqual(
+            ConfigManager.model_validate(
+                {"sync_del_storage_ids": None}
+            ).sync_del_storage_ids,
+            [],
+        )
+
+    def test_allowlist_over_cap_rejected(self):
+        ConfigManager = self._load_config_manager()
+        with self.assertRaises(Exception):
+            ConfigManager.model_validate(
+                {"sync_del_storage_ids": [f"s{i}" for i in range(17)]}
+            )
+
+    def test_frontend_payload_preserves_allowlist(self):
+        ConfigManager = self._load_config_manager()
+        config = ConfigManager.model_validate(
+            {
+                "sync_del_storage_id": "storage-main",
+                "sync_del_storage_ids": ["storage-plus"],
+                "sync_del_storages": [
+                    {"title": "115网盘Plus", "value": "storage-plus",
+                     "type": "115网盘Plus"}
+                ],
+            }
+        )
+        dumped = config.model_dump(mode="json")
+        self.assertEqual(dumped["sync_del_storage_id"], "storage-main")
+        self.assertEqual(dumped["sync_del_storage_ids"], ["storage-plus"])
+        self.assertNotIn("sync_del_storages", dumped)
+
+    def test_old_frontend_payload_without_allowlist_safe_downgrade(self):
+        # 旧前端整表保存不带新字段：白名单为空，退回单绑定 fail-closed
+        ConfigManager = self._load_config_manager()
+        config = ConfigManager.model_validate(
+            {"sync_del_enabled": True, "sync_del_storage_id": "storage-plus"}
+        )
+        self.assertEqual(config.sync_del_storage_id, "storage-plus")
+        self.assertEqual(config.sync_del_storage_ids, [])
+
+
+class TestFrontendAllowlistSelect(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dist = (
+            PLUGIN
+            / "dist/assets/__federation_expose_Config-CROOrvzK.js"
+        ).read_text(encoding="utf-8")
+
+    """前端 dist 白名单多选 patch 的存在性契约"""
+
+    def test_allowlist_select_bound_to_config_field(self):
+        self.assertIn("syncDelAllowStorageOptions", self.dist)
+        self.assertIn('title:"同时放行同账号其他通道"', self.dist)
+        self.assertIn(
+            "modelValue:Ds(c).sync_del_storage_ids||[]", self.dist
+        )
+        self.assertIn(
+            '"onUpdate:modelValue":e=>Ds(c).sync_del_storage_ids=e',
+            self.dist,
+        )
+        self.assertIn('multiple:"",chips:"","closable-chips":""', self.dist)
+
+    def test_allowlist_options_all_115_with_type_labels(self):
+        self.assertIn("c.sync_del_storage_ids", self.dist)
+        self.assertIn(
+            '("u115"===t.type||"115网盘Plus"===t.type'
+            "||a.includes(t.value))",
+            self.dist,
+        )
+        self.assertIn("当前放行存储（列表未返回，请核对）", self.dist)
+        self.assertIn("不要勾选其他账号存储", self.dist)

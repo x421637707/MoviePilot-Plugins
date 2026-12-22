@@ -12,7 +12,7 @@
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional, Tuple
 
 # 同步删除允许的存储提供方类型（与清理器目录清理白名单一致）
 SYNC_DEL_STORAGE_TYPES = frozenset({"u115", "115网盘Plus", "CloudDrive储存"})
@@ -120,6 +120,35 @@ class ResolvedStorage:
     type: str
     name: str
     bound: bool
+
+
+@dataclass(frozen=True)
+class ResolvedStorageSet:
+    """
+    同步删除主绑定 + 白名单放行集合
+
+    :param primary (ResolvedStorage): 主绑定（强制删除/后缀识别/别名兜底/
+        通知默认存储；未绑定时为 storage_module 类型别名旧行为）
+    :param allowed (Tuple[ResolvedStorage, ...]): 放行集合，含主绑定在内；
+        整理记录 dest 实例 ID 在集合内才放行，执行走 dest 自己的通道
+    """
+
+    primary: ResolvedStorage
+    allowed: Tuple[ResolvedStorage, ...]
+
+    @property
+    def bound(self) -> bool:
+        """是否绑定了具体命名存储实例（旧行为未绑定为 False）"""
+        return self.primary.bound
+
+    @property
+    def names(self) -> str:
+        """放行集合显示名（日志/通知用，去重保序）"""
+        seen: List[str] = []
+        for item in self.allowed:
+            if item.name not in seen:
+                seen.append(item.name)
+        return "、".join(seen)
 
 
 @dataclass(frozen=True)
@@ -233,6 +262,116 @@ def resolve_dest_storage(
     raise StorageBindingError(
         f"整理记录目标存储 {dest or '空'} 与绑定存储 {resolved.name}"
         f"（{_mask_id(resolved.ref)}）不一致，疑似跨账号，拒绝删除该条"
+    )
+
+
+def normalize_storage_ids(values: Any) -> List[str]:
+    """
+    归一白名单存储 ID 列表：strip、去空、去重保序
+
+    :param values: 配置值（None/单个字符串/列表均可）
+    :return List[str]: 归一后的实例 ID 列表
+    """
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    result: List[str] = []
+    for value in values or []:
+        text = str(value).strip() if value is not None else ""
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def resolve_sync_del_storages(
+    primary_id: Optional[str],
+    allowed_ids: Any,
+    storage_module: str,
+    storages: Optional[Iterable[Any]] = None,
+) -> ResolvedStorageSet:
+    """
+    解析主绑定 + 白名单放行集合，任一失效整体 fail-closed
+
+    同一账号双通道（u115 与 115网盘Plus）整理记录 dest 实例不同，
+    单绑定必然拒绝另一类记录；白名单由用户显式勾选同账号其他通道，
+    主绑定自动并入集合。旧配置只有单绑定时集合=[主绑定]，行为不变。
+    主绑定为空但白名单非空时以白名单首个为主绑定（用户已显式声明
+    放行集合，不再走按类型取首个的旧行为）。
+
+    :param primary_id (str): 主绑定命名存储实例 ID，空表示旧行为
+    :param allowed_ids: 白名单实例 ID 列表（额外放行通道）
+    :param storage_module (str): 插件存储模块类型枚举，仅旧行为用
+    :param storages (Iterable): 宿主命名存储列表，绑定时必填
+    :return ResolvedStorageSet: 主绑定与放行集合
+    """
+    primary_bound = str(primary_id).strip() if primary_id else ""
+    extra_ids = [
+        item
+        for item in normalize_storage_ids(allowed_ids)
+        if item != primary_bound
+    ]
+    if not primary_bound and not extra_ids:
+        legacy = resolve_sync_del_storage(None, storage_module, storages)
+        return ResolvedStorageSet(primary=legacy, allowed=(legacy,))
+    if not primary_bound:
+        primary_bound, extra_ids = extra_ids[0], extra_ids[1:]
+    storage_list = list(storages) if storages is not None else None
+    primary = resolve_sync_del_storage(
+        primary_bound, storage_module, storage_list
+    )
+    allowed: List[ResolvedStorage] = [primary]
+    for extra_id in extra_ids:
+        # 白名单任一 ID 枚举不到/类型不在白名单：resolve 抛错，
+        # 整体拒绝不部分放行（与主绑定失效语义一致）
+        allowed.append(
+            resolve_sync_del_storage(extra_id, storage_module, storage_list)
+        )
+    return ResolvedStorageSet(primary=primary, allowed=tuple(allowed))
+
+
+def resolve_dest_storage_in_set(
+    dest_storage: Optional[str], resolved_set: ResolvedStorageSet
+) -> ResolvedStorage:
+    """
+    判定整理记录 dest_storage 并给出实际执行通道
+
+    - 未绑定（旧行为）：原样透传 dest，类型/名称同 dest，与旧逻辑一致
+    - dest 实例 ID 在白名单内：放行，执行走该 dest 实例自己的通道
+    - dest 类型别名：优先归白名单内同类型条目；无同类型归主绑定；
+      同类型多条目有歧义，拒绝（防别名指向错误账号）
+    - dest 白名单外实例 ID（含其他账号）或为空：拒绝，文案不变
+
+    :param dest_storage (str): 整理记录中的目标存储引用
+    :param resolved_set (ResolvedStorageSet): 主绑定与放行集合
+    :return ResolvedStorage: 实际执行删除的存储
+    """
+    primary = resolved_set.primary
+    if not primary.bound:
+        dest = str(dest_storage).strip() if dest_storage else dest_storage
+        return ResolvedStorage(
+            ref=dest, type=dest, name=dest, bound=False
+        )
+    dest = str(dest_storage).strip() if dest_storage else ""
+    for item in resolved_set.allowed:
+        if dest == item.ref:
+            return item
+    if dest in SYNC_DEL_STORAGE_TYPES:
+        same_type = [
+            item for item in resolved_set.allowed if item.type == dest
+        ]
+        if len(same_type) == 1:
+            return same_type[0]
+        if len(same_type) > 1:
+            raise StorageBindingError(
+                f"整理记录目标存储别名 {dest} 在放行集合中有 "
+                f"{len(same_type)} 个同类型存储，无法确定账号，拒绝删除该条"
+            )
+        # 无同类型条目：别名不标识账号，归主绑定（兼容旧归一行为）
+        return primary
+    raise StorageBindingError(
+        f"整理记录目标存储 {dest or '空'} 与绑定存储 {resolved_set.names}"
+        f"（{_mask_id(primary.ref)}）不一致，疑似跨账号，拒绝删除该条"
     )
 
 

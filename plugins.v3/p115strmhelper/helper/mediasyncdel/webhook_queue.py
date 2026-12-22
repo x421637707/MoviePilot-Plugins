@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 
 from app.sdk.logging import logger
 from app.schemas.mediaserver import WebhookEventInfo
@@ -18,8 +18,10 @@ class SyncDelWebhookTask:
     :param del_source (bool): 是否删除源文件
     :param p115_library_path (str): 115 媒体库路径映射
     :param p115_force_delete_files (bool): 是否强制删除无 TMDB 的文件
-    :param sync_del_storage_id (str): 同步删除绑定的命名存储实例 ID（入队时快照，
+    :param sync_del_storage_id (str): 同步删除主绑定的命名存储实例 ID（入队时快照，
         防排队期间改配置串账号；空=旧行为按类型取首个配置）
+    :param sync_del_storage_ids (list): 同步删除白名单放行实例 ID 列表（入队时
+        快照，须与主绑定一并快照，防排队期间改配置串账号）
     """
 
     event_data: WebhookEventInfo
@@ -29,6 +31,7 @@ class SyncDelWebhookTask:
     p115_library_path: Optional[str]
     p115_force_delete_files: bool
     sync_del_storage_id: Optional[str] = None
+    sync_del_storage_ids: Optional[List[str]] = None
 
 
 class SyncDelWebhookQueue(WorkerQueue):
@@ -71,6 +74,9 @@ class SyncDelWebhookQueue(WorkerQueue):
                     p115_force_delete_files=task.p115_force_delete_files,
                     sync_del_storage_id=getattr(
                         task, "sync_del_storage_id", None
+                    ),
+                    sync_del_storage_ids=list(
+                        getattr(task, "sync_del_storage_ids", None) or []
                     ),
                 )
             except Exception as e:
