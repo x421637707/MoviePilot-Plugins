@@ -609,6 +609,20 @@ class MediaServerNotifyCore:
                 return
             if not self._service_allowed(info):
                 return
+            if action == "library_deleted" and self._is_folder_item(info):
+                # Emby 深度删除先移除 Movie/Series 条目发 library.deleted，
+                # 目录非空（如残留 poster.jpg）时 Folder 条目未随清，全库
+                # 校验再移除残留 Folder 又发一条同名 library.deleted，
+                # 渲染成第二次「已删除」。Folder 是目录容器不是媒体条目，
+                # 其删除事件直接丢弃；放在建 context/去重/诊断/聚合之前，
+                # 不占去重键、不记诊断日志。仅限删除事件，入库不变。
+                try:
+                    self._log_debug(
+                        "已过滤 Folder 条目删除事件（目录残留清理，不发通知）"
+                    )
+                except Exception:
+                    pass
+                return
             context = self._base_context(info, action)
             context["_generation"] = generation
             if action not in {"auth_success", "auth_failed", "test"}:
@@ -631,6 +645,16 @@ class MediaServerNotifyCore:
             self._log_error(f"处理 Webhook 失败：{error}")
         finally:
             self._finish_operation()
+
+    @classmethod
+    def _is_folder_item(cls, info: Any) -> bool:
+        """原始 payload 的 Item（Plex 为 Metadata）类型是否为 Folder。
+
+        类型缺失或非字符串时返回 False，事件按原流程处理，不凭标题
+        猜测过滤。大小写不敏感，兼容各服务器的 Type 写法。
+        """
+        item_type = cls._raw_item(info).get("Type")
+        return isinstance(item_type, str) and item_type.strip().lower() == "folder"
 
     @classmethod
     def _diagnostic_worth_logging(cls, info: Any) -> bool:

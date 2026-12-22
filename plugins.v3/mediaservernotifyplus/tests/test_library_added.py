@@ -549,6 +549,97 @@ class DiagnosticLogTest(unittest.TestCase):
         self.assertEqual(captured, ["诊断"])
 
 
+class FolderDeletedFilterTest(unittest.TestCase):
+    """v3.1.15：Folder 条目删除事件过滤。
+
+    背景：深度删除先移除 Movie 条目发 library.deleted，目录非空时
+    Folder 条目残留，全库校验再移除 Folder 又发同名事件，插件渲染
+    成第二次「已删除」。Folder 是目录容器，其删除事件应丢弃；
+    其它类型与入库事件行为不变。
+    """
+
+    def folder_deleted_raw(self, item_type="Folder", item_id="folder-1"):
+        return {
+            "Title": "已删除了 Z4Pro 中的 某电影",
+            "Description": "某电影简介。",
+            "Event": "library.deleted",
+            "Item": {"Id": item_id, "Name": "某电影", "Type": item_type},
+        }
+
+    def test_folder_deleted_not_sent_no_diagnostic(self):
+        plugin = StubPlugin()
+        debugs = []
+        plugin._log_debug = debugs.append
+        plugin.fire(self.folder_deleted_raw(), "library.deleted",
+                    item_type="MOV")
+        self.assertEqual(plugin.sent, [])
+        # 不记诊断日志（info 级），只留一条 debug 痕迹。
+        self.assertEqual(plugin.infos, [])
+        self.assertEqual(len(debugs), 1)
+        self.assertIn("Folder", debugs[0])
+
+    def test_folder_deleted_does_not_occupy_dedupe(self):
+        # 被过滤事件不占去重键：同 Id 的 Movie 删除紧随其后照常发送。
+        plugin = StubPlugin()
+        plugin.fire(self.folder_deleted_raw(item_id="same-1"),
+                    "library.deleted", item_type="MOV")
+        plugin.fire(self.folder_deleted_raw(item_type="Movie",
+                                            item_id="same-1"),
+                    "library.deleted", item_type="MOV")
+        self.assertEqual(len(plugin.sent), 1)
+        self.assertIn("🗑️ 已删除", plugin.sent[0]["title"])
+
+    def test_movie_deleted_still_sent(self):
+        plugin = StubPlugin()
+        plugin.fire(self.folder_deleted_raw(item_type="Movie"),
+                    "library.deleted", item_type="MOV")
+        self.assertEqual(len(plugin.sent), 1)
+        self.assertIn("🗑️ 已删除", plugin.sent[0]["title"])
+
+    def test_series_deleted_still_sent(self):
+        plugin = StubPlugin()
+        plugin.fire(series_added_raw(
+            "一名男子被判入狱后策划越狱的故事简介。",
+            "已删除了 Z4Pro 中的 越狱", name="越狱"),
+            "library.deleted")
+        self.assertEqual(len(plugin.sent), 1)
+        self.assertIn("已删除整剧", plugin.sent[0]["title"])
+
+    def test_season_episode_deleted_still_sent(self):
+        for item_type in ("Season", "Episode"):
+            with self.subTest(item_type=item_type):
+                plugin = StubPlugin()
+                plugin.fire(self.folder_deleted_raw(item_type=item_type),
+                            "library.deleted")
+                self.assertEqual(len(plugin.sent), 1)
+
+    def test_missing_type_deleted_still_sent(self):
+        # 类型缺失不凭标题猜测过滤，按原流程发送。
+        plugin = StubPlugin()
+        raw = self.folder_deleted_raw()
+        del raw["Item"]["Type"]
+        plugin.fire(raw, "library.deleted", item_type="")
+        self.assertEqual(len(plugin.sent), 1)
+
+    def test_folder_added_unchanged(self):
+        # 本次只过滤删除事件；Folder 入库保持原行为（照常发送）。
+        plugin = StubPlugin()
+        raw = self.folder_deleted_raw()
+        raw["Event"] = "library.new"
+        plugin.fire(raw, "library.new", item_type="MOV")
+        self.assertEqual(len(plugin.sent), 1)
+
+    def test_folder_type_variants_filtered(self):
+        # 大小写不敏感；Plex 形状（Metadata 代替 Item）同样过滤。
+        plugin = StubPlugin()
+        plugin.fire(self.folder_deleted_raw(item_type="folder"),
+                    "library.deleted", item_type="MOV")
+        raw = self.folder_deleted_raw()
+        raw["Metadata"] = raw.pop("Item")
+        plugin.fire(raw, "library.deleted", item_type="MOV")
+        self.assertEqual(plugin.sent, [])
+
+
 class RouteStubPlugin(StubPlugin):
     """模拟宿主 MessageType：场景值即中文名，解析为同名字符串。"""
 
