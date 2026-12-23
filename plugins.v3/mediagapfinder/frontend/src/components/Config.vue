@@ -268,15 +268,22 @@ onMounted(loadOptions)
 
 <style scoped>
 /* 设置页整体：宽屏用满宽度规整网格，与列表页同风格
-   （18px 圆角、主题变量深浅色、tonal 区块），不再全堆左侧。 */
-.mgf-config { width: 100%; max-width: 100%; min-width: 0; text-align: left; }
+   （18px 圆角、主题变量深浅色、tonal 区块），不再全堆左侧。
+   注意：宿主控件覆盖必须用属性选择器 [class~="v-..."] 写，
+   不能写 .v-... 类选择器——构建的 vuetify-filter 会删掉一切
+   含 ".v-" 的规则，v1.2.6/1.2.7 的开关/输入框覆盖就是这样
+   没进 dist，手机端标签被宿主布局挤成一字一行。 */
+.mgf-config {
+  width: 100%; max-width: 100%; min-width: 0; text-align: left;
+  container-type: inline-size;
+}
 .mgf-config *, .mgf-config *::before, .mgf-config *::after { box-sizing: border-box; }
 .mgf-config-card { border-radius: 18px; }
 .mgf-config-title { padding: 16px 20px 8px; font-weight: 800; }
 .mgf-config-body { padding: 12px 20px 20px; }
 .mgf-config-actions { padding: 4px 20px 16px; }
 .mgf-section { border-radius: 18px; margin-bottom: 16px; }
-.mgf-section :deep(.v-card-text) { padding: 18px 20px; }
+.mgf-section :deep([class~="v-card-text"]) { padding: 18px 20px; }
 .mgf-section-title {
   font-size: 16px; font-weight: 800; line-height: 1.3; margin-bottom: 14px;
   text-align: left;
@@ -292,22 +299,43 @@ onMounted(loadOptions)
 }
 .mgf-section-note { margin-top: 10px; }
 
-/* 开关组等分列：宽屏铺满整行，标签不折行 */
+/* 开关行：标签横排靠左、开关靠右，标签不许被挤成竖排。
+   宿主会改 selection-control 方向/收缩，全部显式钉死。 */
 .mgf-switch-grid { display: grid; gap: 8px 20px; align-items: center; }
 .mgf-switch-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mgf-switch-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.mgf-config :deep(.v-switch .v-label) {
-  white-space: nowrap; font-size: 14px; opacity: 1;
+.mgf-config :deep([class~="v-switch"]) { width: 100%; min-width: 0; }
+.mgf-config :deep([class~="v-selection-control"]) {
+  display: flex !important; flex-direction: row-reverse !important;
+  align-items: center; justify-content: space-between;
+  width: 100%; min-height: 44px;
 }
-.mgf-config :deep(.v-switch) { min-width: 0; }
+.mgf-config :deep([class~="v-selection-control__wrapper"]) { flex: none; }
+.mgf-config :deep([class~="v-switch"] [class~="v-label"]) {
+  flex: 1 1 auto; min-width: 0; width: auto;
+  white-space: normal; word-break: keep-all; overflow-wrap: normal;
+  font-size: 14px; line-height: 1.35; opacity: 1; text-align: left;
+  padding-inline-end: 12px;
+}
 
-/* 输入框等宽列 + 说明对齐 */
+/* 输入框等宽列 + 说明对齐；标签/提示不许竖排 */
 .mgf-field-grid { display: grid; gap: 14px 20px; margin-top: 16px; align-items: start; }
 .mgf-cron-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
 .mgf-limit-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mgf-numeric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mgf-download-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); margin-top: 0; }
-.mgf-field-grid :deep(.v-text-field) { width: 100%; min-width: 0; }
+.mgf-field-grid :deep([class~="v-text-field"]) { width: 100%; min-width: 0; }
+.mgf-config :deep([class~="v-input__control"]),
+.mgf-config :deep([class~="v-field"]) { width: 100%; min-width: 0; }
+.mgf-config :deep([class~="v-text-field"] [class~="v-label"]) {
+  white-space: nowrap; word-break: keep-all; max-width: 100%;
+}
+.mgf-config :deep([class~="v-field__input"]) { text-align: left; min-width: 0; }
+.mgf-config :deep([class~="v-messages"]) { width: 100%; min-width: 0; }
+.mgf-config :deep([class~="v-messages__message"]) {
+  white-space: normal; word-break: normal; overflow-wrap: break-word;
+  line-height: 1.5; text-align: left;
+}
 .mgf-switch-field { min-width: 0; padding-top: 2px; }
 .mgf-switch-field .mgf-field-hint { margin-top: 2px; }
 .mgf-field-note {
@@ -315,13 +343,16 @@ onMounted(loadOptions)
   color: rgba(var(--v-theme-on-surface), 0.62);
 }
 
-/* 三选一分段控件铺满容器、三等分 */
+/* 三选一分段控件铺满容器、三等分；高度不许被宿主压扁重叠 */
 .mgf-mode-toggle {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-  width: 100%; height: auto;
+  display: flex; flex-direction: row; width: 100%;
+  height: auto !important; min-height: 40px;
 }
-.mgf-mode-toggle :deep(.v-btn) {
-  width: 100%; min-width: 0; height: 38px; white-space: nowrap;
+.mgf-mode-toggle :deep([class~="v-btn"]) {
+  flex: 1 1 0; width: auto; min-width: 0;
+  height: auto !important; min-height: 40px;
+  white-space: normal; word-break: keep-all; line-height: 1.3;
+  padding-block: 8px;
 }
 .mgf-mode-desc {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -359,19 +390,42 @@ onMounted(loadOptions)
   .mgf-field-note { grid-column: 1 / -1; padding-top: 0; }
   .mgf-mode-desc { grid-template-columns: minmax(0, 1fr); }
 }
-/* 手机：单/双列不溢出，标签整齐不挤压 */
+@container (max-width: 960px) {
+  .mgf-switch-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-field-note { grid-column: 1 / -1; padding-top: 0; }
+  .mgf-mode-desc { grid-template-columns: minmax(0, 1fr); }
+}
+/* 手机/窄容器：全部单列，标签横排、开关靠右、输入满宽、
+   三选一纵向三行不重叠 */
 @media (max-width: 640px) {
   .mgf-config-title { padding: 14px 14px 6px; }
   .mgf-config-body { padding: 10px 12px 16px; }
   .mgf-config-actions { padding: 4px 12px 14px; }
-  .mgf-section :deep(.v-card-text) { padding: 14px; }
-  .mgf-switch-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mgf-switch-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mgf-cron-grid, .mgf-download-grid { grid-template-columns: minmax(0, 1fr); }
-  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mgf-mode-toggle { grid-template-columns: minmax(0, 1fr); }
-  .mgf-mode-toggle :deep(.v-btn) { justify-content: flex-start; padding-inline: 14px; }
-  .mgf-config :deep(.v-switch .v-label) { font-size: 12.5px; }
-  .mgf-switch-grid { gap: 6px 12px; }
+  .mgf-section :deep([class~="v-card-text"]) { padding: 14px; }
+  .mgf-switch-grid-3, .mgf-switch-grid-4 { grid-template-columns: minmax(0, 1fr); }
+  .mgf-switch-grid { gap: 2px; }
+  .mgf-cron-grid, .mgf-download-grid,
+  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: minmax(0, 1fr); }
+  .mgf-field-grid { gap: 12px; }
+  .mgf-mode-toggle { flex-direction: column; }
+  .mgf-mode-toggle :deep([class~="v-btn"]) {
+    flex: none; width: 100%; justify-content: flex-start; padding-inline: 14px;
+  }
+}
+@container (max-width: 640px) {
+  .mgf-config-title { padding: 14px 14px 6px; }
+  .mgf-config-body { padding: 10px 12px 16px; }
+  .mgf-config-actions { padding: 4px 12px 14px; }
+  .mgf-section :deep([class~="v-card-text"]) { padding: 14px; }
+  .mgf-switch-grid-3, .mgf-switch-grid-4 { grid-template-columns: minmax(0, 1fr); }
+  .mgf-switch-grid { gap: 2px; }
+  .mgf-cron-grid, .mgf-download-grid,
+  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: minmax(0, 1fr); }
+  .mgf-field-grid { gap: 12px; }
+  .mgf-mode-toggle { flex-direction: column; }
+  .mgf-mode-toggle :deep([class~="v-btn"]) {
+    flex: none; width: 100%; justify-content: flex-start; padding-inline: 14px;
+  }
 }
 </style>

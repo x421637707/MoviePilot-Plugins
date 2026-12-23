@@ -176,7 +176,7 @@ class MediaGapFinder(_PluginBase):
     plugin_name = "查漏补缺"
     plugin_desc = "对比媒体库与 TMDB 资料找剧集缺季缺集、电影合集缺片，融合媒体库缺集扫描的断层口径与卡片 UI：检查范围三选一（全部/仅库中已有季/仅订阅中的季）、一剧一卡、永久忽略（含合集/屏蔽全剧/完结免检）、批量订阅上限护栏与订阅记录撤销，联动 MoviePilot 搜索下载与订阅补齐。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.7"
+    plugin_version = "1.2.8"
     plugin_label = "媒体库,Emby,检查,订阅"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
