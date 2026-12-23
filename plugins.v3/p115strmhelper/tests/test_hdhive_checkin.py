@@ -135,7 +135,7 @@ class TestRE0CheckinFlow(TestCase):
         page = MagicMock()
         with (
             patch.object(checkin, "_dismiss_home_dialogs"),
-            patch.object(checkin, "monotonic", side_effect=[0, 61]),
+            patch.object(checkin, "monotonic", side_effect=[0, 0, 61]),
         ):
             ok, detail = checkin.run_checkin(page, False, MagicMock())
         self.assertFalse(ok)
@@ -160,6 +160,43 @@ class TestRE0CheckinFlow(TestCase):
         self.assertEqual(
             page.evaluate.call_args.args[0], checkin.STOP_RESULT_OBSERVER_JS
         )
+
+    def test_late_announcement_dialog_is_dismissed_and_menu_retried(self) -> None:
+        """
+        公告在关弹窗检查后才出现并挡住菜单时，重新关弹窗再点菜单
+        """
+        page = MagicMock()
+        page.evaluate.side_effect = [
+            None,
+            [{"text": "签到成功，获得 8 积分", "status": "success"}],
+            None,
+        ]
+        page.locator.return_value.first.click.side_effect = [
+            checkin.PlaywrightTimeoutError("modal backdrop intercepts"),
+            None,
+            None,
+        ]
+        with patch.object(checkin, "_dismiss_home_dialogs") as dismiss:
+            ok, detail = checkin.run_checkin(page, True, MagicMock())
+        self.assertTrue(ok)
+        self.assertIn("签到成功", detail)
+        self.assertEqual(dismiss.call_count, 2)
+        self.assertEqual(page.locator.return_value.first.click.call_count, 3)
+
+    def test_menu_click_timeout_eventually_raises(self) -> None:
+        """
+        菜单持续点不动时在时限后抛出超时，不无限重试
+        """
+        page = MagicMock()
+        page.locator.return_value.first.click.side_effect = (
+            checkin.PlaywrightTimeoutError("still blocked")
+        )
+        with (
+            patch.object(checkin, "_dismiss_home_dialogs"),
+            patch.object(checkin, "monotonic", side_effect=[0, 31]),
+        ):
+            with self.assertRaises(checkin.PlaywrightTimeoutError):
+                checkin.run_checkin(page, False, MagicMock())
 
     def test_dismisses_onboarding_after_announcement(self) -> None:
         """

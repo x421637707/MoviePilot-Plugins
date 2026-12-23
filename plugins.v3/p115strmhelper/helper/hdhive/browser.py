@@ -318,7 +318,10 @@ def _dismiss_home_dialogs(page: Any, debug: Any) -> None:
     while True:
         if is_restore_page_url(getattr(page, "url", "")):
             raise RuntimeError(RESTORE_PAGE_MESSAGE)
-        visible_dialogs = page.locator('[role="dialog"]:visible')
+        # 遮罩先于 dialog 本体可见时也要等它消失，否则会误判无弹窗
+        visible_dialogs = page.locator(
+            '[role="dialog"]:visible, [data-slot="modal-backdrop"]:visible'
+        )
         if not visible_dialogs.count():
             return
         if monotonic() >= deadline:
@@ -367,8 +370,18 @@ def run_checkin(page: Any, gamble: bool, debug: Any) -> Tuple[bool, str]:
     :return Tuple: 签到是否完成及结果说明
     """
     label = "赌狗签到" if gamble else "每日签到"
-    _dismiss_home_dialogs(page, debug)
-    page.locator(USER_MENU_SELECTOR).first.click(timeout=10000)
+    # 公告弹窗可能在关弹窗检查之后才渲染，挡住用户菜单点击；
+    # 点击超时后重新检查并关闭弹窗再点，而不是整轮签到直接失败
+    menu_deadline = monotonic() + 30
+    while True:
+        _dismiss_home_dialogs(page, debug)
+        try:
+            page.locator(USER_MENU_SELECTOR).first.click(timeout=5000)
+            break
+        except PlaywrightTimeoutError:
+            if monotonic() >= menu_deadline:
+                raise
+            debug.log("用户菜单点击超时，重新检查首页弹窗后重试")
     button = page.locator(CHECKIN_BUTTON_SELECTORS[gamble]).first
     button.wait_for(state="visible", timeout=10000)
     try:

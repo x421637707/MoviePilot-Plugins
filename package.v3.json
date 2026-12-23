@@ -86,7 +86,7 @@
     "name": "115网盘STRM助手（X魔改版）",
     "description": "115网盘STRM生成一条龙服务",
     "labels": "云盘",
-    "version": "3.1.13",
+    "version": "3.1.14",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "x421637707",
     "release": true,
@@ -94,6 +94,7 @@
     "v3t": false,
     "level": 1,
     "history": {
+      "v3.1.14": "修复 RE0 签到被新公告弹窗拦截：公告 modal 晚于关弹窗检查渲染时，菜单点击被 modal-backdrop 遮罩挡满超时整轮失败；现菜单点击超时后重新检查并关闭弹窗再点（30 秒时限），关弹窗判定同时认遮罩可见。调度、重试与签到策略不变。",
       "v3.1.13": "RE0 浏览器签到小改：登录/首页落到账号恢复页 /restore 时明确报错（提示浏览器登录走完账号恢复）且不再重试，不再误报点击超时；修复偏好网盘选择正则把 Python 内联标志 (?i) 传给 JS 无效的问题，改用 IGNORECASE flags。调度与重试策略其余不变。",
       "v3.1.8": "同步删除设置区新增「绑定存储」下拉：选项来自宿主命名存储（get_config 注入 sync_del_storages，仅 id/name/type），按当前 storage_module 类型过滤，绑定 sync_del_storage_id 并随整表保存；含「不绑定（按存储类型取首个，多账号勿用）」空选项与可清除，绑定失效拒绝删除不回落。前端 dist 最小 patch（无源码），后端字段与解析逻辑不变。",
       "v3.1.7": "全量扫描缺失目录加固：115 祖先链缺目录节点时不再整批中止——记录缺失目录 ID 并以占位节点重启迭代，跳过该目录下文件（计数并汇总 ID）继续扫描其余部分；扫描标记未完成、通知如实报部分跳过、继续禁止失效清理与幽灵记录清理，媒体信息下载照常执行。去掉旧版清缓存整批重试（同一缺失节点必然再失败、只重复覆盖）。缺失目录超 32 个判定目录树大面积损坏停止。",
