@@ -1,142 +1,146 @@
 <template>
   <div class="mgf-config">
-    <v-card variant="flat">
-      <v-card-title class="d-flex align-center">
+    <v-card variant="flat" class="mgf-config-card">
+      <v-card-title class="d-flex align-center mgf-config-title">
         查漏补缺配置
         <v-spacer />
+        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-view-list-outline"
+          @click="emit('switch')">返回列表页</v-btn>
         <v-btn icon variant="text" @click="emit('close')"><v-icon>mdi-close</v-icon></v-btn>
       </v-card-title>
-      <v-card-text>
+      <v-card-text class="mgf-config-body">
         <v-alert v-if="error" type="error" variant="tonal" class="mb-4">{{ error }}</v-alert>
 
-        <v-card variant="tonal" class="mb-4">
+        <v-card variant="tonal" class="mgf-section">
           <v-card-text>
-            <div class="text-subtitle-1 font-weight-bold mb-3">基本设置</div>
-            <v-row dense>
-              <v-col cols="6" md="3">
-                <v-switch v-model="config.enabled" label="启用插件" color="primary" inset hide-details />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-switch v-model="config.notify" label="扫描通知" color="primary" inset hide-details />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-switch v-model="config.onlyonce" label="保存后立即扫描" color="primary" inset hide-details />
-              </v-col>
-            </v-row>
-            <v-row dense class="mt-2">
-              <v-col cols="12" md="6">
-                <v-text-field v-model="config.scan_cron" label="定时扫描" variant="outlined" density="compact"
-                  placeholder="0 3 * * *" hint="标准五段 cron，留空不定时" persistent-hint />
-              </v-col>
-              <v-col cols="6" md="3">
+            <div class="mgf-section-title">基本设置</div>
+            <div class="mgf-switch-grid mgf-switch-grid-3">
+              <v-switch v-model="config.enabled" label="启用插件" color="primary" inset hide-details />
+              <v-switch v-model="config.notify" label="扫描通知" color="primary" inset hide-details />
+              <v-switch v-model="config.onlyonce" label="保存后立即扫描" color="primary" inset hide-details />
+            </div>
+            <div class="mgf-field-grid mgf-cron-grid">
+              <v-text-field v-model="config.scan_cron" label="定时扫描" variant="outlined" density="compact"
+                placeholder="0 3 * * *" hint="标准五段 cron，留空不定时" persistent-hint />
+              <div class="mgf-switch-field">
                 <v-switch v-model="config.auto_subscribe" label="定时自动订阅" color="primary" inset
                   hide-details :disabled="!config.scan_cron" />
-                <div class="text-caption text-medium-emphasis">定时扫描后自动给缺失季建 MP 订阅（从首个缺集起订，已有订阅跳过）</div>
-              </v-col>
-            </v-row>
-            <v-row dense class="mt-2">
-              <v-col cols="6" md="3">
-                <v-text-field v-model.number="config.batch_subscribe_limit" label="批量订阅单次上限"
-                  type="number" min="1" max="200" variant="outlined" density="compact"
-                  hint="一次最多新建几个订阅，超出留待下次" persistent-hint />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-text-field v-model.number="config.auto_subscribe_limit" label="自动订阅单轮上限"
-                  type="number" min="1" max="200" variant="outlined" density="compact"
-                  hint="定时自动订阅一轮最多新建几个" persistent-hint />
-              </v-col>
-              <v-col cols="12" md="6">
-                <div class="text-caption text-medium-emphasis">
-                  护栏：批量/自动订阅都先算总量、按上限截断，已有订阅跳过不重置，
-                  逐项结果在列表页回执；本插件新建的订阅可在「订阅记录」里撤销。</div>
-              </v-col>
-            </v-row>
-          </v-card-text>
-        </v-card>
-
-        <v-card variant="tonal" class="mb-4">
-          <v-card-text>
-            <div class="text-subtitle-1 font-weight-bold mb-3">检查范围</div>
-            <v-row dense>
-              <v-col cols="6" md="3">
-                <v-switch v-model="config.check_tv" label="剧集缺季/缺集" color="primary" inset hide-details />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-switch v-model="config.check_collection" label="电影合集缺片" color="primary" inset hide-details />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-switch v-model="config.only_subscribed" label="只查订阅中的季" color="primary" inset hide-details />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-switch v-model="config.include_specials" label="包含特别篇（第0季）" color="primary" inset hide-details />
-              </v-col>
-            </v-row>
-            <div class="text-caption text-medium-emphasis mt-1">
-              剧集与合集至少保留一种；只查订阅中的季时按 MP 订阅的起始集起查，读不到订阅扫描直接失败。
+                <div class="mgf-field-hint">
+                  定时扫描后自动给缺失季建订阅（从首个缺集起订，已有订阅跳过）</div>
+              </div>
             </div>
-            <v-row dense class="mt-3">
-              <v-col cols="6" md="3">
-                <v-text-field v-model.number="config.concurrency" label="并发数" type="number" min="1" max="16"
-                  variant="outlined" density="compact" hint="网络不稳定时调低" persistent-hint />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-text-field v-model.number="config.air_buffer_days" label="播出缓冲天数" type="number" min="0"
-                  variant="outlined" density="compact" hint="播出后隔几天才算缺失" persistent-hint />
-              </v-col>
-              <v-col cols="6" md="3">
-                <v-text-field v-model.number="config.max_candidates" label="候选显示数量" type="number" min="1" max="50"
-                  variant="outlined" density="compact" />
-              </v-col>
-            </v-row>
+            <div class="mgf-field-grid mgf-limit-grid">
+              <v-text-field v-model.number="config.batch_subscribe_limit" label="批量订阅单次上限"
+                type="number" min="1" max="200" variant="outlined" density="compact"
+                hint="一次最多新建几个订阅，超出留待下次" persistent-hint />
+              <v-text-field v-model.number="config.auto_subscribe_limit" label="自动订阅单轮上限"
+                type="number" min="1" max="200" variant="outlined" density="compact"
+                hint="定时自动订阅一轮最多新建几个" persistent-hint />
+              <div class="mgf-field-note">
+                护栏：批量/自动订阅都先算总量、按上限截断，已有订阅跳过不重置，
+                逐项结果在列表页回执；本插件新建的订阅可在「订阅记录」里撤销。</div>
+            </div>
           </v-card-text>
         </v-card>
 
-        <v-card variant="tonal" class="mb-4">
+        <v-card variant="tonal" class="mgf-section">
           <v-card-text>
-            <div class="text-subtitle-1 font-weight-bold mb-1">扫描媒体库</div>
-            <div class="text-caption text-medium-emphasis mb-3">不勾选表示扫描全部电影与电视剧库</div>
+            <div class="mgf-section-title">检查范围</div>
+            <div class="mgf-switch-grid mgf-switch-grid-4">
+              <v-switch v-model="config.check_tv" label="剧集缺季/缺集" color="primary" inset hide-details />
+              <v-switch v-model="config.check_collection" label="电影合集缺片" color="primary" inset hide-details />
+              <v-switch v-model="config.include_specials" label="包含特别篇（第0季）" color="primary" inset hide-details />
+              <v-switch v-model="config.completed_exempt_enabled" label="完结剧自动免检" color="primary" inset hide-details />
+            </div>
+            <div class="mgf-field-hint mgf-section-note">
+              剧集与合集至少保留一种。完结自动免检：已完结且仍有缺集的剧自动整剧忽略、不再提示
+              （可在列表页「忽略规则」删除恢复，删除后不再自动免检）；默认关。
+            </div>
+            <div class="mgf-sub-title">剧集检查范围（三选一）</div>
+            <v-btn-toggle v-model="config.tv_check_mode" mandatory density="compact"
+              variant="outlined" class="mgf-mode-toggle">
+              <v-btn value="all" size="small">全部缺失（含整季）</v-btn>
+              <v-btn value="existing" size="small">仅库中已有季</v-btn>
+              <v-btn value="subscribed" size="small">仅订阅中的季</v-btn>
+            </v-btn-toggle>
+            <div class="mgf-mode-desc">
+              <div><b>全部缺失</b>：整季全缺和已有季的缺集都报。</div>
+              <div><b>仅库中已有季</b>：只查库里至少已有一集的季内部断层，整季全缺不报（缺集扫描口径）。</div>
+              <div><b>仅订阅中的季</b>：只查 MP 正在订阅的季、从订阅起始集起查，读不到订阅扫描直接失败。</div>
+            </div>
+            <div class="mgf-field-hint">合集缺片不受此选项影响。</div>
+            <div class="mgf-field-grid mgf-numeric-grid">
+              <v-text-field v-model.number="config.concurrency" label="并发数" type="number" min="1" max="16"
+                variant="outlined" density="compact" hint="网络不稳定时调低" persistent-hint />
+              <v-text-field v-model.number="config.air_buffer_days" label="播出缓冲天数" type="number" min="0"
+                variant="outlined" density="compact" hint="播出后隔几天才算缺失" persistent-hint />
+              <v-text-field v-model.number="config.max_candidates" label="候选显示数量" type="number" min="1" max="50"
+                variant="outlined" density="compact" hint="候选列表最多显示几条" persistent-hint />
+            </div>
+          </v-card-text>
+        </v-card>
+
+        <v-card variant="tonal" class="mgf-section">
+          <v-card-text>
+            <div class="d-flex align-center flex-wrap ga-2 mb-1">
+              <div class="mgf-section-title mgf-section-title-inline">扫描媒体库</div>
+              <v-chip size="x-small" variant="tonal">
+                已选 {{ (config.libraries || []).length }} / {{ libraries.length }}</v-chip>
+              <v-spacer />
+              <v-btn size="x-small" variant="tonal" rounded="pill" :disabled="!libraries.length"
+                @click="selectAllLibraries">全选</v-btn>
+              <v-btn size="x-small" variant="text" rounded="pill" :disabled="!(config.libraries || []).length"
+                @click="config.libraries = []">清空</v-btn>
+            </div>
+            <div class="mgf-field-hint mgf-section-note">
+              不勾选（清空）表示扫描全部电影与电视剧库；勾选后只扫所选库。</div>
             <div v-if="!libraries.length" class="text-medium-emphasis">
               未读取到媒体库，请确认 Emby 已在 MoviePilot 中连接。
             </div>
-            <div v-for="lib in libraries" :key="lib.id" class="d-flex align-center ga-2 py-1">
-              <v-checkbox-btn v-model="config.libraries" :value="lib.name" density="compact" hide-details />
-              <div>{{ lib.name }} <span class="text-caption text-medium-emphasis">{{ lib.type }}</span></div>
+            <div v-else class="mgf-lib-grid">
+              <label v-for="lib in libraries" :key="lib.id" class="mgf-lib-card"
+                :class="{ 'mgf-lib-selected': (config.libraries || []).includes(lib.name) }">
+                <v-checkbox-btn v-model="config.libraries" :value="lib.name"
+                  density="compact" hide-details class="flex-shrink-0" />
+                <span class="mgf-lib-name">{{ lib.name }}</span>
+                <v-chip size="x-small" variant="tonal" class="flex-shrink-0">{{ lib.type }}</v-chip>
+              </label>
+            </div>
+            <div v-if="unknownLibraries.length" class="text-caption text-warning mt-2">
+              配置里还有 {{ unknownLibraries.length }} 个 Emby 中不存在的库名
+              （{{ unknownLibraries.join('、') }}，可能已改名），保存时会原样保留；
+              点「清空」可一并去掉。</div>
+          </v-card-text>
+        </v-card>
+
+        <v-card variant="tonal" class="mgf-section">
+          <v-card-text>
+            <div class="mgf-section-title">下载提交</div>
+            <div class="mgf-field-grid mgf-download-grid">
+              <v-text-field v-model="config.downloader" label="下载器（留空默认）"
+                variant="outlined" density="compact" />
+              <v-text-field v-model="config.save_path" label="保存路径（留空默认）"
+                variant="outlined" density="compact" />
             </div>
           </v-card-text>
         </v-card>
 
-        <v-card variant="tonal" class="mb-4">
-          <v-card-text>
-            <div class="text-subtitle-1 font-weight-bold mb-3">下载提交</div>
-            <v-row dense>
-              <v-col cols="12" md="4">
-                <v-text-field v-model="config.downloader" label="下载器（留空默认）"
-                  variant="outlined" density="compact" />
-              </v-col>
-              <v-col cols="12" md="8">
-                <v-text-field v-model="config.save_path" label="保存路径（留空默认）"
-                  variant="outlined" density="compact" />
-              </v-col>
-            </v-row>
-          </v-card-text>
-        </v-card>
-
-        <v-alert type="info" variant="tonal" density="compact">
-          查漏只对比媒体库与 TMDB 资料；补齐靠 MP 搜索下载或订阅，插件本身不删除任何媒体文件。
-          永久忽略整剧/整季/从第 N 集起查、合集单片/整个合集在列表页的「更多 → 永久忽略」里设置，保存后立即生效。
+        <v-alert type="info" variant="tonal" density="compact" class="mgf-config-alert">
+          查漏只对比媒体库与 TMDB 资料；补齐靠搜索下载或订阅，插件本身不删除任何媒体文件。
+          永久忽略整剧/整季/从第 N 集起查、合集单片/整个合集在列表页设置，保存后立即生效。
         </v-alert>
       </v-card-text>
-      <v-card-actions>
-        <v-btn variant="text" :loading="loading" @click="loadOptions">刷新媒体库</v-btn>
+      <v-card-actions class="mgf-config-actions">
+        <v-btn variant="text" rounded="pill" :loading="loading" @click="loadOptions">刷新媒体库</v-btn>
         <v-spacer />
-        <v-btn color="primary" :loading="saving" @click="saveConfig">保存配置</v-btn>
+        <v-btn color="primary" rounded="pill" :loading="saving" @click="saveConfig">保存配置</v-btn>
       </v-card-actions>
     </v-card>
   </div>
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 const props = defineProps({
   initialConfig: { type: Object, default: () => ({}) },
@@ -158,7 +162,9 @@ const config = reactive({
   libraries: [],
   check_tv: true,
   check_collection: true,
+  tv_check_mode: 'all',
   only_subscribed: false,
+  completed_exempt_enabled: false,
   concurrency: 4,
   air_buffer_days: 1,
   include_specials: false,
@@ -179,6 +185,18 @@ function unwrap(response) {
   return response
 }
 
+const unknownLibraries = computed(() => {
+  const known = new Set(libraries.value.map(lib => lib.name))
+  return (config.libraries || []).filter(name => libraries.value.length && !known.has(name))
+})
+
+function selectAllLibraries() {
+  config.libraries = [...new Set([
+    ...libraries.value.map(lib => lib.name),
+    ...unknownLibraries.value,
+  ])]
+}
+
 async function loadOptions() {
   if (!props.api || typeof props.api.get !== 'function') return
   loading.value = true
@@ -192,6 +210,9 @@ async function loadOptions() {
           config[key] = data.config[key]
         }
       })
+      if (!['all', 'existing', 'subscribed'].includes(config.tv_check_mode)) {
+        config.tv_check_mode = data.config.only_subscribed ? 'subscribed' : 'all'
+      }
     }
   } catch (err) {
     error.value = err?.message || String(err)
@@ -220,7 +241,10 @@ function saveConfig() {
     libraries: [...(config.libraries || [])],
     check_tv: !!config.check_tv,
     check_collection: !!config.check_collection,
-    only_subscribed: !!config.only_subscribed,
+    tv_check_mode: ['all', 'existing', 'subscribed'].includes(config.tv_check_mode)
+      ? config.tv_check_mode : 'all',
+    only_subscribed: config.tv_check_mode === 'subscribed',
+    completed_exempt_enabled: !!config.completed_exempt_enabled,
     concurrency: Math.min(16, Math.max(1, Number(config.concurrency) || 4)),
     air_buffer_days: Math.max(0, Number(config.air_buffer_days) || 0),
     include_specials: !!config.include_specials,
@@ -235,5 +259,119 @@ function saveConfig() {
   setTimeout(() => { saving.value = false }, 800)
 }
 
+if (!['all', 'existing', 'subscribed'].includes(config.tv_check_mode)) {
+  config.tv_check_mode = config.only_subscribed ? 'subscribed' : 'all'
+}
+
 onMounted(loadOptions)
 </script>
+
+<style scoped>
+/* 设置页整体：宽屏用满宽度规整网格，与列表页同风格
+   （18px 圆角、主题变量深浅色、tonal 区块），不再全堆左侧。 */
+.mgf-config { width: 100%; max-width: 100%; min-width: 0; text-align: left; }
+.mgf-config *, .mgf-config *::before, .mgf-config *::after { box-sizing: border-box; }
+.mgf-config-card { border-radius: 18px; }
+.mgf-config-title { padding: 16px 20px 8px; font-weight: 800; }
+.mgf-config-body { padding: 12px 20px 20px; }
+.mgf-config-actions { padding: 4px 20px 16px; }
+.mgf-section { border-radius: 18px; margin-bottom: 16px; }
+.mgf-section :deep(.v-card-text) { padding: 18px 20px; }
+.mgf-section-title {
+  font-size: 16px; font-weight: 800; line-height: 1.3; margin-bottom: 14px;
+  text-align: left;
+}
+.mgf-section-title-inline { margin-bottom: 0; }
+.mgf-sub-title {
+  font-size: 14px; font-weight: 700; line-height: 1.3;
+  margin: 18px 0 10px; text-align: left;
+}
+.mgf-field-hint {
+  font-size: 12px; line-height: 1.55; text-align: left;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+}
+.mgf-section-note { margin-top: 10px; }
+
+/* 开关组等分列：宽屏铺满整行，标签不折行 */
+.mgf-switch-grid { display: grid; gap: 8px 20px; align-items: center; }
+.mgf-switch-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mgf-switch-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.mgf-config :deep(.v-switch .v-label) {
+  white-space: nowrap; font-size: 14px; opacity: 1;
+}
+.mgf-config :deep(.v-switch) { min-width: 0; }
+
+/* 输入框等宽列 + 说明对齐 */
+.mgf-field-grid { display: grid; gap: 14px 20px; margin-top: 16px; align-items: start; }
+.mgf-cron-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+.mgf-limit-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mgf-numeric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mgf-download-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); margin-top: 0; }
+.mgf-field-grid :deep(.v-text-field) { width: 100%; min-width: 0; }
+.mgf-switch-field { min-width: 0; padding-top: 2px; }
+.mgf-switch-field .mgf-field-hint { margin-top: 2px; }
+.mgf-field-note {
+  font-size: 12px; line-height: 1.6; text-align: left; padding-top: 6px;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+}
+
+/* 三选一分段控件铺满容器、三等分 */
+.mgf-mode-toggle {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%; height: auto;
+}
+.mgf-mode-toggle :deep(.v-btn) {
+  width: 100%; min-width: 0; height: 38px; white-space: nowrap;
+}
+.mgf-mode-desc {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 20px; margin: 10px 0 6px;
+  font-size: 12px; line-height: 1.6; text-align: left;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+}
+
+/* 媒体库两列/多列卡片铺满 */
+.mgf-lib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+  gap: 10px;
+}
+.mgf-lib-card {
+  display: flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer;
+  padding: 8px 12px 8px 4px; border-radius: 12px;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+  background: rgba(var(--v-theme-on-surface), 0.04);
+}
+.mgf-lib-selected {
+  border-color: rgb(var(--v-theme-primary));
+  background: rgba(var(--v-theme-primary), 0.10);
+}
+.mgf-lib-name {
+  flex: 1; min-width: 0; font-size: 14px; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mgf-config-alert { border-radius: 14px; }
+
+/* 半屏降列 */
+@media (max-width: 960px) {
+  .mgf-switch-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-field-note { grid-column: 1 / -1; padding-top: 0; }
+  .mgf-mode-desc { grid-template-columns: minmax(0, 1fr); }
+}
+/* 手机：单/双列不溢出，标签整齐不挤压 */
+@media (max-width: 640px) {
+  .mgf-config-title { padding: 14px 14px 6px; }
+  .mgf-config-body { padding: 10px 12px 16px; }
+  .mgf-config-actions { padding: 4px 12px 14px; }
+  .mgf-section :deep(.v-card-text) { padding: 14px; }
+  .mgf-switch-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-switch-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-cron-grid, .mgf-download-grid { grid-template-columns: minmax(0, 1fr); }
+  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-mode-toggle { grid-template-columns: minmax(0, 1fr); }
+  .mgf-mode-toggle :deep(.v-btn) { justify-content: flex-start; padding-inline: 14px; }
+  .mgf-config :deep(.v-switch .v-label) { font-size: 12.5px; }
+  .mgf-switch-grid { gap: 6px 12px; }
+}
+</style>

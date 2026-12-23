@@ -1,189 +1,286 @@
 <template>
   <div class="mgf-page">
-    <v-card variant="flat">
-      <v-card-title class="d-flex align-center flex-wrap ga-2">
-        <span>查漏补缺</span>
-        <template v-if="report">
-          <v-chip size="small" color="primary" variant="tonal">
-            剧集缺失 {{ report.tv_units }} 季</v-chip>
-          <v-chip size="small" color="secondary" variant="tonal">
-            合集缺片 {{ report.collection_units }} 部</v-chip>
-          <v-chip v-if="report.total_missing_episodes" size="small" variant="tonal">
-            共缺 {{ report.total_missing_episodes }} 集</v-chip>
-        </template>
-        <v-spacer />
-        <v-btn size="small" variant="text" prepend-icon="mdi-refresh"
+    <div class="mgf-header">
+      <div class="mgf-title-wrap">
+        <div class="mgf-logo"><v-icon color="white">mdi-access-point-network</v-icon></div>
+        <div>
+          <div class="mgf-main-title">查漏补缺</div>
+          <div class="mgf-subtitle">缺季缺集与合集缺片 · 断层补全</div>
+        </div>
+      </div>
+      <div class="mgf-tools">
+        <v-text-field v-model="keyword" placeholder="搜索标题 / 合集名"
+          variant="outlined" density="compact" hide-details clearable
+          prepend-inner-icon="mdi-magnify" class="mgf-search" />
+        <v-btn icon variant="tonal" title="忽略与免检清单" @click="openRules">
+          <v-icon>mdi-trash-can-outline</v-icon></v-btn>
+        <v-btn icon variant="tonal" title="订阅记录" @click="openRecords">
+          <v-icon>mdi-rss-box</v-icon></v-btn>
+        <v-btn icon variant="tonal" title="进入设置页" @click="emit('switch')">
+          <v-icon>mdi-cog-outline</v-icon></v-btn>
+        <v-btn v-if="running" color="error" variant="tonal" prepend-icon="mdi-stop"
+          @click="stopScan">停止</v-btn>
+        <v-btn v-else color="primary" variant="flat" prepend-icon="mdi-refresh"
+          :loading="scanning" @click="startScan">重新扫描</v-btn>
+        <v-btn icon variant="text" title="关闭" @click="emit('close')">
+          <v-icon>mdi-close</v-icon></v-btn>
+      </div>
+    </div>
+
+    <div class="mgf-toolbar">
+      <div v-if="report" class="mgf-stats">
+        <v-chip size="small" color="primary" variant="tonal">
+          剧集缺失 {{ report.tv_units }} 季</v-chip>
+        <v-chip size="small" color="secondary" variant="tonal">
+          合集缺片 {{ report.collection_units }} 部</v-chip>
+        <v-chip v-if="report.total_missing_episodes" size="small" variant="tonal">
+          共缺 {{ report.total_missing_episodes }} 集</v-chip>
+      </div>
+      <div class="mgf-toolbar-actions">
+        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-refresh"
           :loading="loading" @click="loadReport">刷新</v-btn>
-        <v-btn size="small" variant="tonal" prepend-icon="mdi-shield-off-outline"
-          @click="rulesDialog = true">忽略规则（{{ ignoreRules.length }}）</v-btn>
-        <v-btn size="small" variant="tonal" prepend-icon="mdi-rss-box"
-          @click="recordsDialog = true">订阅记录（{{ subscribeRecords.length }}）</v-btn>
-        <v-btn size="small" variant="tonal" prepend-icon="mdi-rss"
+        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-shield-off-outline"
+          :loading="loading" @click="openRules">忽略规则（{{ ignoreRules.length }}）</v-btn>
+        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-rss-box"
+          :loading="loading" @click="openRecords">订阅记录（{{ subscribeRecords.length }}）</v-btn>
+        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-rss"
           :disabled="!batchTargets.length || running" @click="openBatchConfirm">
           批量订阅{{ selected.length ? `（已选 ${selected.length}）` : '' }}</v-btn>
-        <v-btn v-if="running" size="small" color="error" variant="tonal"
-          prepend-icon="mdi-stop" @click="stopScan">停止</v-btn>
-        <v-btn v-else size="small" color="primary" variant="flat"
-          prepend-icon="mdi-magnify-scan" :loading="scanning" @click="startScan">开始查漏</v-btn>
-      </v-card-title>
+      </div>
+    </div>
 
-      <v-card-text>
-        <v-alert v-if="message" :type="messageType" variant="tonal" density="compact"
-          class="mb-3" closable @click:close="message = ''">{{ message }}</v-alert>
-        <v-alert v-if="lastError" type="error" variant="tonal" density="compact" class="mb-3">
-          上次扫描失败：{{ lastError }}（已保留上次结果）</v-alert>
-        <v-progress-linear v-if="running" indeterminate color="primary" class="mb-2" />
-        <div v-if="running" class="text-caption text-medium-emphasis mb-3">
-          {{ progress || '处理中…' }}</div>
+    <v-alert v-if="message" :type="messageType" variant="tonal" density="compact"
+      class="mb-3" closable @click:close="message = ''">{{ message }}</v-alert>
+    <v-alert v-if="lastError" type="error" variant="tonal" density="compact" class="mb-3">
+      上次扫描失败：{{ lastError }}（已保留上次结果）</v-alert>
+    <v-progress-linear v-if="running" indeterminate color="primary" class="mb-2" />
+    <div v-if="running" class="text-caption text-medium-emphasis mb-3">
+      {{ progress || '处理中…' }}</div>
 
-        <v-alert v-if="lastAction && !running" type="info" variant="tonal"
-          density="compact" class="mb-3">
-          <div class="d-flex align-center flex-wrap ga-2">
-            <span>{{ lastAction.at }} {{ lastAction.action }}：新建 {{ lastAction.created }}，
-              跳过已有 {{ lastAction.skipped }}，失败 {{ lastAction.failed }}<span
-              v-if="lastAction.truncated">，超出上限 {{ lastAction.truncated }} 项留待下次</span></span>
-            <v-spacer />
-            <v-btn size="x-small" variant="text" @click="actionDialog = true">逐项结果</v-btn>
-            <v-btn v-if="failedKeys.length" size="x-small" variant="text" color="error"
-              @click="retryFailed">只重试失败的 {{ failedKeys.length }} 项</v-btn>
+    <v-alert v-if="lastAction && !running" type="info" variant="tonal"
+      density="compact" class="mb-3">
+      <div class="d-flex align-center flex-wrap ga-2">
+        <span>{{ lastAction.at }} {{ lastAction.action }}：新建 {{ lastAction.created }}，
+          跳过已有 {{ lastAction.skipped }}，失败 {{ lastAction.failed }}<span
+          v-if="lastAction.truncated">，超出上限 {{ lastAction.truncated }} 项留待下次</span></span>
+        <v-spacer />
+        <v-btn size="x-small" variant="text" @click="actionDialog = true">逐项结果</v-btn>
+        <v-btn v-if="failedKeys.length" size="x-small" variant="text" color="error"
+          @click="retryFailed">只重试失败的 {{ failedKeys.length }} 项</v-btn>
+      </div>
+    </v-alert>
+
+    <div v-if="report" class="text-caption text-medium-emphasis mb-2">
+      上次扫描 {{ report.scanned_at }}，耗时 {{ report.duration }} 秒；
+      剧集 {{ report.stats?.series || 0 }} 部（无 TMDB 跳过 {{ report.stats?.series_no_tmdb || 0 }}）、
+      电影 {{ report.stats?.movies || 0 }} 部、合集 {{ report.stats?.collections || 0 }} 个
+      <span>；检查范围：{{ checkModeLabel(report.tv_check_mode || (report.only_subscribed ? 'subscribed' : 'all')) }}</span>
+      <span v-if="report.stats?.completed_exempt_added">；完结免检新增 {{ report.stats.completed_exempt_added }} 部</span>
+      <span>；批量上限 {{ limits.batch_subscribe_limit }} 项/次</span>
+    </div>
+    <v-expansion-panels v-if="report?.errors?.length" variant="accordion" class="mb-3">
+      <v-expansion-panel :title="`扫描错误 ${report.errors.length} 项（点开查看）`">
+        <v-expansion-panel-text>
+          <div v-for="(err, i) in report.errors.slice(0, 30)" :key="i"
+            class="text-caption">{{ err }}</div>
+        </v-expansion-panel-text>
+      </v-expansion-panel>
+    </v-expansion-panels>
+
+    <div class="mgf-filters">
+      <v-btn-toggle v-model="kindFilter" mandatory density="compact"
+        variant="outlined" class="mgf-kind-toggle">
+        <v-btn value="all" size="small">全部</v-btn>
+        <v-btn value="tv" size="small">剧集</v-btn>
+        <v-btn value="collection" size="small">合集</v-btn>
+      </v-btn-toggle>
+      <div class="mgf-filter-field">
+        <span class="mgf-filter-label">缺失类型</span>
+        <MgfSelect v-model="gapFilter" aria-label="缺失类型" :options="gapOptions" />
+      </div>
+      <div class="mgf-filter-field">
+        <span class="mgf-filter-label">排序</span>
+        <MgfSelect v-model="sortBy" aria-label="排序" :options="sortOptions" />
+      </div>
+      <div class="mgf-filter-field mgf-filter-library">
+        <span class="mgf-filter-label">媒体库</span>
+        <MgfSelect v-model="libraryFilter" aria-label="媒体库"
+          :options="librarySelectOptions" />
+      </div>
+    </div>
+
+    <div v-if="report" class="mgf-count-row">
+      <span class="mgf-count-text text-caption text-medium-emphasis">
+        当前筛选 {{ filteredCards.length }} 张卡（{{ filteredUnits.length }} 项）/
+        全部 {{ report.units?.length || 0 }} 项；分页按卡片，批量订阅按项（季/部）计</span>
+      <v-btn size="x-small" variant="text" class="mgf-select-page"
+        :disabled="!pagedCards.length" @click="selectPage">勾选本页</v-btn>
+      <v-btn v-if="selected.length" size="x-small" variant="text"
+        @click="selected = []">清空勾选（{{ selected.length }}）</v-btn>
+      <div class="mgf-page-size-wrap">
+        <span class="mgf-page-size-label">每页</span>
+        <MgfSelect v-model="pageSize" aria-label="每页卡片数量"
+          class="mgf-page-size" :options="pageSizeOptions" />
+      </div>
+    </div>
+
+    <v-skeleton-loader v-if="loading && !report" type="card@3" />
+    <div v-else-if="!report" class="text-medium-emphasis py-8 text-center">
+      还没有扫描结果，点「重新扫描」扫描媒体库。</div>
+    <div v-else-if="!filteredUnits.length" class="text-medium-emphasis py-8 text-center">
+      当前筛选下没有缺失项<template v-if="keyword || libraryFilter">，可清空筛选再看</template>。</div>
+
+    <div class="mgf-grid">
+      <div v-for="card in pagedCards" :key="card.key" class="mgf-card"
+        :class="{ 'mgf-selected': cardState(card) === 'all' }">
+        <img v-if="card.poster" :src="card.poster" class="mgf-poster" alt="" />
+        <div v-else class="mgf-poster mgf-poster-empty">
+          <v-icon size="40" color="medium-emphasis">
+            {{ card.kind === 'tv' ? 'mdi-television' : 'mdi-movie-outline' }}</v-icon>
+        </div>
+        <div class="mgf-card-body">
+          <div class="mgf-card-head">
+            <div class="mgf-title" :title="card.title">
+              {{ card.title }}<span v-if="card.year"
+                class="text-medium-emphasis font-weight-regular"> ({{ card.year }})</span>
+            </div>
+            <div class="mgf-card-icons">
+              <v-btn icon size="x-small" variant="tonal"
+                :title="card.kind === 'tv' ? '重新扫描该剧' : '重新扫描该系列'"
+                :loading="rescanningKey === card.key" :disabled="running && rescanningKey !== card.key"
+                @click="rescanCard(card)">
+                <v-icon size="16">mdi-refresh</v-icon></v-btn>
+              <v-btn icon size="x-small" variant="tonal"
+                :title="card.kind === 'tv'
+                  ? '屏蔽全剧（永久忽略整剧，可在忽略清单恢复）'
+                  : '屏蔽整个系列（永久忽略整个系列，可在忽略清单恢复）'"
+                :aria-label="card.kind === 'tv' ? '屏蔽全剧' : '屏蔽整个系列'"
+                @click="confirmBlockCard = card">
+                <v-icon size="16">mdi-eye-off-outline</v-icon></v-btn>
+              <v-checkbox-btn
+                :model-value="cardState(card) === 'all'"
+                :indeterminate="cardState(card) === 'some'"
+                density="compact" hide-details class="mgf-card-check"
+                :title="card.kind === 'tv' ? '全选该剧各季' : '全选该系列缺片'"
+                :aria-label="card.kind === 'tv' ? '全选该剧各季' : '全选该系列缺片'"
+                @update:model-value="toggleCard(card, $event)" />
+            </div>
           </div>
-        </v-alert>
-
-        <div v-if="report" class="text-caption text-medium-emphasis mb-2">
-          上次扫描 {{ report.scanned_at }}，耗时 {{ report.duration }} 秒；
-          剧集 {{ report.stats?.series || 0 }} 部（无 TMDB 跳过 {{ report.stats?.series_no_tmdb || 0 }}）、
-          电影 {{ report.stats?.movies || 0 }} 部、合集 {{ report.stats?.collections || 0 }} 个
-          <span v-if="report.only_subscribed">；仅查订阅中的季</span>
-          <span>；批量上限 {{ limits.batch_subscribe_limit }} 项/次</span>
-        </div>
-        <v-expansion-panels v-if="report?.errors?.length" variant="accordion" class="mb-3">
-          <v-expansion-panel :title="`扫描错误 ${report.errors.length} 项（点开查看）`">
-            <v-expansion-panel-text>
-              <div v-for="(err, i) in report.errors.slice(0, 30)" :key="i"
-                class="text-caption">{{ err }}</div>
-            </v-expansion-panel-text>
-          </v-expansion-panel>
-        </v-expansion-panels>
-
-        <v-row dense class="mb-1">
-          <v-col cols="12" sm="6" lg="3">
-            <v-btn-toggle v-model="kindFilter" mandatory density="compact"
-              variant="outlined" class="w-100">
-              <v-btn value="all" size="small" class="flex-grow-1">全部</v-btn>
-              <v-btn value="tv" size="small" class="flex-grow-1">剧集</v-btn>
-              <v-btn value="collection" size="small" class="flex-grow-1">合集</v-btn>
-            </v-btn-toggle>
-          </v-col>
-          <v-col cols="6" sm="3" lg="2">
-            <v-select v-model="gapFilter" :items="gapOptions" label="缺失类型"
-              variant="outlined" density="compact" hide-details />
-          </v-col>
-          <v-col cols="6" sm="3" lg="2">
-            <v-select v-model="sortBy" :items="sortOptions" label="排序"
-              variant="outlined" density="compact" hide-details />
-          </v-col>
-          <v-col cols="6" sm="6" lg="2">
-            <v-select v-model="libraryFilter" :items="libraryOptions" label="媒体库"
-              variant="outlined" density="compact" hide-details clearable />
-          </v-col>
-          <v-col cols="6" sm="6" lg="3">
-            <v-text-field v-model="keyword" label="搜索标题 / 合集名" variant="outlined"
-              density="compact" hide-details clearable prepend-inner-icon="mdi-magnify" />
-          </v-col>
-        </v-row>
-
-        <div v-if="report" class="d-flex align-center flex-wrap ga-2 mb-2">
-          <span class="text-caption text-medium-emphasis">
-            当前筛选 {{ filteredUnits.length }} 项 / 全部 {{ report.units?.length || 0 }} 项</span>
-          <v-btn size="x-small" variant="text" :disabled="!pagedUnits.length"
-            @click="selectPage">勾选本页</v-btn>
-          <v-btn v-if="selected.length" size="x-small" variant="text"
-            @click="selected = []">清空勾选（{{ selected.length }}）</v-btn>
-          <v-spacer />
-          <v-select v-model="pageSize" :items="[12, 24, 48, 96]" label="每页"
-            variant="outlined" density="compact" hide-details style="max-width: 96px" />
-        </div>
-
-        <v-skeleton-loader v-if="loading && !report" type="card@3" />
-        <div v-else-if="!report" class="text-medium-emphasis py-8 text-center">
-          还没有扫描结果，点「开始查漏」扫描媒体库。</div>
-        <div v-else-if="!filteredUnits.length" class="text-medium-emphasis py-8 text-center">
-          当前筛选下没有缺失项<template v-if="keyword || libraryFilter">，可清空筛选再看</template>。</div>
-
-        <v-row dense>
-          <v-col v-for="unit in pagedUnits" :key="unit.key" cols="12" sm="6" xl="4">
-            <v-card variant="outlined" class="h-100 mgf-card"
-              :class="{ 'mgf-selected': selected.includes(unit.key) }">
-              <div class="d-flex">
-                <v-img v-if="unit.poster" :src="unit.poster" width="84" height="126"
-                  cover class="flex-shrink-0" />
-                <div v-else class="mgf-poster-empty flex-shrink-0">
-                  <v-icon size="32" color="medium-emphasis">mdi-image-off-outline</v-icon>
+          <div class="mgf-meta">
+            <span v-if="card.kind === 'tv'">发现
+              <span class="mgf-count">{{ card.totalMissing }}</span> 处断层 ·
+              {{ card.units.length }} 季有缺失 · {{ card.libraries.join(' / ') }}</span>
+            <span v-else>合集缺片
+              <span class="mgf-count">{{ card.units.length }}</span> 部 ·
+              {{ card.libraries.join(' / ') }}</span>
+          </div>
+          <div class="mgf-units">
+            <div v-for="unit in card.units" :key="unit.key" class="mgf-unit">
+              <div class="mgf-unit-head">
+                <div class="mgf-unit-info">
+                  <v-checkbox-btn :model-value="selected.includes(unit.key)"
+                    density="compact" hide-details class="flex-shrink-0"
+                    @update:model-value="toggleSelect(unit.key, $event)" />
+                  <span v-if="unit.kind === 'tv'" class="mgf-season-name">
+                    S{{ String(unit.season).padStart(2, '0') }}</span>
+                  <span v-else class="font-weight-medium mgf-unit-title" :title="unit.title">
+                    {{ unit.title }}<span v-if="unit.year"
+                      class="text-medium-emphasis font-weight-regular"> ({{ unit.year }})</span></span>
+                  <v-chip v-if="unit.kind === 'tv' && unit.whole_season"
+                    size="x-small" color="error" variant="tonal">整季缺失</v-chip>
+                  <v-chip v-else-if="unit.kind === 'tv'" size="x-small" variant="tonal">
+                    缺 {{ unit.missing.length }} 集</v-chip>
+                  <v-chip v-if="doneKeys.includes(unit.key)" size="x-small"
+                    color="success" variant="tonal">已处理</v-chip>
                 </div>
-                <div class="pa-3 flex-grow-1" style="min-width: 0">
-                  <div class="d-flex align-start ga-1">
-                    <v-checkbox-btn :model-value="selected.includes(unit.key)"
-                      density="compact" hide-details class="flex-shrink-0"
-                      @update:model-value="toggleSelect(unit.key, $event)" />
-                    <div class="font-weight-bold mgf-title" :title="unit.title">
-                      {{ unit.title }}<span v-if="unit.year"
-                        class="text-medium-emphasis font-weight-regular"> ({{ unit.year }})</span>
-                    </div>
-                  </div>
-                  <div class="text-caption mt-1 d-flex flex-wrap ga-1 align-center">
-                    <v-chip v-if="unit.kind === 'tv'" size="x-small" color="primary" variant="tonal">
-                      第 {{ unit.season }} 季 · {{ unit.whole_season ? '整季缺失' : `缺 ${unit.missing.length} 集` }}
-                    </v-chip>
-                    <v-chip v-else size="x-small" color="secondary" variant="tonal">合集缺片</v-chip>
-                    <v-chip v-if="unit.kind === 'tv' && subscribeStart(unit) > 1"
-                      size="x-small" variant="outlined">订阅从 E{{ subscribeStart(unit) }} 起</v-chip>
-                    <v-chip v-if="searchCounts[unit.key] !== undefined" size="x-small"
-                      variant="outlined">MP 结果 {{ searchCounts[unit.key] }}</v-chip>
-                    <v-chip v-if="doneKeys.includes(unit.key)" size="x-small"
-                      color="success" variant="tonal">已处理</v-chip>
-                    <span class="text-medium-emphasis">{{ (unit.libraries || []).join(' / ') }}</span>
-                  </div>
-                  <div v-if="unit.kind === 'tv'" class="text-caption text-medium-emphasis mt-1">
-                    已播 {{ unit.aired }} 集，已有 {{ unit.existing_count }} 集
-                    <span v-if="unit.start_episode > 1">，从第 {{ unit.start_episode }} 集起查</span>
-                  </div>
-                  <div v-else class="text-caption text-medium-emphasis mt-1">
-                    {{ unit.collection_name }}<span v-if="unit.first_air_date"> · {{ unit.first_air_date }}</span>
-                  </div>
-                  <div v-if="unit.kind === 'tv' && !unit.whole_season"
-                    class="text-caption mt-1" style="word-break: break-all">
-                    缺集：{{ missingRanges(unit.missing) }}</div>
+                <div class="mgf-unit-actions">
+                  <v-btn size="x-small" variant="tonal" rounded="pill"
+                    @click="openDetail(unit)">详情</v-btn>
+                  <v-btn size="x-small" variant="tonal" rounded="pill"
+                    title="选择站点后在 MP 原生搜索中查找（带片名与季信息）"
+                    :loading="searchingKey === unit.key"
+                    @click="openSearchSiteDialog(unit)">搜索</v-btn>
+                  <v-btn size="x-small" variant="tonal" rounded="pill" color="primary"
+                    :loading="subscribingKey === unit.key"
+                    @click="confirmUnit = unit">订阅</v-btn>
+                  <v-btn size="x-small" variant="tonal" rounded="pill"
+                    :title="unit.kind === 'tv'
+                      ? '标记存在：已确认本季存在/误报，永久不再提示，可在忽略清单恢复'
+                      : '标记存在：已确认这一部存在/误报，永久不再提示，可在忽略清单恢复'"
+                    @click="confirmMarkUnit = unit">标记存在</v-btn>
+                  <v-btn icon size="x-small" variant="tonal"
+                    :title="unit.kind === 'tv'
+                      ? '忽略本季：不想补这一季，永久不再提示，可在忽略清单恢复'
+                      : '忽略这一部：不想补这一部，永久不再提示，可在忽略清单恢复'"
+                    :aria-label="unit.kind === 'tv' ? '忽略本季' : '忽略这一部'"
+                    @click="openIgnore(unit)">
+                    <v-icon size="16">mdi-eye-off-outline</v-icon></v-btn>
                 </div>
               </div>
-              <v-card-actions class="flex-wrap">
-                <v-btn size="small" variant="text" @click="openDetail(unit)">详情</v-btn>
-                <v-btn size="small" variant="text" :loading="searchingKey === unit.key"
-                  @click="openCandidates(unit)">MP 搜索</v-btn>
-                <v-btn size="small" variant="text" color="primary"
-                  :loading="subscribingKey === unit.key"
-                  @click="confirmUnit = unit">MP 订阅</v-btn>
-                <v-spacer />
-                <v-menu>
-                  <template #activator="{ props: menuProps }">
-                    <v-btn size="small" variant="text" v-bind="menuProps">更多</v-btn>
-                  </template>
-                  <v-list density="compact">
-                    <v-list-item title="标记存在（仅本次）" @click="dismiss(unit)" />
-                    <v-list-item title="删除（仅本次）" @click="dismiss(unit)" />
-                    <v-list-item title="永久忽略…" @click="openIgnore(unit)" />
-                  </v-list>
-                </v-menu>
-              </v-card-actions>
-            </v-card>
-          </v-col>
-        </v-row>
-
-        <div v-if="pageCount > 1" class="d-flex justify-center mt-3">
-          <v-pagination v-model="page" :length="pageCount" density="compact"
-            :total-visible="7" />
+              <div v-if="unit.kind === 'tv'" class="text-caption text-medium-emphasis mgf-unit-meta">
+                已播 {{ unit.aired }} 集，已有 {{ unit.existing_count }} 集<span
+                  v-if="unit.start_episode > 1">，从第 {{ unit.start_episode }} 集起查</span>
+              </div>
+              <div v-if="unit.kind === 'tv' && !unit.whole_season && unit.missing.length <= 16"
+                class="mgf-chips">
+                <span v-for="ep in unit.missing" :key="ep" class="mgf-chip">E{{ ep }}</span>
+              </div>
+              <div v-else-if="unit.kind === 'tv' && !unit.whole_season"
+                class="text-caption mgf-unit-meta">缺集：{{ missingRanges(unit.missing) }}</div>
+            </div>
+          </div>
         </div>
-      </v-card-text>
-    </v-card>
+      </div>
+    </div>
+
+    <div v-if="pageCount > 1" class="d-flex justify-center mt-3">
+      <v-pagination v-model="page" :length="pageCount" density="compact"
+        :total-visible="7" />
+    </div>
+
+    <!-- 搜索站点选择：默认勾选 MP 搜索站点，可自选/全选，确认后跳原生搜索 -->
+    <v-dialog v-model="searchSiteDialog" max-width="640">
+      <v-card class="mgf-site-card">
+        <v-card-title class="text-wrap">选择搜索站点</v-card-title>
+        <v-card-text>
+          <div class="text-caption text-medium-emphasis mb-3">
+            搜索「{{ searchKeyword }}」：默认勾选 MP 搜索站点，可改选其他启用站点或全选；
+            确认后进入 MP 原生搜索并按所选站点搜索。</div>
+          <div class="mgf-site-tools">
+            <span class="mgf-site-count">已选 {{ selectedSiteIds.length }} / {{ searchSites.length }} 个站点</span>
+            <v-spacer />
+            <v-btn size="x-small" variant="tonal" rounded="pill"
+              :disabled="!searchSites.length" @click="selectAllSites">全选</v-btn>
+            <v-btn size="x-small" variant="tonal" rounded="pill"
+              :disabled="!searchSites.length" @click="resetDefaultSites">恢复默认</v-btn>
+            <v-btn size="x-small" variant="text" rounded="pill"
+              :disabled="!selectedSiteIds.length" @click="selectedSiteIds = []">清空</v-btn>
+          </div>
+          <v-skeleton-loader v-if="searchSitesLoading" type="list-item@4" />
+          <v-alert v-else-if="searchSitesError" type="error" variant="tonal" density="compact">
+            {{ searchSitesError }}</v-alert>
+          <div v-else-if="!searchSites.length" class="text-medium-emphasis py-4 text-center">
+            没有启用的站点，请先在 MP 站点管理中启用。</div>
+          <div v-else class="mgf-site-list">
+            <label v-for="site in searchSites" :key="site.id" class="mgf-site-row"
+              :class="{ 'mgf-site-selected': selectedSiteIds.includes(site.id) }">
+              <v-checkbox-btn v-model="selectedSiteIds" :value="site.id"
+                density="compact" hide-details class="flex-shrink-0" />
+              <span class="mgf-site-name">{{ site.name }}</span>
+              <v-chip v-if="site.is_search" size="x-small" color="primary" variant="tonal"
+                class="flex-shrink-0">搜索站点</v-chip>
+            </label>
+          </div>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="searchSiteDialog = false">取消</v-btn>
+          <v-btn color="primary" :loading="searchingKey !== ''"
+            :disabled="!selectedSiteIds.length || searchSitesLoading"
+            @click="confirmSearchSites">搜索（{{ selectedSiteIds.length }} 个站点）</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
 
     <!-- 详情 -->
     <v-dialog v-model="detailDialog" max-width="640">
@@ -220,7 +317,7 @@
     <v-dialog :model-value="!!confirmUnit" max-width="480"
       @update:model-value="confirmUnit = null">
       <v-card v-if="confirmUnit">
-        <v-card-title>创建 MP 订阅</v-card-title>
+        <v-card-title>创建订阅</v-card-title>
         <v-card-text>
           <p>为《{{ confirmUnit.title }}》<span v-if="confirmUnit.kind === 'tv'">
             第 {{ confirmUnit.season }} 季</span>创建订阅<template
@@ -238,26 +335,66 @@
       </v-card>
     </v-dialog>
 
+    <!-- 标记存在确认（本季/单片一级按钮） -->
+    <v-dialog :model-value="!!confirmMarkUnit" max-width="460"
+      @update:model-value="confirmMarkUnit = null">
+      <v-card v-if="confirmMarkUnit">
+        <v-card-title>标记存在</v-card-title>
+        <v-card-text>
+          <p>确认《{{ confirmMarkUnit.title }}》<span v-if="confirmMarkUnit.kind === 'tv'">
+            第 {{ confirmMarkUnit.season }} 季</span>已存在（或属误报）？
+            标记后永久不再提示这一{{ confirmMarkUnit.kind === 'tv' ? '季' : '部' }}，
+            可在忽略清单删除恢复。</p>
+          <p class="text-caption text-medium-emphasis mt-2">
+            与「忽略」的区别：标记存在是已确认有/误报；忽略是不想补。</p>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="confirmMarkUnit = null">取消</v-btn>
+          <v-btn color="primary" :loading="markingKey === confirmMarkUnit.key"
+            @click="markExisting(confirmMarkUnit)">确认标记存在</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- 屏蔽全剧/整个系列确认（卡片右上图标，整卡级唯一入口） -->
+    <v-dialog :model-value="!!confirmBlockCard" max-width="460"
+      @update:model-value="confirmBlockCard = null">
+      <v-card v-if="confirmBlockCard">
+        <v-card-title>{{ confirmBlockCard.kind === 'tv' ? '屏蔽全剧' : '屏蔽整个系列' }}</v-card-title>
+        <v-card-text>
+          <p>永久忽略《{{ confirmBlockCard.title }}》{{
+            confirmBlockCard.kind === 'tv' ? '整剧' : '整个系列（含以后新增续作）' }}？
+            以后扫描不再提示，可在忽略清单删除恢复。</p>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="confirmBlockCard = null">取消</v-btn>
+          <v-btn color="error" :loading="blocking"
+            @click="blockCard(confirmBlockCard)">确认屏蔽</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <!-- 忽略设置 -->
     <v-dialog v-model="ignoreDialog" max-width="480">
       <v-card v-if="ignoreUnit">
-        <v-card-title class="text-wrap">永久忽略「{{ ignoreUnit.title }}」</v-card-title>
+        <v-card-title class="text-wrap">{{ ignoreUnit.kind === 'tv'
+          ? `忽略本季「${ignoreUnit.title}」第 ${ignoreUnit.season} 季`
+          : `忽略这一部「${ignoreUnit.title}」` }}</v-card-title>
         <v-card-text>
+          <p class="mb-2">不想补这一{{ ignoreUnit.kind === 'tv' ? '季' : '部' }}时用忽略：
+            保存后永久不再提示，可在忽略清单删除恢复。
+            若是已确认存在/误报，请改用「标记存在」。</p>
           <v-radio-group v-if="ignoreUnit.kind === 'tv'" v-model="ignoreType">
             <v-radio :label="`忽略第 ${ignoreUnit.season} 季（以后扫描不再提示这一季）`" value="season" />
-            <v-radio label="忽略整部剧" value="show" />
             <v-radio label="从第 N 集开始查（之前的缺集不算缺失）" value="from_episode" />
-          </v-radio-group>
-          <v-radio-group v-else v-model="ignoreType">
-            <v-radio label="永久忽略这一部（以后扫描不再提示）" value="movie" />
-            <v-radio :label="`永久忽略整个合集「${ignoreUnit.collection_name}」（含以后新增续作）`"
-              value="collection" />
           </v-radio-group>
           <v-text-field v-if="ignoreType === 'from_episode'" v-model.number="ignoreStart"
             label="起始集" type="number" min="1" variant="outlined" density="compact"
             :hint="`默认库内最新一集之后（${(ignoreUnit.latest_existing || 0) + 1}）`" persistent-hint />
           <div class="text-caption text-medium-emphasis mt-2">
-            规则按 TMDB ID 记录，保存后立即从当前结果移除；可在「忽略规则」里删除恢复。</div>
+            规则按 TMDB ID 记录，保存后立即从当前结果移除；可在忽略清单里删除恢复。</div>
         </v-card-text>
         <v-card-actions>
           <v-spacer />
@@ -267,24 +404,59 @@
       </v-card>
     </v-dialog>
 
-    <!-- 忽略规则管理 -->
-    <v-dialog v-model="rulesDialog" max-width="640">
+    <!-- 忽略与免检清单（整剧/整季/从第N集/合集/完结免检同一清单） -->
+    <v-dialog v-model="rulesDialog" max-width="760">
       <v-card>
-        <v-card-title>忽略规则</v-card-title>
+        <v-card-title>忽略与免检清单</v-card-title>
         <v-card-text>
-          <div v-if="!ignoreRules.length" class="text-medium-emphasis">暂无忽略规则。</div>
+          <v-text-field v-model="ruleSearch" placeholder="搜索名称..."
+            prepend-inner-icon="mdi-magnify" density="compact" variant="outlined"
+            hide-details clearable class="mb-3" />
+          <div class="d-flex align-center ga-2 mb-3 flex-wrap">
+            <v-btn-toggle v-model="ruleTab" density="compact" mandatory variant="outlined">
+              <v-btn value="all" size="small">全部</v-btn>
+              <v-btn value="completed" size="small">完结免检</v-btn>
+              <v-btn value="manual" size="small">屏蔽全剧</v-btn>
+              <v-btn value="marked" size="small">标记存在</v-btn>
+              <v-btn value="other" size="small">其他忽略</v-btn>
+            </v-btn-toggle>
+            <v-spacer />
+            <v-checkbox-btn :model-value="allFilteredRulesSelected"
+              label="全选" density="compact" hide-details
+              @update:model-value="toggleSelectAllRules" />
+          </div>
+          <div v-if="!filteredRules.length" class="text-medium-emphasis py-6 text-center">
+            清单为空。</div>
           <v-list v-else density="compact">
-            <v-list-item v-for="rule in ignoreRules" :key="rule.key"
-              :title="rule.title || rule.tmdb_id" :subtitle="ruleLabel(rule)">
+            <v-list-item v-for="rule in filteredRules" :key="`${rule.type}:${rule.key}`"
+              :title="rule.title || rule.tmdb_id"
+              :subtitle="`${ruleLabel(rule)}${rule.created_at ? ` · ${rule.created_at}` : ''}`">
+              <template #prepend>
+                <v-checkbox-btn :model-value="selectedRules.includes(rule.key)"
+                  density="compact" hide-details
+                  @update:model-value="toggleRule(rule.key, $event)" />
+              </template>
               <template #append>
+                <v-btn v-if="rule.source === 'completed'" size="small" variant="text"
+                  color="primary" title="恢复检查，以后不再自动免检"
+                  @click="deleteRules([rule.key], true)">恢复</v-btn>
                 <v-btn size="small" variant="text" color="error"
-                  @click="deleteRule(rule)">删除</v-btn>
+                  :title="rule.source === 'completed' ? '仅删记录，下次扫描可能重新免检' : '删除规则'"
+                  @click="deleteRules([rule.key], false)">删除</v-btn>
               </template>
             </v-list-item>
           </v-list>
-          <div class="text-caption text-medium-emphasis mt-2">删除后下次扫描恢复检查。</div>
+          <div class="text-caption text-medium-emphasis mt-2">
+            完结免检「恢复」后不再自动免检；「删除」仅删记录，下次扫描可能重新免检。
+            其他忽略删除后下次扫描恢复检查。</div>
         </v-card-text>
         <v-card-actions>
+          <template v-if="selectedRules.length">
+            <v-btn variant="tonal" color="primary"
+              @click="deleteRules([...selectedRules], true)">恢复已选（{{ selectedRules.length }}）</v-btn>
+            <v-btn variant="tonal" color="error"
+              @click="deleteRules([...selectedRules], false)">删除已选</v-btn>
+          </template>
           <v-spacer />
           <v-btn variant="text" @click="rulesDialog = false">关闭</v-btn>
         </v-card-actions>
@@ -331,7 +503,7 @@
     <v-dialog v-model="confirmRevoke" max-width="440">
       <v-card>
         <v-card-title>撤销订阅</v-card-title>
-        <v-card-text>将撤销所选 {{ selectedRecords.length }} 个本插件创建的 MP 订阅。
+        <v-card-text>将撤销所选 {{ selectedRecords.length }} 个本插件创建的订阅。
           不删除已下载文件，不影响你手动创建的订阅。确认？</v-card-text>
         <v-card-actions>
           <v-spacer />
@@ -369,68 +541,6 @@
       </v-card>
     </v-dialog>
 
-    <!-- MP 搜索候选 -->
-    <v-dialog v-model="candidatesDialog" max-width="860">
-      <v-card>
-        <v-card-title class="d-flex align-center flex-wrap ga-2">
-          <span class="text-wrap">MP 搜索：{{ candidateUnit?.title }}
-            <span v-if="candidateUnit?.kind === 'tv'">第 {{ candidateUnit.season }} 季</span></span>
-          <v-chip v-if="candidatesCached" size="x-small" variant="tonal">缓存结果（1 小时内）</v-chip>
-          <v-spacer />
-          <v-btn size="small" variant="text" :loading="searchingKey === candidateUnit?.key"
-            @click="openCandidates(candidateUnit, true)">重新搜索</v-btn>
-        </v-card-title>
-        <v-card-text>
-          <div class="text-caption text-medium-emphasis mb-2">
-            已按 TMDB ID 与完整片名校验过滤，按规格与做种排序；提交下载前会再次确认。</div>
-          <div v-if="!candidates.length" class="text-medium-emphasis">没有找到匹配的资源。</div>
-          <v-list v-else density="compact">
-            <v-list-item v-for="cand in candidates" :key="cand.id">
-              <v-list-item-title class="text-body-2" style="white-space: normal">
-                {{ cand.title }}</v-list-item-title>
-              <v-list-item-subtitle>
-                {{ cand.site_name }} · {{ cand.resolution }} {{ cand.codec }} {{ cand.source }}
-                <span v-if="cand.pack">· 整季/合集包</span>
-                <span v-if="cand.hdr">· HDR</span><span v-if="cand.cn_sub">· 中字</span>
-                · {{ cand.size_gb }} GB · 做种 {{ cand.seeders }}
-                <span v-if="cand.free">· 免费</span>
-              </v-list-item-subtitle>
-              <template #append>
-                <v-btn size="small" color="primary" variant="tonal"
-                  :disabled="submittedIds.includes(cand.id)"
-                  :loading="submittingId === cand.id" @click="confirmCand = cand">
-                  {{ submittedIds.includes(cand.id) ? '已提交' : '下载' }}</v-btn>
-              </template>
-            </v-list-item>
-          </v-list>
-        </v-card-text>
-        <v-card-actions>
-          <v-spacer />
-          <v-btn variant="text" @click="candidatesDialog = false">关闭</v-btn>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
-
-    <!-- 下载确认 -->
-    <v-dialog :model-value="!!confirmCand" max-width="560"
-      @update:model-value="confirmCand = null">
-      <v-card v-if="confirmCand">
-        <v-card-title>确认提交下载</v-card-title>
-        <v-card-text>
-          <p style="word-break: break-all">{{ confirmCand.title }}</p>
-          <p class="text-caption text-medium-emphasis mt-2">
-            {{ confirmCand.site_name }} · {{ confirmCand.size_gb }} GB ·
-            做种 {{ confirmCand.seeders }}。提交后由 MoviePilot 下载并整理入库，同一资源不重复提交。</p>
-        </v-card-text>
-        <v-card-actions>
-          <v-spacer />
-          <v-btn variant="text" @click="confirmCand = null">取消</v-btn>
-          <v-btn color="primary" :loading="submittingId === confirmCand.id"
-            @click="submitCandidate(confirmCand)">确认下载</v-btn>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
-
     <!-- 批量订阅确认（预览） -->
     <v-dialog v-model="confirmSubscribeAll" max-width="520">
       <v-card>
@@ -464,12 +574,23 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
+import { cardSelectionState, groupUnits, toggleCardSelection } from '../grouping.js'
+import {
+  allSiteIds, buildSearchKeyword, defaultSelectedSiteIds,
+  openNativeSearch as openNativeSearchWithSdk,
+} from '../nativeSearch.js'
+import MgfSelect from './MgfSelect.vue'
 
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
   pluginId: { type: String, default: 'MediaGapFinder' },
+  sourcePluginId: { type: String, default: '' },
+  show_switch: { type: Boolean, default: true },
+  hostSdk: { type: Object, default: null },
 })
+const injectedSdk = inject('moviepilot:sdk', null)
+const emit = defineEmits(['action', 'switch', 'close'])
 
 const report = ref(null)
 const ignoreRules = ref([])
@@ -485,37 +606,44 @@ const loading = ref(false)
 const scanning = ref(false)
 const kindFilter = ref('all')
 const gapFilter = ref('all')
-const libraryFilter = ref(null)
+const libraryFilter = ref('')
 const keyword = ref('')
 const sortBy = ref('default')
 const page = ref(1)
 const pageSize = ref(24)
 const selected = ref([])
 const doneKeys = ref([])
-const searchCounts = ref({})
 const detailDialog = ref(false)
 const detailUnit = ref(null)
 const confirmUnit = ref(null)
+const confirmMarkUnit = ref(null)
+const markingKey = ref('')
+const confirmBlockCard = ref(null)
+const blocking = ref(false)
 const ignoreDialog = ref(false)
 const ignoreUnit = ref(null)
 const ignoreType = ref('season')
 const ignoreStart = ref(1)
 const savingIgnore = ref(false)
 const rulesDialog = ref(false)
+const ruleSearch = ref('')
+const ruleTab = ref('all')
+const selectedRules = ref([])
 const recordsDialog = ref(false)
 const selectedRecords = ref([])
 const confirmRevoke = ref(false)
 const revoking = ref(false)
 const actionDialog = ref(false)
-const candidatesDialog = ref(false)
-const candidateUnit = ref(null)
-const candidates = ref([])
-const candidatesCached = ref(false)
+const rescanningKey = ref('')
 const searchingKey = ref('')
+const searchSiteDialog = ref(false)
+const searchUnit = ref(null)
+const searchSites = ref([])
+const selectedSiteIds = ref([])
+const searchSitesLoading = ref(false)
+const searchSitesError = ref('')
+const searchKeyword = computed(() => buildSearchKeyword(searchUnit.value))
 const subscribingKey = ref('')
-const submittingId = ref('')
-const submittedIds = ref([])
-const confirmCand = ref(null)
 const confirmSubscribeAll = ref(false)
 const retryKeys = ref(null)
 let pollTimer = null
@@ -538,6 +666,11 @@ const libraryOptions = computed(() => {
   ;(report.value?.units || []).forEach(u => (u.libraries || []).forEach(n => names.add(n)))
   return [...names]
 })
+const librarySelectOptions = computed(() => [
+  { title: '全部媒体库', value: '' },
+  ...libraryOptions.value.map(name => ({ title: name, value: name })),
+])
+const pageSizeOptions = [12, 24, 48, 96].map(n => ({ title: String(n), value: n }))
 
 const filteredUnits = computed(() => {
   let units = [...(report.value?.units || [])]
@@ -549,17 +682,14 @@ const filteredUnits = computed(() => {
   if (kw) units = units.filter(u =>
     u.title.toLowerCase().includes(kw) ||
     (u.collection_name || '').toLowerCase().includes(kw))
-  const miss = u => (u.missing || []).length
-  if (sortBy.value === 'missing_desc') units.sort((a, b) => miss(b) - miss(a))
-  else if (sortBy.value === 'missing_asc') units.sort((a, b) => miss(a) - miss(b))
-  else if (sortBy.value === 'year_desc') units.sort((a, b) => (b.year || '').localeCompare(a.year || ''))
-  else if (sortBy.value === 'title') units.sort((a, b) => a.title.localeCompare(b.title, 'zh'))
   return units
 })
 
-const pageCount = computed(() => Math.max(1, Math.ceil(filteredUnits.value.length / pageSize.value)))
-const pagedUnits = computed(() =>
-  filteredUnits.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
+const filteredCards = computed(() => groupUnits(filteredUnits.value, sortBy.value))
+
+const pageCount = computed(() => Math.max(1, Math.ceil(filteredCards.value.length / pageSize.value)))
+const pagedCards = computed(() =>
+  filteredCards.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
 
 const batchTargets = computed(() => {
   if (retryKeys.value) {
@@ -570,6 +700,23 @@ const batchTargets = computed(() => {
   const keys = new Set(selected.value)
   return (report.value?.units || []).filter(u => keys.has(u.key))
 })
+
+const filteredRules = computed(() => {
+  const kw = (ruleSearch.value || '').trim().toLowerCase()
+  return ignoreRules.value.filter(rule => {
+    if (ruleTab.value === 'completed' && rule.source !== 'completed') return false
+    if (ruleTab.value === 'marked' && rule.source !== 'marked_existing') return false
+    if (ruleTab.value === 'manual' &&
+        !(rule.type === 'show' && rule.source !== 'completed' &&
+          rule.source !== 'marked_existing')) return false
+    if (ruleTab.value === 'other' &&
+        (rule.type === 'show' || rule.source === 'marked_existing')) return false
+    return !kw || (rule.title || '').toLowerCase().includes(kw)
+  })
+})
+const allFilteredRulesSelected = computed(() =>
+  filteredRules.value.length > 0 &&
+  filteredRules.value.every(r => selectedRules.value.includes(r.key)))
 
 const failedKeys = computed(() =>
   (lastAction.value?.items || []).filter(i => i.status === 'failed').map(i => i.unit_key))
@@ -604,7 +751,40 @@ function toggleSelect(key, value) {
     : selected.value.filter(k => k !== key)
 }
 function selectPage() {
-  selected.value = [...new Set([...selected.value, ...pagedUnits.value.map(u => u.key)])]
+  const keys = pagedCards.value.flatMap(card => card.units.map(u => u.key))
+  selected.value = [...new Set([...selected.value, ...keys])]
+}
+function cardState(card) {
+  return cardSelectionState(card, selected.value)
+}
+function toggleCard(card, value) {
+  selected.value = toggleCardSelection(card, selected.value, value)
+}
+function checkModeLabel(mode) {
+  return { all: '全部缺失（含整季）', existing: '仅库中已有季',
+    subscribed: '仅订阅中的季' }[mode] || mode
+}
+async function blockCard(card) {
+  const unit = card?.units?.[0]
+  if (!unit) return
+  blocking.value = true
+  try {
+    const data = unwrap(await props.api.post(`plugin/${props.pluginId}/ignore`, {
+      tmdb_id: unit.tmdb_id, title: unit.title,
+      type: card.kind === 'tv' ? 'show' : 'collection',
+      season: 0, start_episode: 0,
+      collection_id: unit.collection_id || '',
+      collection_name: unit.collection_name || '',
+    })) || {}
+    applyReportData(data)
+    const keys = new Set(card.units.map(u => u.key))
+    selected.value = selected.value.filter(k => !keys.has(k))
+    confirmBlockCard.value = null
+  } catch (err) {
+    showMessage(err?.message || String(err), 'error')
+  } finally {
+    blocking.value = false
+  }
 }
 function toggleRecord(id, value) {
   selectedRecords.value = value
@@ -629,8 +809,8 @@ function showMessage(text, type = 'success') {
 function applyReportData(data) {
   if (!data) return
   if (data.report !== undefined) report.value = data.report
-  if (data.ignore_rules) ignoreRules.value = data.ignore_rules
-  if (data.subscribe_records) subscribeRecords.value = data.subscribe_records
+  if (Array.isArray(data.ignore_rules)) ignoreRules.value = data.ignore_rules
+  if (Array.isArray(data.subscribe_records)) subscribeRecords.value = data.subscribe_records
   if (data.last_action !== undefined) lastAction.value = data.last_action
   if (data.limits) limits.value = { ...limits.value, ...data.limits }
 }
@@ -642,6 +822,7 @@ async function loadReport() {
     const data = unwrap(await props.api.get(`plugin/${props.pluginId}/report`)) || {}
     applyReportData(data)
     running.value = !!data.running
+    if (!running.value) rescanningKey.value = ''
     progress.value = data.progress || ''
     lastError.value = data.last_error || ''
     if (running.value && !pollTimer) pollTimer = setInterval(loadReport, 3000)
@@ -724,13 +905,51 @@ async function subscribeAll() {
   }
 }
 
-async function dismiss(unit) {
+async function openRules() {
+  rulesDialog.value = true
+  try {
+    const data = unwrap(await props.api.get(
+      `plugin/${props.pluginId}/ignore_rules`)) || {}
+    applyReportData(data)
+  } catch (err) {
+    showMessage(err?.message || String(err), 'error')
+  }
+}
+
+async function openRecords() {
+  recordsDialog.value = true
+  await loadReport()
+}
+
+async function markExisting(unit) {
+  // 前端只标记本季/单片；整剧/整系列级统一走卡片右上屏蔽图标。
+  // 后端 scope=card 接口保留兼容，前端不再调用。
+  markingKey.value = unit.key
   try {
     const data = unwrap(await props.api.post(
-      `plugin/${props.pluginId}/dismiss`, { unit_key: unit.key })) || {}
+      `plugin/${props.pluginId}/mark_existing`,
+      { unit_key: unit.key, scope: 'unit' })) || {}
     applyReportData(data)
     selected.value = selected.value.filter(k => k !== unit.key)
+    confirmMarkUnit.value = null
   } catch (err) {
+    showMessage(err?.message || String(err), 'error')
+  } finally {
+    markingKey.value = ''
+  }
+}
+
+async function rescanCard(card) {
+  const unit = card.units[0]
+  if (!unit || running.value) return
+  rescanningKey.value = card.key
+  try {
+    unwrap(await props.api.post(`plugin/${props.pluginId}/rescan`,
+      { unit_key: unit.key }))
+    running.value = true
+    await loadReport()
+  } catch (err) {
+    rescanningKey.value = ''
     showMessage(err?.message || String(err), 'error')
   }
 }
@@ -766,18 +985,38 @@ async function saveIgnore() {
 }
 
 function ruleLabel(rule) {
-  if (rule.type === 'show') return '忽略整剧（永久）'
+  if (rule.source === 'marked_existing') {
+    if (rule.type === 'show') return '标记存在（整剧永久）'
+    if (rule.type === 'season') return `标记存在（第 ${rule.season} 季永久）`
+    if (rule.type === 'collection') return '标记存在（整个系列永久）'
+    return '标记存在（单片永久）'
+  }
+  if (rule.type === 'show' && rule.source === 'completed') return '完结免检（整剧永久忽略）'
+  if (rule.type === 'show') return '屏蔽全剧（整剧永久忽略）'
   if (rule.type === 'season') return `忽略第 ${rule.season} 季（永久）`
   if (rule.type === 'movie') return '忽略合集缺片单片（永久）'
   if (rule.type === 'collection') return '忽略整个合集（永久，含新续作）'
   return `第 ${rule.season} 季从第 ${rule.start_episode} 集开始查`
 }
 
-async function deleteRule(rule) {
+function toggleRule(key, value) {
+  selectedRules.value = value
+    ? [...new Set([...selectedRules.value, key])]
+    : selectedRules.value.filter(k => k !== key)
+}
+function toggleSelectAllRules(value) {
+  const keys = filteredRules.value.map(r => r.key)
+  selectedRules.value = value
+    ? [...new Set([...selectedRules.value, ...keys])]
+    : selectedRules.value.filter(k => !keys.includes(k))
+}
+async function deleteRules(keys, restoreCompleted) {
   try {
     const data = unwrap(await props.api.post(
-      `plugin/${props.pluginId}/ignore_rules/delete`, { keys: [rule.key] })) || {}
+      `plugin/${props.pluginId}/ignore_rules/delete`,
+      { keys, restore_completed: !!restoreCompleted })) || {}
     applyReportData(data)
+    selectedRules.value = selectedRules.value.filter(k => !keys.includes(k))
   } catch (err) {
     showMessage(err?.message || String(err), 'error')
   }
@@ -799,42 +1038,64 @@ async function revokeRecords() {
   }
 }
 
-async function openCandidates(unit, refresh = false) {
-  if (!unit) return
-  candidateUnit.value = unit
-  searchingKey.value = unit.key
+async function openSearchSiteDialog(unit) {
+  if (!unit || searchingKey.value) return
+  searchUnit.value = unit
+  searchSites.value = []
+  selectedSiteIds.value = []
+  searchSitesError.value = ''
+  searchSitesLoading.value = true
+  searchSiteDialog.value = true
   try {
-    const data = unwrap(await props.api.post(
-      `plugin/${props.pluginId}/candidates`,
-      { unit_key: unit.key, refresh })) || {}
-    candidates.value = data.candidates || []
-    candidatesCached.value = !!data.cached
-    searchCounts.value = { ...searchCounts.value, [unit.key]: candidates.value.length }
-    candidatesDialog.value = true
+    const data = unwrap(await props.api.get(
+      `plugin/${props.pluginId}/search_sites`)) || {}
+    searchSites.value = Array.isArray(data.sites) ? data.sites : []
+    // 每次打开默认勾选 MP 搜索站点（不记忆上次选择）
+    selectedSiteIds.value = defaultSelectedSiteIds(searchSites.value)
   } catch (err) {
-    showMessage(err?.message || String(err), 'error')
+    searchSitesError.value = `读取站点列表失败：${err?.message || err}`
   } finally {
-    searchingKey.value = ''
+    searchSitesLoading.value = false
   }
 }
 
-async function submitCandidate(cand) {
-  submittingId.value = cand.id
+function selectAllSites() {
+  selectedSiteIds.value = allSiteIds(searchSites.value)
+}
+
+function resetDefaultSites() {
+  selectedSiteIds.value = defaultSelectedSiteIds(searchSites.value)
+}
+
+async function confirmSearchSites() {
+  const unit = searchUnit.value
+  if (!unit || !selectedSiteIds.value.length || searchingKey.value) return
+  const keyword = buildSearchKeyword(unit)
+  const sites = [...selectedSiteIds.value]
+  const sdk = props.hostSdk || injectedSdk
+  searchingKey.value = unit.key
   try {
-    const data = unwrap(await props.api.post(`plugin/${props.pluginId}/submit`, {
-      unit_key: candidateUnit.value.key,
-      candidate_id: cand.id,
-      confirmed: true,
-    })) || {}
-    if (data.submitted) {
-      submittedIds.value = [...new Set([...submittedIds.value, cand.id])]
-      doneKeys.value = [...new Set([...doneKeys.value, candidateUnit.value.key])]
+    // 挂载时先调宿主 search 跳转（带所选站点）、成功后才关插件页
+    // （见 nativeSearch.js）；不可用/失败不关页，复制关键词降级提示。
+    const result = await openNativeSearchWithSdk({
+      sdk, keyword, sites, closePlugin: () => emit('close'),
+    })
+    if (result.status === 'opened') {
+      searchSiteDialog.value = false
+      return
     }
-    confirmCand.value = null
-  } catch (err) {
-    showMessage(err?.message || String(err), 'error')
+    const reason = result.status === 'failed'
+      ? `跳转 MP 原生搜索失败（${result.error?.message || result.error}）`
+      : '当前宿主不支持直接跳转'
+    try {
+      await navigator.clipboard.writeText(keyword)
+      showMessage(`${reason}，关键词「${keyword}」已复制，` +
+        '可用顶部搜索图标或 Ctrl+K 打开原生搜索粘贴', 'warning')
+    } catch {
+      showMessage(`${reason}，请用顶部搜索图标搜索「${keyword}」`, 'warning')
+    }
   } finally {
-    submittingId.value = ''
+    searchingKey.value = ''
   }
 }
 
@@ -843,19 +1104,230 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 </script>
 
 <style scoped>
-.mgf-title {
-  word-break: break-word;
+.mgf-page {
+  padding: 16px; text-align: left; box-sizing: border-box;
+  width: 100%; max-width: 100%; min-width: 0; overflow-x: clip;
+}
+.mgf-page *, .mgf-page *::before, .mgf-page *::after { box-sizing: border-box; }
+/* Header：桌面不换行，靠搜索框收缩保证关闭 X 与工具组同行 */
+.mgf-header {
+  display: flex; justify-content: space-between; align-items: center;
+  flex-wrap: nowrap; gap: 12px; padding: 16px 20px; border-radius: 18px;
+  background: rgba(var(--v-theme-surface), 1);
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.06); margin-bottom: 12px;
+}
+.mgf-title-wrap { display: flex; align-items: center; gap: 14px; min-width: 0; flex: none; }
+.mgf-logo {
+  width: 52px; height: 52px; border-radius: 14px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, #7c3aed, #4f46e5);
+}
+.mgf-main-title { font-size: 24px; font-weight: 800; line-height: 1.2; text-align: left; white-space: nowrap; }
+.mgf-subtitle { font-size: 13px; opacity: 0.55; text-align: left; white-space: nowrap; }
+.mgf-tools {
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 10px;
+  margin-left: auto; justify-content: flex-end; flex: 1 1 auto; min-width: 0;
+}
+.mgf-tools > button { flex: none; }
+.mgf-search { flex: 1 1 180px; min-width: 110px; max-width: 300px; }
+/* 次级工具栏：统计徽标左、动作按钮右；手机动作区两列等宽 */
+.mgf-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px;
+}
+.mgf-stats { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.mgf-toolbar-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  margin-left: auto; justify-content: flex-end;
+  flex: 1 1 auto; min-width: 0; max-width: 100%;
+}
+.mgf-toolbar-actions > button { max-width: 100%; }
+/* 筛选区：静态标签在下拉上方，不用浮动标签压边框 */
+.mgf-filters {
+  display: grid; gap: 10px; margin-bottom: 10px; align-items: end;
+  grid-template-columns: auto repeat(3, minmax(150px, 1fr));
+}
+.mgf-kind-toggle { flex: none; justify-self: start; }
+.mgf-filter-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mgf-filter-label {
+  font-size: 12px; line-height: 1.2; white-space: nowrap;
+  color: rgba(var(--v-theme-on-surface), 0.6); text-align: left;
+}
+/* 选择框统一自绘下拉 MgfSelect（触发器+展开菜单跟插件风格一致、
+   主题变量深浅色成立、菜单与触发器同宽不偏左不裁切），样式在组件内 */
+/* 计数行 + 每页：内联「每页」文字 + 定宽下拉，无浮动标签不重叠不竖排 */
+.mgf-count-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 8px;
+  max-width: 100%; min-width: 0;
+}
+.mgf-count-text { min-width: 0; }
+.mgf-page-size-wrap {
+  display: flex; align-items: center; gap: 6px; flex: none;
+  margin-left: auto; white-space: nowrap;
+}
+.mgf-page-size-label { font-size: 12px; white-space: nowrap;
+  color: rgba(var(--v-theme-on-surface), 0.6); }
+.mgf-page-size-wrap .mgf-page-size { width: 78px; flex: none; --mgf-dd-height: 36px; }
+/* 网格：宽屏一行两部，<1024 单列 */
+.mgf-grid {
+  display: grid; grid-template-columns: 1fr;
+  gap: 14px; align-items: stretch;
+}
+@media (min-width: 1024px) {
+  .mgf-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* 卡片统一高度：同行等高、单季不留大空白、多季在季列表区内部滚动 */
+.mgf-card {
+  display: flex; gap: 12px; padding: 12px; border-radius: 18px;
+  background: rgba(var(--v-theme-surface), 1);
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.06);
+  min-width: 0; height: 228px; overflow: hidden;
+}
+/* 海报标准尺寸 2:3 固定框（桌面 136x204/手机 128x192，与卡内高一致），
+   cover 居中裁切填满——所有卡海报同宽同高，非标准比例源图裁切适配
+   （用户 2026-12-23 定口径，覆盖此前 contain 整图）。特异性
+   .mgf-card img.mgf-poster 高于宿主全局 img 规则。 */
+.mgf-card img.mgf-poster {
+  width: 136px; height: 204px; align-self: center;
+  object-fit: cover; object-position: center; border-radius: 12px;
+  flex: none; background: rgba(var(--v-theme-on-surface), 0.06);
 }
 .mgf-poster-empty {
-  width: 84px;
-  height: 126px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(127, 127, 127, 0.12);
+  width: 136px; aspect-ratio: 2 / 3; align-self: center; flex: none;
+  border-radius: 12px; background: rgba(var(--v-theme-on-surface), 0.06);
+  display: flex; align-items: center; justify-content: center;
 }
-.mgf-selected {
-  outline: 2px solid rgb(var(--v-theme-primary));
-  outline-offset: -2px;
+.mgf-card-body {
+  flex: 1; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  container-type: inline-size; container-name: mgfbody;
+}
+/* 卡头一行：标题左置，右上刷新/屏蔽/选中框同行垂直对齐 */
+.mgf-card-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center; gap: 8px; flex: none;
+}
+.mgf-title {
+  justify-self: start; min-width: 0; font-size: 18px; font-weight: 800;
+  line-height: 1.25; text-align: left; word-break: break-word;
+}
+.mgf-card-icons {
+  display: flex; align-items: center; gap: 6px; flex: none; justify-self: end;
+}
+.mgf-card-check { flex: none; margin: 0; }
+.mgf-meta { font-size: 13px; margin: 4px 0 8px; text-align: left; flex: none; }
+.mgf-count {
+  color: #dc2626; background: rgba(220, 38, 38, 0.1); border-radius: 6px;
+  font-weight: 700; padding: 1px 6px; min-width: 24px;
+  display: inline-block; text-align: center;
+}
+.mgf-units {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
+  padding-right: 4px; scrollbar-width: thin;
+}
+.mgf-unit { margin-bottom: 10px; }
+.mgf-unit:last-child { margin-bottom: 2px; }
+/* 季行左右分隔：信息组（勾选+Sxx+整季缺失/缺N集，合集为片名）明确靠左，
+   按钮组（详情/搜索/订阅/标记存在/忽略图标）明确靠右；两组同行时组间
+   column-gap 20px 保底、不贴成一串（按钮 padding/gap 收紧腾出间隔），
+   放不下时按钮组整体换下一行统一右对齐，不逐个掉行、不裁切。
+   起订集不在卡片显示，只在订阅确认弹窗说明。 */
+.mgf-unit-head {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 6px 20px; margin-bottom: 6px;
+}
+.mgf-unit-info {
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 4px;
+  flex: 0 1 auto; min-width: 0; justify-content: flex-start;
+  margin-right: auto; text-align: left;
+}
+.mgf-unit-info > * { flex: none; }
+.mgf-unit-actions {
+  display: flex; flex-wrap: nowrap; gap: 4px; margin-left: auto;
+  justify-content: flex-end; flex: none;
+}
+.mgf-unit-actions > button { padding-inline: 8px; min-width: 0; }
+@container mgfbody (max-width: 430px) {
+  .mgf-unit-actions { flex: 1 1 100%; margin-left: 0; }
+}
+.mgf-season-name { font-weight: 800; color: #2563eb; min-width: 34px; }
+/* 合集片名可收缩省略（title 属性看全名），保证按钮组不被长标题挤贴/挤掉行 */
+.mgf-unit-info > .mgf-unit-title { flex: 0 1 auto; }
+.mgf-unit-title {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; text-align: left;
+}
+.mgf-unit-meta { margin-left: 40px; text-align: left; }
+.mgf-chips { display: flex; flex-wrap: wrap; gap: 7px; margin: 4px 0 4px 40px; }
+.mgf-chip {
+  min-width: 42px; text-align: center; font-size: 13px; font-weight: 700;
+  line-height: 1; padding: 5px 8px; border-radius: 8px; color: #dc2626;
+  border: 1px solid rgba(220, 38, 38, 0.45);
+}
+.mgf-selected { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
+/* 半屏：header 工具组整行换到第二行，组内不换行、X 跟按钮组同行靠右 */
+@media (max-width: 960px) {
+  .mgf-header { flex-wrap: wrap; }
+  .mgf-tools { flex: 1 1 100%; }
+}
+@media (max-width: 860px) {
+  .mgf-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-kind-toggle { grid-column: 1 / -1; }
+  .mgf-filter-library { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+  /* 手机：工具栏动作每行两个等宽按钮，统计徽标整行靠左 */
+  .mgf-toolbar { flex-direction: column; align-items: stretch; }
+  .mgf-stats { justify-content: flex-start; }
+  .mgf-toolbar-actions {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-left: 0; width: 100%;
+  }
+  .mgf-toolbar-actions > button { width: 100%; min-width: 0; }
+  .mgf-count-text { flex: 1 1 100%; }
+}
+@media (max-width: 600px) {
+  .mgf-page { padding: 10px; }
+  .mgf-header { padding: 12px 14px; gap: 10px; }
+  .mgf-card { gap: 8px; padding: 12px; height: 216px; }
+  /* 手机海报标准框 128x192 cover 裁切填满 */
+  .mgf-card img.mgf-poster { width: 128px; height: 192px; }
+  .mgf-poster-empty { width: 128px; }
+  .mgf-main-title { font-size: 20px; }
+  .mgf-subtitle { font-size: 12px; }
+  .mgf-logo { width: 44px; height: 44px; border-radius: 12px; }
+  .mgf-tools { flex-wrap: wrap; gap: 8px; }
+  .mgf-search { flex: 1 1 100%; max-width: none; min-width: 0; }
+  .mgf-unit-meta, .mgf-chips { margin-left: 0; }
+  .mgf-unit-actions { flex-wrap: wrap; gap: 4px; }
+  .mgf-unit-actions > button { padding-inline: 7px; min-width: 0; }
+  .mgf-title { font-size: 16px; }
+}
+
+/* 搜索站点选择弹窗：与列表页同风格（主题变量/圆角/tonal），列表内滚动 */
+.mgf-site-card { border-radius: 18px; }
+.mgf-site-tools {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;
+}
+.mgf-site-count { font-size: 13px; font-weight: 700; }
+.mgf-site-list {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  max-height: 46vh; overflow-y: auto; padding-right: 4px; scrollbar-width: thin;
+}
+.mgf-site-row {
+  display: flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer;
+  padding: 6px 10px 6px 4px; border-radius: 12px;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+  background: rgba(var(--v-theme-on-surface), 0.04);
+}
+.mgf-site-selected {
+  border-color: rgb(var(--v-theme-primary));
+  background: rgba(var(--v-theme-primary), 0.10);
+}
+.mgf-site-name {
+  flex: 1; min-width: 0; font-size: 14px; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@media (max-width: 600px) {
+  .mgf-site-list { grid-template-columns: minmax(0, 1fr); max-height: 52vh; }
 }
 </style>

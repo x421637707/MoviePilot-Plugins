@@ -1,4 +1,4 @@
-"""查漏补缺：扫描 Emby 缺季/缺集与电影合集缺片，联动 MP 搜索与订阅补齐。
+"""查漏补缺：扫描 Emby 缺季/缺集与电影合集缺片，联动搜索与订阅补齐。
 
 移植自 Muvyo「查漏补缺」，适配 MoviePilot 独立插件。插件不删任何媒体文件。
 """
@@ -28,7 +28,9 @@ from app.sdk.plugin import _PluginBase
 
 from .scanner import (
     DEFAULT_CONFIG, EmbyReader, apply_ignore_rule, cap_units, collection_missing,
-    judge_series, normalize_config, normalize_ignore_rules, poster_url,
+    is_ended_status, judge_series, merge_rescan_units, merge_scanner_records,
+    normalize_config, recount_report,
+    normalize_ignore_rules, poster_url,
     subscribe_start_episode, title_matches, title_spec, tmdb_id_of,
 )
 
@@ -95,9 +97,21 @@ class RevokeRequest(BaseModel):
 
 class KeysRequest(BaseModel):
     keys: List[str] = Field(default_factory=list)
+    # 恢复完结免检=True：删规则并记 exempt_restored，不再自动免检；
+    # 删除记录=False：仅删规则，下次扫描可能重新免检（融合缺集扫描语义）
+    restore_completed: bool = False
 
 
 class DismissRequest(BaseModel):
+    unit_key: str
+
+
+class MarkExistingRequest(BaseModel):
+    unit_key: str
+    scope: str = "unit"  # unit 本季/单片 / card 整剧/整系列
+
+
+class RescanRequest(BaseModel):
     unit_key: str
 
 
@@ -108,13 +122,61 @@ class OptionsData(BaseModel):
     error: str = ""
 
 
+
+def _site_field(site: Any, name: str) -> Any:
+    return site.get(name) if isinstance(site, dict) else getattr(site, name, None)
+
+
+def build_search_sites_payload(sites: Any, default_ids: Any) -> Dict[str, Any]:
+    """启用站点 + 搜索站点标记（纯逻辑，可单测）。
+
+    口径与 MP 原生搜索一致（SearchBarDialog.queryAllSites）：
+    列表只含 is_active 站点；默认勾选 = 系统设置 IndexerSites（搜索站点）
+    与启用站点的交集，IndexerSites 为空表示全部启用站点。
+    只输出 id/name/is_search，绝不带 url/cookie/auth 等敏感字段。
+    排序与 MP 站点页一致：pri 升序（数值越小越优先），同 pri 按 id
+    升序——MP SiteOper.async_list_order_by_pri 即 order_by(Site.pri,
+    Site.id)，list_active 无排序不可直接用。pri 只参与排序不输出。
+    """
+    defaults = set()
+    for value in default_ids or []:
+        try:
+            defaults.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    items = []
+    for site in sites or []:
+        if not _site_field(site, "is_active"):
+            continue
+        try:
+            site_id = int(_site_field(site, "id"))
+        except (TypeError, ValueError):
+            continue
+        try:
+            pri = int(_site_field(site, "pri"))
+        except (TypeError, ValueError):
+            pri = None
+        items.append((pri, {
+            "id": site_id,
+            "name": str(_site_field(site, "name") or f"站点 {site_id}"),
+            "is_search": (site_id in defaults) if defaults else True,
+        }))
+    items = [item for _, item in sorted(
+        items, key=lambda x: (x[0] is None, x[0] or 0, x[1]["id"]))]
+    return {
+        "sites": items,
+        "enabled_count": len(items),
+        "search_count": sum(1 for s in items if s["is_search"]),
+    }
+
+
 class MediaGapFinder(_PluginBase):
     """查漏补缺插件主类。"""
 
     plugin_name = "查漏补缺"
-    plugin_desc = "对比媒体库与 TMDB 资料找剧集缺季缺集、电影合集缺片，支持永久忽略（含合集）、只查订阅中的季、批量/自动订阅上限护栏与订阅记录撤销，并联动 MoviePilot 搜索下载与订阅补齐。"
+    plugin_desc = "对比媒体库与 TMDB 资料找剧集缺季缺集、电影合集缺片，融合媒体库缺集扫描的断层口径与卡片 UI：检查范围三选一（全部/仅库中已有季/仅订阅中的季）、一剧一卡、永久忽略（含合集/屏蔽全剧/完结免检）、批量订阅上限护栏与订阅记录撤销，联动 MoviePilot 搜索下载与订阅补齐。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.7"
     plugin_label = "媒体库,Emby,检查,订阅"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -171,12 +233,15 @@ class MediaGapFinder(_PluginBase):
              "summary": "查询查漏报告", "response_model": Response[ReportData]},
             {"path": "/options", "endpoint": self.api_options, "methods": ["GET"], "auth": "bear",
              "summary": "媒体库与配置", "response_model": Response[OptionsData]},
+            {"path": "/search_sites", "endpoint": self.api_search_sites, "methods": ["GET"],
+             "auth": "bear", "summary": "启用站点与搜索站点标记（只读）",
+             "response_model": Response[Dict[str, Any]]},
             {"path": "/candidates", "endpoint": self.api_candidates, "methods": ["POST"], "auth": "bear",
-             "summary": "MP 搜索候选", "response_model": Response[Dict[str, Any]]},
+             "summary": "搜索候选", "response_model": Response[Dict[str, Any]]},
             {"path": "/submit", "endpoint": self.api_submit, "methods": ["POST"], "auth": "bear",
              "summary": "提交候选下载", "response_model": Response[Dict[str, Any]]},
             {"path": "/subscribe", "endpoint": self.api_subscribe, "methods": ["POST"], "auth": "bear",
-             "summary": "MP 订阅补齐", "response_model": Response[Dict[str, Any]]},
+             "summary": "订阅补齐", "response_model": Response[Dict[str, Any]]},
             {"path": "/subscribe_all", "endpoint": self.api_subscribe_all, "methods": ["POST"], "auth": "bear",
              "summary": "批量订阅补齐", "response_model": Response[ScanData]},
             {"path": "/ignore", "endpoint": self.api_ignore, "methods": ["POST"], "auth": "bear",
@@ -187,7 +252,13 @@ class MediaGapFinder(_PluginBase):
              "methods": ["POST"], "auth": "bear", "summary": "删除忽略规则",
              "response_model": Response[ReportData]},
             {"path": "/dismiss", "endpoint": self.api_dismiss, "methods": ["POST"], "auth": "bear",
-             "summary": "标记存在/删除（仅本次）", "response_model": Response[ReportData]},
+             "summary": "仅本次移除（兼容旧版）", "response_model": Response[ReportData]},
+            {"path": "/mark_existing", "endpoint": self.api_mark_existing,
+             "methods": ["POST"], "auth": "bear", "summary": "永久标记存在",
+             "response_model": Response[ReportData]},
+            {"path": "/rescan", "endpoint": self.api_rescan, "methods": ["POST"],
+             "auth": "bear", "summary": "单剧/单合集重新扫描",
+             "response_model": Response[ScanData]},
             {"path": "/subscribe_records/revoke", "endpoint": self.api_revoke_records,
              "methods": ["POST"], "auth": "bear", "summary": "撤销本插件创建的订阅",
              "response_model": Response[ReportData]},
@@ -252,6 +323,38 @@ class MediaGapFinder(_PluginBase):
         except Exception as err:
             return Response(success=True, data=OptionsData(
                 config=dict(self._config), error=str(err)))
+
+    def api_search_sites(self) -> Response[Dict[str, Any]]:
+        """只读返回启用站点（id/名称/是否搜索站点），供搜索前选站点。
+
+        搜索站点口径 = 系统设置 IndexerSites（空=全部启用），与 MP 原生
+        搜索 SearchBarDialog 一致。绝不返回 url/cookie/auth。
+        """
+        try:
+            from app.db.oper.site import SiteOper
+            sites = SiteOper().list_active() or []
+        except Exception as err:
+            logger.error(f"查漏补缺：读取启用站点失败：{type(err).__name__}")
+            return Response(success=False, message="读取站点列表失败", data={})
+        default_ids: Any = []
+        try:
+            from app.db.oper.systemconfig import SystemConfigOper
+            from app.schemas.types import SystemConfigKey
+            default_ids = SystemConfigOper().get(SystemConfigKey.IndexerSites) or []
+        except Exception:
+            try:
+                from app.application.configuration import get_configured_system_config
+                from app.schemas.types import SystemConfigKey
+                default_ids = get_configured_system_config().get(
+                    SystemConfigKey.IndexerSites) or []
+            except Exception as err:
+                logger.error(
+                    f"查漏补缺：读取搜索站点设置失败：{type(err).__name__}，"
+                    "按全部启用站点默认勾选")
+                default_ids = []
+        return Response(success=True,
+                        data=build_search_sites_payload(sites, default_ids))
+
 
     def api_candidates(self, payload: UnitRequest) -> Response[Dict[str, Any]]:
         if not self._enabled:
@@ -339,6 +442,7 @@ class MediaGapFinder(_PluginBase):
             "season": int(payload.season or 0) if payload.type in ("season", "from_episode") else 0,
             "start_episode": int(payload.start_episode or 0),
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "manual" if payload.type == "show" else "",
         }
         rules = [r for r in state["ignore_rules"]
                  if not (r["tmdb_id"] == rule["tmdb_id"] and r["type"] == rule["type"]
@@ -349,11 +453,8 @@ class MediaGapFinder(_PluginBase):
         # 立即应用到当前报告，不必等下次扫描才消失
         report = self.get_data(REPORT_KEY)
         if report and report.get("units"):
-            units = apply_ignore_rule(report["units"], rule)
-            report = {**report, "units": units,
-                      "tv_units": sum(1 for u in units if u["kind"] == "tv"),
-                      "collection_units": sum(1 for u in units if u["kind"] == "collection"),
-                      "total_missing_episodes": sum(len(u.get("missing") or []) for u in units)}
+            report = recount_report({**report,
+                                     "units": apply_ignore_rule(report["units"], rule)})
             self.save_data(REPORT_KEY, report)
         label = {"show": "忽略整剧", "season": f"忽略第 {rule['season']} 季",
                  "from_episode": f"从第 {rule['start_episode']} 集开始查",
@@ -368,6 +469,12 @@ class MediaGapFinder(_PluginBase):
     def api_ignore_rules_delete(self, payload: KeysRequest) -> Response[ReportData]:
         keys = {str(k) for k in payload.keys}
         state = self._state()
+        restored = set(state["exempt_restored"])
+        if payload.restore_completed:
+            for rule in state["ignore_rules"]:
+                if rule["key"] in keys and rule.get("source") == "completed":
+                    restored.add(rule["tmdb_id"])
+        state["exempt_restored"] = sorted(restored)
         state["ignore_rules"] = [r for r in state["ignore_rules"] if r["key"] not in keys]
         self.save_data(STATE_KEY, state)
         return Response(success=True, message="忽略规则已删除，下次扫描恢复检查",
@@ -381,6 +488,155 @@ class MediaGapFinder(_PluginBase):
         return Response(success=True,
                         message="已从本次结果移除，下次扫描仍会出现（永久忽略请用忽略规则）",
                         data=self._report_data())
+
+    def api_mark_existing(self, payload: MarkExistingRequest) -> Response[ReportData]:
+        """永久标记存在：按季/单片（scope=unit）或整剧/整系列（scope=card）
+        建 source=marked_existing 忽略规则，立即移除、重扫不再出现，
+        在忽略清单可删除恢复。旧 dismissed 仅本次数据兼容保留。"""
+        unit = self._find_unit(payload.unit_key)
+        if not unit:
+            return Response(success=False, message="条目不存在，请重新扫描",
+                            data=self._report_data())
+        if payload.scope not in ("unit", "card"):
+            return Response(success=False, message="标记范围无效", data=self._report_data())
+        if unit["kind"] == "tv":
+            rule_type = "show" if payload.scope == "card" else "season"
+            tmdb_id, title = str(unit["tmdb_id"]), unit["title"]
+            season = int(unit.get("season") or 0) if rule_type == "season" else 0
+            label = "整部剧" if rule_type == "show" else f"第 {season} 季"
+        else:
+            rule_type = "collection" if payload.scope == "card" else "movie"
+            tmdb_id = str(unit.get("collection_id") or "") \
+                if rule_type == "collection" else str(unit["tmdb_id"])
+            title = unit.get("collection_name") or unit["title"] \
+                if rule_type == "collection" else unit["title"]
+            season = 0
+            label = "整个系列" if rule_type == "collection" else "这一部"
+        rule = {"tmdb_id": tmdb_id, "title": title, "type": rule_type,
+                "season": season, "start_episode": 0,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "source": "marked_existing"}
+        state = self._state()
+        rules = [r for r in state["ignore_rules"]
+                 if not (r["tmdb_id"] == tmdb_id and r["type"] == rule_type
+                         and r["season"] == season)]
+        rules.insert(0, rule)
+        state["ignore_rules"] = normalize_ignore_rules(rules)
+        report = self.get_data(REPORT_KEY) or {}
+        units = apply_ignore_rule(report.get("units") or [], rule)
+        removed_keys = {u["key"] for u in report.get("units") or []} - \
+            {u["key"] for u in units}
+        state["dismissed"] = [k for k in state["dismissed"] if k not in removed_keys]
+        self.save_data(STATE_KEY, state)
+        if report:
+            self.save_data(REPORT_KEY, recount_report({**report, "units": units}))
+        for key in removed_keys:
+            self._candidate_cache.pop(key, None)
+        return Response(
+            success=True,
+            message=f"已永久标记存在：{title} {label}，已从结果移除，"
+                    "重扫不再提示；可在忽略清单删除恢复",
+            data=self._report_data())
+
+    def api_rescan(self, payload: RescanRequest) -> Response[ScanData]:
+        """单剧/单合集重新扫描：只重查该条目并合并回报告，不跑全量。"""
+        if not self._enabled:
+            return Response(success=False, message="插件未启用", data=ScanData(queued=False))
+        unit = self._find_unit(payload.unit_key)
+        if not unit:
+            return Response(success=False, message="条目不存在，请重新扫描",
+                            data=ScanData(queued=False))
+        queued = self._queue(
+            "rescan", lambda: self.run_rescan(payload.unit_key),
+            f"查漏补缺单项重扫 {unit.get('title') or ''}")
+        return Response(success=queued,
+                        message="已开始重新扫描该条目" if queued else "已有任务进行中",
+                        data=ScanData(queued=queued))
+
+    def run_rescan(self, unit_key: str) -> None:
+        if not self._acquire():
+            logger.info("查漏补缺：已有任务进行中，跳过单项重扫")
+            return
+        try:
+            self._stop_event.clear()
+            self._last_error = ""
+            unit = self._find_unit(unit_key)
+            if not unit:
+                raise RuntimeError("条目不存在，请重新扫描")
+            config = self._config
+            subscribed_map = None
+            if config["tv_check_mode"] == "subscribed" and unit["kind"] == "tv":
+                subscribed_map = self._load_subscriptions()
+            reader = EmbyReader()
+            libraries = reader.libraries()
+            wanted = set(config["libraries"])
+            if wanted:
+                libraries = [lib for lib in libraries if lib["name"] in wanted]
+                if not libraries:
+                    raise RuntimeError("配置的媒体库均不存在，单项重扫中止并保留原结果")
+            state = self._state()
+            ignore_rules = state["ignore_rules"]
+            deadline = date.today() - timedelta(days=config["air_buffer_days"])
+            stats: Dict[str, Any] = {"series": 0, "series_no_tmdb": 0, "movies": 0,
+                                     "movies_no_tmdb": 0, "collections": 0}
+            errors: List[str] = []
+            self._progress = f"重新扫描 {unit.get('title') or ''}"
+            if unit["kind"] == "tv":
+                tv_libs = [lib for lib in libraries
+                           if lib["collection_type"] in ("tvshows", "")]
+                new_units, new_exempt = self._scan_tv(
+                    reader, tv_libs, ignore_rules, deadline, subscribed_map,
+                    stats, errors, exempt_restored=set(state["exempt_restored"]),
+                    only_tmdb_id=str(unit["tmdb_id"]))
+                if not stats.get("found"):
+                    raise RuntimeError(
+                        f"库中未找到《{unit.get('title')}》，保留原结果")
+                if new_exempt:
+                    merged_rules, added, _ = merge_scanner_records(
+                        state["ignore_rules"], new_exempt)
+                    state["ignore_rules"] = merged_rules
+                    logger.info(f"查漏补缺：单项重扫完结自动免检新增 {added} 部")
+            else:
+                movie_libs = [lib for lib in libraries
+                              if lib["collection_type"] in ("movies", "")]
+                new_units = self._scan_collections(
+                    reader, movie_libs, stats, errors, ignore_rules, deadline,
+                    only_collection=(str(unit.get("collection_id") or ""),
+                                     unit.get("collection_name") or "",
+                                     unit.get("libraries") or []))
+            if self._stop_event.is_set():
+                self._progress = "已停止"
+                logger.info("查漏补缺：单项重扫被停止，保留原结果")
+                return
+            if errors:
+                raise RuntimeError("；".join(errors[:3]))
+            report = self.get_data(REPORT_KEY) or {}
+            def _is_target(u):
+                if unit["kind"] == "tv":
+                    return u.get("kind") == "tv" and \
+                        str(u.get("tmdb_id")) == str(unit["tmdb_id"])
+                return u.get("kind") == "collection" and \
+                    str(u.get("collection_id") or "") == str(unit.get("collection_id") or "")
+            old_keys = {u["key"] for u in report.get("units") or [] if _is_target(u)}
+            units = merge_rescan_units(
+                report.get("units") or [], unit["kind"], str(unit["tmdb_id"]),
+                str(unit.get("collection_id") or ""), new_units)
+            self.save_data(REPORT_KEY, recount_report({**report, "units": units}))
+            new_keys = {u["key"] for u in units if _is_target(u)}
+            for key in old_keys | new_keys:
+                self._candidate_cache.pop(key, None)
+            state["dismissed"] = [k for k in state["dismissed"]
+                                  if k not in old_keys]
+            self.save_data(STATE_KEY, state)
+            logger.info(f"查漏补缺：单项重扫完成 {unit.get('title')}，"
+                        f"该条目现 {len(new_units)} 项缺失")
+        except Exception as err:
+            self._last_error = str(err)
+            logger.error(f"查漏补缺：单项重扫失败：{err}", exc_info=True)
+        finally:
+            if self._progress != "已停止":
+                self._progress = ""
+            self._lock.release()
 
     def api_revoke_records(self, payload: RevokeRequest) -> Response[ReportData]:
         if not payload.confirmed:
@@ -426,7 +682,7 @@ class MediaGapFinder(_PluginBase):
             self._last_error = ""
             config = self._config
             subscribed_map: Optional[Dict[str, Dict[int, int]]] = None
-            if config["only_subscribed"]:
+            if config["tv_check_mode"] == "subscribed":
                 subscribed_map = self._load_subscriptions()
             reader = EmbyReader()
             libraries = reader.libraries()
@@ -449,8 +705,17 @@ class MediaGapFinder(_PluginBase):
             if config["check_tv"]:
                 tv_libs = [lib for lib in libraries
                            if lib["collection_type"] in ("tvshows", "")]
-                units.extend(self._scan_tv(reader, tv_libs, ignore_rules, deadline,
-                                           subscribed_map, stats, errors))
+                tv_units, new_exempt = self._scan_tv(
+                    reader, tv_libs, ignore_rules, deadline,
+                    subscribed_map, stats, errors,
+                    exempt_restored=set(state["exempt_restored"]))
+                units.extend(tv_units)
+                if new_exempt:
+                    merged_rules, added, _ = merge_scanner_records(
+                        state["ignore_rules"], new_exempt)
+                    state["ignore_rules"] = merged_rules
+                    stats["completed_exempt_added"] = added
+                    logger.info(f"查漏补缺：完结自动免检新增 {added} 部")
             if self._stop_event.is_set():
                 self._progress = "已停止"
                 logger.info("查漏补缺：扫描被停止，保留上次报告")
@@ -465,13 +730,18 @@ class MediaGapFinder(_PluginBase):
                 return
             units.sort(key=lambda u: (u["kind"], u["title"], u.get("season") or 0))
             previous = self.get_data(REPORT_KEY) or {}
-            previous_keys = {u["key"] for u in previous.get("units") or []}
-            new_units = [u for u in units if u["key"] not in previous_keys]
+            previous_missing = {u["key"]: set(u.get("missing") or [])
+                                for u in previous.get("units") or []}
+            # 通知只报新增：新单元，或已有单元新增的缺集（集级做差）
+            new_units = [u for u in units
+                         if u["key"] not in previous_missing
+                         or set(u.get("missing") or []) - previous_missing[u["key"]]]
             report = {
                 "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "duration": round(time.time() - started, 1),
                 "libraries": [lib["name"] for lib in libraries],
-                "only_subscribed": bool(config["only_subscribed"]),
+                "only_subscribed": config["tv_check_mode"] == "subscribed",
+                "tv_check_mode": config["tv_check_mode"],
                 "stats": stats, "errors": errors,
                 "tv_units": sum(1 for u in units if u["kind"] == "tv"),
                 "collection_units": sum(1 for u in units if u["kind"] == "collection"),
@@ -503,7 +773,9 @@ class MediaGapFinder(_PluginBase):
             self._lock.release()
 
     def _scan_tv(self, reader, libraries, ignore_rules, deadline,
-                 subscribed_map, stats, errors) -> List[Dict[str, Any]]:
+                 subscribed_map, stats, errors, exempt_restored=None,
+                 only_tmdb_id=None):
+        """返回 (缺失单元, 新完结免检记录)。"""
         series: Dict[str, Dict[str, Any]] = {}
         for library in libraries:
             if self._stop_event.is_set():
@@ -542,16 +814,22 @@ class MediaGapFinder(_PluginBase):
                 for season, eps in (episodes_by_series.get(str(item.get("Id"))) or {}).items():
                     entry["existing"].setdefault(season, set()).update(eps)
         stats["series"] = len(series)
+        if only_tmdb_id:
+            stats["found"] = 1 if str(only_tmdb_id) in series else 0
+            series = {k: v for k, v in series.items()
+                      if k == str(only_tmdb_id)}
         if subscribed_map is not None:
             series = {k: v for k, v in series.items() if k in subscribed_map}
         units: List[Dict[str, Any]] = []
+        new_exempt: List[Dict[str, Any]] = []
         done = 0
         pool = ThreadPoolExecutor(max_workers=self._config["concurrency"])
         try:
             futures = {
                 pool.submit(self._check_series, entry, ignore_rules, deadline,
                             (subscribed_map or {}).get(entry["tmdb_id"])
-                            if subscribed_map is not None else None): entry
+                            if subscribed_map is not None else None,
+                            exempt_restored or set()): entry
                 for entry in series.values()
             }
             for future in as_completed(futures):
@@ -561,15 +839,19 @@ class MediaGapFinder(_PluginBase):
                 entry = futures[future]
                 self._progress = f"查剧集 {done}/{len(series)} {entry['title']}"
                 try:
-                    units.extend(future.result())
+                    series_units, exempt = future.result()
+                    units.extend(series_units)
+                    if exempt:
+                        new_exempt.append(exempt)
                 except Exception as err:
                     errors.append(f"{entry['title']}：{err}")
         finally:
             pool.shutdown(wait=not self._stop_event.is_set(), cancel_futures=True)
-        return units
+        return units, new_exempt
 
     def _check_series(self, entry, ignore_rules, deadline,
-                      subscribed_seasons) -> List[Dict[str, Any]]:
+                      subscribed_seasons, exempt_restored=None):
+        """返回 (缺失单元, 完结免检记录或 None)。"""
         tmdb_id = entry["tmdb_id"]
         chain = TmdbChain()
         seasons = chain.tmdb_seasons(tmdbid=int(tmdb_id)) or []
@@ -592,17 +874,31 @@ class MediaGapFinder(_PluginBase):
         rows = judge_series(
             tmdb_id, tmdb_episodes, entry["existing"], ignore_rules, deadline,
             include_specials=self._config["include_specials"],
-            subscribed_seasons=subscribed_seasons)
+            subscribed_seasons=subscribed_seasons,
+            only_existing_seasons=self._config["tv_check_mode"] == "existing")
         if not rows:
-            return []
+            return [], None
         poster = ""
         overview = ""
+        status = ""
         try:
             info = chain.tmdb_info(tmdbid=int(tmdb_id), mtype=MediaType.TV) or {}
             poster = poster_url(info.get("poster_path"))
             overview = str(info.get("overview") or "")
+            status = str(info.get("status") or "")
         except Exception:
             pass
+        # 完结自动免检（融合缺集扫描，默认关）：已完结且仍有缺集 → 整剧忽略，
+        # 不再展示；用户删除该规则后记入 exempt_restored，不再自动加回。
+        if (self._config["completed_exempt_enabled"]
+                and tmdb_id not in (exempt_restored or set())
+                and is_ended_status(status)):
+            return [], {
+                "key": tmdb_id, "media_id": tmdb_id,
+                "title": entry["title"], "year": entry["year"],
+                "type": "completed",
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
         units = []
         for row in rows:
             meta = season_meta.get(row["season"]) or {}
@@ -611,7 +907,9 @@ class MediaGapFinder(_PluginBase):
                 "kind": "tv",
                 "tmdb_id": tmdb_id,
                 "title": entry["title"], "year": entry["year"],
-                "poster": meta.get("poster") or poster,
+                # 卡片海报整剧优先：季海报常为 3:4（如 300x400），与 2:3 卡框
+                # 不合会 letterbox 留黑边；整剧海报多为标准 2:3，季海报兜底。
+                "poster": poster or meta.get("poster") or "",
                 "overview": meta.get("overview") or overview,
                 "first_air_date": meta.get("air_date") or "",
                 "libraries": entry["libraries"],
@@ -628,9 +926,10 @@ class MediaGapFinder(_PluginBase):
                 "subscribe_start_episode": row["subscribe_start_episode"],
                 "episode_names": row["episode_names"],
             })
-        return units
+        return units, None
 
-    def _scan_collections(self, reader, libraries, stats, errors, ignore_rules=None, deadline=None) -> List[Dict[str, Any]]:
+    def _scan_collections(self, reader, libraries, stats, errors, ignore_rules=None,
+                          deadline=None, only_collection=None) -> List[Dict[str, Any]]:
         owned: Dict[str, Dict[str, Any]] = {}
         for library in libraries:
             if self._stop_event.is_set():
@@ -652,6 +951,12 @@ class MediaGapFinder(_PluginBase):
                     entry["libraries"].append(library["name"])
         stats["movies"] = len(owned)
         collections: Dict[str, Dict[str, Any]] = {}
+        if only_collection:
+            cid, cname, clibs = only_collection
+            collections[str(cid)] = {"name": cname, "libraries": list(clibs or [])}
+            stats["collections"] = 1
+            return self._collection_units(collections, owned, ignore_rules,
+                                          deadline, errors)
 
         def lookup(tmdb_id: str):
             info = TmdbChain().tmdb_info(tmdbid=int(tmdb_id), mtype=MediaType.MOVIE) or {}
@@ -684,6 +989,11 @@ class MediaGapFinder(_PluginBase):
         finally:
             pool.shutdown(wait=not self._stop_event.is_set(), cancel_futures=True)
         stats["collections"] = len(collections)
+        return self._collection_units(collections, owned, ignore_rules,
+                                      deadline, errors)
+
+    def _collection_units(self, collections, owned, ignore_rules,
+                          deadline, errors) -> List[Dict[str, Any]]:
         units: List[Dict[str, Any]] = []
         owned_ids = set(owned)
         for collection_id, entry in collections.items():
@@ -823,7 +1133,7 @@ class MediaGapFinder(_PluginBase):
         if is_tv and int(unit.get("season") or 0) == 0:
             return {"success": False, "status": "skipped", "subscribe_id": None,
                     "start_episode": start_episode,
-                    "message": "特别篇（第 0 季）不支持按季订阅，避免误订整剧，请用 MP 搜索补齐"}
+                    "message": "特别篇（第 0 季）不支持按季订阅，避免误订整剧，请用搜索补齐"}
         if existing_map is not None:
             seasons = existing_map.get(str(unit["tmdb_id"])) or {}
             if seasons and (not is_tv or int(unit.get("season") or 0) in seasons
@@ -955,8 +1265,8 @@ class MediaGapFinder(_PluginBase):
         state = self._state()
         if report:
             dismissed = set(state["dismissed"])
-            report = {**report, "units": [u for u in report.get("units") or []
-                                          if u["key"] not in dismissed]}
+            report = recount_report({**report, "units": [
+                u for u in report.get("units") or [] if u["key"] not in dismissed]})
         return ReportData(
             running=self._is_running(), progress=self._progress,
             last_error=self._last_error, report=report,
@@ -974,11 +1284,16 @@ class MediaGapFinder(_PluginBase):
             if isinstance(record, dict) and str(record.get("subscribe_id") or "").isdigit():
                 records.append(record)
         last_action = state.get("last_action")
+        scanner_merge = state.get("scanner_merge")
         return {
             "ignore_rules": normalize_ignore_rules(state.get("ignore_rules")),
             "dismissed": [str(k) for k in state.get("dismissed") or []],
             "last_action": last_action if isinstance(last_action, dict) else None,
             "subscribe_records": records[:500],
+            "exempt_restored": sorted({
+                str(x) for x in state.get("exempt_restored") or []
+                if str(x).isdigit()}),
+            "scanner_merge": scanner_merge if isinstance(scanner_merge, dict) else None,
         }
 
     def _find_unit(self, unit_key: str) -> Optional[Dict[str, Any]]:

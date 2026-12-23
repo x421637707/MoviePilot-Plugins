@@ -22,7 +22,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "libraries": [],            # 不选 = 全部媒体库
     "check_tv": True,           # 检查剧集缺季/缺集
     "check_collection": True,   # 检查电影合集缺片
-    "only_subscribed": False,   # 只查 MP 订阅中的季
+    # 剧集检查范围三选一：all 全部缺失（含整季）/ existing 仅库中已有季 /
+    # subscribed 仅 MP 订阅中的季。only_subscribed 为旧版兼容字段（派生）。
+    "tv_check_mode": "all",
+    "only_subscribed": False,
+    "completed_exempt_enabled": False,  # 完结剧自动免检（融合缺集扫描，默认关）
     "concurrency": 4,
     "air_buffer_days": 1,       # 播出后缓冲天数，防时区/入库延迟误报
     "include_specials": False,  # 是否查第 0 季（特别篇）
@@ -38,6 +42,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 # show 整剧 / season 整季 / from_episode 从第 N 集起查 /
 # movie 合集缺片单片永久忽略 / collection 整个合集永久忽略
 IGNORE_TYPES = ("show", "season", "from_episode", "movie", "collection")
+
+TV_CHECK_MODES = ("all", "existing", "subscribed")
+
+ENDED_STATUSES = {"ended", "canceled", "cancelled", "完结", "已完结", "ended series"}
+
+
+def is_ended_status(status: Any) -> bool:
+    return str(status or "").strip().lower() in ENDED_STATUSES
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -56,6 +68,10 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
     check_collection = bool(raw.get("check_collection", True))
     if not check_tv and not check_collection:
         check_tv = True  # 至少保留一种检查类型
+    # 旧配置迁移：无 tv_check_mode 时，only_subscribed=True → subscribed，否则 all
+    tv_check_mode = str(raw.get("tv_check_mode") or "").strip()
+    if tv_check_mode not in TV_CHECK_MODES:
+        tv_check_mode = "subscribed" if raw.get("only_subscribed") else "all"
     return {
         "enabled": bool(raw.get("enabled")),
         "notify": bool(raw.get("notify", True)),
@@ -63,7 +79,9 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
         "libraries": [str(x) for x in libraries],
         "check_tv": check_tv,
         "check_collection": check_collection,
-        "only_subscribed": bool(raw.get("only_subscribed")),
+        "tv_check_mode": tv_check_mode,
+        "only_subscribed": tv_check_mode == "subscribed",
+        "completed_exempt_enabled": bool(raw.get("completed_exempt_enabled")),
         "concurrency": min(16, max(1, _as_int(raw.get("concurrency"), 4))),
         "air_buffer_days": max(0, _as_int(raw.get("air_buffer_days"), 1)),
         "include_specials": bool(raw.get("include_specials")),
@@ -109,8 +127,45 @@ def normalize_ignore_rules(raw: Any) -> List[Dict[str, Any]]:
             "start_episode": max(1, _as_int(entry.get("start_episode"), 1))
             if rule_type == "from_episode" else 0,
             "created_at": str(entry.get("created_at") or ""),
+            # 来源：manual 手动屏蔽 / completed 完结免检 / scanner_merged 合并导入
+            "source": str(entry.get("source") or ""),
         }
     return sorted(by_key.values(), key=lambda r: r["created_at"], reverse=True)
+
+
+def merge_scanner_records(
+    existing_rules: List[Dict[str, Any]],
+    scanner_records: List[Dict[str, Any]],
+):
+    """把缺集扫描的屏蔽/完结免检记录合并进忽略规则（整剧忽略）。
+
+    scanner_records: [{key/media_id, title, type: manual|completed, created_at}]
+    按 TMDB ID 去重：已有整剧忽略规则的不重复添加。返回 (规则, 新增数, 跳过数)。
+    """
+    rules = normalize_ignore_rules(existing_rules)
+    have_show = {r["tmdb_id"] for r in rules if r["type"] == "show"}
+    added = skipped = 0
+    for record in scanner_records or []:
+        if not isinstance(record, dict):
+            skipped += 1
+            continue
+        tmdb_id = str(record.get("media_id") or record.get("key") or "").strip()
+        if not tmdb_id.isdigit() or tmdb_id in have_show:
+            skipped += 1
+            continue
+        source = "completed" if record.get("type") == "completed" else "manual"
+        rules.append({
+            "tmdb_id": tmdb_id,
+            "title": str(record.get("title") or ""),
+            "type": "show",
+            "season": 0,
+            "start_episode": 0,
+            "created_at": str(record.get("created_at") or ""),
+            "source": source,
+        })
+        have_show.add(tmdb_id)
+        added += 1
+    return normalize_ignore_rules(rules), added, skipped
 
 
 def parse_air_date(value: Any) -> Optional[date]:
@@ -147,6 +202,7 @@ def judge_series(
     deadline: date,
     include_specials: bool = False,
     subscribed_seasons: Optional[Dict[int, int]] = None,
+    only_existing_seasons: bool = False,
 ) -> List[Dict[str, Any]]:
     """判定一部剧各季缺失。
 
@@ -154,6 +210,8 @@ def judge_series(
     existing: {季: {已有集号}}
     subscribed_seasons: 只查订阅中的季时 {季: 起始集}，季 0 表示全部季；
         为 None 表示全查。
+    only_existing_seasons: 仅库中已有季——该季在库里至少有一集才查内部
+        断层，整季全缺不报（融合缺集扫描的断层口径）。
     返回缺失季行列表（无缺失为空）。
     """
     rules = [r for r in ignore_rules if r["tmdb_id"] == str(tmdb_id)]
@@ -162,6 +220,23 @@ def judge_series(
     ignored_seasons = {r["season"] for r in rules if r["type"] == "season"}
     from_episode = {r["season"]: r["start_episode"]
                     for r in rules if r["type"] == "from_episode"}
+
+    # TMDB 绝对集号识别：部分剧（如越狱兔）S2 起集号不重置、按全剧
+    # 连续编号（S2=14-26、S3=27-39…），而 Emby 多为季内编号（每季
+    # 1-13）。不归一化会让已有集与已播集交集为空、误判整季缺失只缺
+    # 首集。判据：本季最小集号恰等于此前各季（不含特别篇）集数总和+1
+    # 且 >1。是否归一化再看 Emby 已有集证据（见循环内）：已有集命中
+    # 原始绝对号说明库里也是绝对编号，保持原样不归一。
+    absolute_offsets: Dict[int, int] = {}
+    cumulative = 0
+    for season in sorted(tmdb_episodes):
+        numbers = sorted({_as_int(ep.get("episode_number"))
+                          for ep in tmdb_episodes.get(season) or []
+                          if _as_int(ep.get("episode_number")) > 0})
+        if season >= 1 and numbers:
+            if numbers[0] > 1 and numbers[0] == cumulative + 1:
+                absolute_offsets[season] = numbers[0] - 1
+            cumulative += len(numbers)
 
     rows: List[Dict[str, Any]] = []
     for season in sorted(tmdb_episodes):
@@ -177,19 +252,47 @@ def judge_series(
                 start_episode = max(start_episode, subscribed_seasons[0] or 1)
             else:
                 continue
-        aired: List[int] = []
+        dated: List[int] = []
+        dated_dates: List[date] = []
+        undated: List[int] = []
         episode_names: Dict[int, str] = {}
         for episode in tmdb_episodes.get(season) or []:
             number = _as_int(episode.get("episode_number"))
-            air_date = parse_air_date(episode.get("air_date"))
-            if number <= 0 or air_date is None or air_date > deadline:
+            if number <= 0:
                 continue
-            aired.append(number)
+            air_date = parse_air_date(episode.get("air_date"))
+            if air_date is None:
+                undated.append(number)
+            elif air_date <= deadline:
+                dated.append(number)
+                dated_dates.append(air_date)
+            else:
+                continue
             episode_names[number] = str(episode.get("name") or "")
+        aired = list(dated)
+        # 老剧 TMDB 数据不全形态：整季只有首集有播出日期、其余无日期
+        # （越狱兔 S1-S5 每季 12/13 集无日期）。无日期集占多数且最早
+        # 已播日期距今超过一年时，按已播处理；新季刚开播（日期新）或
+        # 无日期只是少数（在播季未来集）时仍不算已播，防误报。
+        if (undated and dated_dates and len(undated) > len(dated)
+                and (deadline - min(dated_dates)).days > 365):
+            aired.extend(undated)
         aired = sorted(set(aired))
         if not aired:
             continue
         have = {int(n) for n in (existing.get(season) or set()) if int(n) > 0}
+        offset = absolute_offsets.get(season, 0)
+        if offset and not (have & set(aired)):
+            # 库里无原始绝对号命中：归一化为季内编号再判定（已有季内
+            # 编号命中时整季齐全自然消失；真缺整季时缺失报季内集号，
+            # 订阅起订集也正确）。已有集命中绝对号时不进此分支。
+            aired = sorted({n - offset for n in aired if n > offset})
+            episode_names = {n - offset: name for n, name in episode_names.items()
+                             if n > offset}
+            if not aired:
+                continue
+        if only_existing_seasons and not have:
+            continue
         missing = [ep for ep in aired if ep >= start_episode and ep not in have]
         if not missing:
             continue
@@ -241,6 +344,35 @@ def collection_missing(
             continue
         missing.append({**part, "tmdb_id": tmdb_id})
     return missing
+
+
+def recount_report(report: Dict[str, Any]) -> Dict[str, Any]:
+    """按 units 重算报告计数（tv/collection/缺集总数），返回新 dict。"""
+    units = report.get("units") or []
+    return {**report,
+            "tv_units": sum(1 for u in units if u.get("kind") == "tv"),
+            "collection_units": sum(1 for u in units if u.get("kind") == "collection"),
+            "total_missing_episodes": sum(len(u.get("missing") or []) for u in units)}
+
+
+def merge_rescan_units(old_units: List[Dict[str, Any]], kind: str,
+                       tmdb_id: str, collection_id: str,
+                       new_units: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """单剧/单合集重扫合并：删旧报告中同剧（全部季）或同合集单元，换入新单元。
+
+    new_units 为空表示已补齐/被忽略，旧卡随之消失。结果按全量扫描同键排序。
+    """
+    def is_target(unit: Dict[str, Any]) -> bool:
+        if kind == "tv":
+            return unit.get("kind") == "tv" and str(unit.get("tmdb_id")) == str(tmdb_id)
+        return unit.get("kind") == "collection" and \
+            str(unit.get("collection_id") or "") == str(collection_id)
+
+    kept = [u for u in old_units or [] if not is_target(u)]
+    merged = kept + list(new_units or [])
+    merged.sort(key=lambda u: (u.get("kind") or "", u.get("title") or "",
+                               u.get("season") or 0))
+    return merged
 
 
 def cap_units(units: List[Dict[str, Any]], limit: int):
