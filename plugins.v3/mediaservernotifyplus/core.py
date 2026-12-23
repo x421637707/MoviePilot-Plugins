@@ -319,6 +319,17 @@ WASH_OVERLAP_SECONDS = 300
 WASH_CANDIDATE_LOG_LIMIT = 200
 WASH_FIRST_DELAY_SECONDS = 60
 
+# 跨类型残留去重：删掉唯一一季后 Series 父条目成空壳，全库校验数小时
+# 后移除空壳再发 library.deleted，渲染成第二次「已删除整剧」（2026-12-22
+# 《吞噬星空 合集篇》实锤，间隔约 4 小时 56 分，无 Folder 事件）。
+# 记录近期 Season/Episode（及聚合的部分移除）删除，窗口内同剧 Series
+# 整剧删除视为残留清理抑制并记日志。误杀面：窗口内先删季/集、再主动
+# 连删整剧时第二条被吞（第一条已告知）；多季剧删一季不成空壳，但若
+# 窗口内又删整剧同样命中此误杀面。状态读写失败一律 fail-open 照常发。
+RESIDUAL_LOG_PREFIX = "[residual-dedup]"
+RESIDUAL_WINDOW_SECONDS = 48 * 3600
+RESIDUAL_MAX_RECORDS = 500
+
 
 def _wash_hash(value: Any) -> str:
     text = str(value or "")
@@ -627,6 +638,11 @@ class MediaServerNotifyCore:
             context["_generation"] = generation
             if action not in {"auth_success", "auth_failed", "test"}:
                 self._match_library(info, context)
+            if action == "library_deleted" and self._residual_delete_gate(
+                    info, context):
+                # 残留 Series 空壳删除被抑制：不占去重键、不记诊断日志，
+                # 抑制原因已由 _residual_delete_gate 记一条明确日志。
+                return
             if self._is_duplicate(info, action, context):
                 return
             if action in {"library_added", "library_deleted"} and not str(
@@ -716,6 +732,262 @@ class MediaServerNotifyCore:
             "入库/删除通知季集解析为空，记录 payload 格式以便校准解析："
             f"action={action} Title={title!r} Description首行={first_line!r}"
         )
+
+    # 跨类型残留去重（见 RESIDUAL_* 常量处说明）。本组方法绝不抛错
+    # 中断事件处理：任何异常都记日志并 fail-open（照常发通知）。
+    def _residual_now(self) -> float:
+        return time.time()
+
+    @staticmethod
+    def _residual_normalize_name(value: Any) -> str:
+        text = str(value or "").strip().casefold()
+        return re.sub(r"\s+", "", text)
+
+    @classmethod
+    def _residual_identity(
+        cls, info: Any, context: Mapping[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """分类删除事件并提取剧身份；无法可靠判定时返回 None。
+
+        kind 取值：season / episode / partial（聚合的部分移除，Item 为
+        Series 级但带季集或数量）为先行记录；series_whole（Series 级
+        且无季集无数量，或整剧措辞判定命中）为可抑制对象。Movie、
+        Folder 及其它类型返回 None，永不记录、永不抑制。
+        身份优先 SeriesId 类稳定标识，剧名规范化后作兜底；Season 的
+        Name 是季名、Episode 的 Name 是集名，无 SeriesName 时剧名
+        留空，不拿季名/集名冒充剧名。
+        """
+        item = cls._raw_item(info)
+        raw = cls._raw_object(info)
+        item_type = str(item.get("Type") or "").strip().lower()
+        if item_type in {"movie", "folder"}:
+            return None
+        series_name = cls._first_text(
+            item.get("SeriesName"), item.get("grandparentTitle"),
+            raw.get("SeriesName"),
+        )
+        item_name = cls._first_text(item.get("Name"), item.get("title"))
+        title = str(context.get("title") or "").strip()
+
+        def ids(*values: Any) -> List[str]:
+            result: List[str] = []
+            for value in values:
+                text = str(value).strip() if value not in (None, "") else ""
+                if text and text not in result:
+                    result.append(text)
+            return result
+
+        if item_type == "season":
+            kind = "season"
+            identity_ids = ids(
+                item.get("SeriesId"), item.get("seriesId"),
+                item.get("grandparentRatingKey"), item.get("ParentId"),
+                item.get("parentId"),
+            )
+            name = series_name or cls._first_text(item.get("parentTitle"))
+        elif item_type == "episode":
+            kind = "episode"
+            identity_ids = ids(
+                item.get("SeriesId"), item.get("seriesId"),
+                item.get("grandparentRatingKey"),
+            )
+            name = series_name
+        elif item_type in {"series", "show"}:
+            partial = bool(
+                str(context.get("season_episode") or "").strip()
+                or str(context.get("file_count") or "").strip()
+            )
+            kind = "partial" if partial else "series_whole"
+            identity_ids = ids(
+                item.get("Id"), item.get("ratingKey"),
+                item.get("SeriesId"), item.get("seriesId"),
+            )
+            name = series_name or item_name or title
+        elif context.get("_whole_series_deleted"):
+            # Item 类型缺失但整剧措辞判定命中（见 _is_whole_series_deleted）。
+            kind = "series_whole"
+            identity_ids = ids(
+                item.get("Id"), item.get("ratingKey"),
+                item.get("SeriesId"), item.get("seriesId"),
+            )
+            name = series_name or item_name or title
+        elif str(getattr(info, "item_type", "") or "").upper() in {"TV", "SHOW"} and (
+            getattr(info, "season_id", None) is not None
+            or getattr(info, "episode_id", None) is not None
+            or str(context.get("season_episode") or "").strip()
+            or str(context.get("file_count") or "").strip()
+        ):
+            # 类型缺失的剧集类部分移除（聚合形态）：Id 可能是 Series 级。
+            kind = "partial"
+            identity_ids = ids(
+                item.get("SeriesId"), item.get("seriesId"),
+                item.get("grandparentRatingKey"), item.get("Id"),
+                item.get("ratingKey"),
+            )
+            name = series_name or item_name or title
+        else:
+            return None
+        normalized = cls._residual_normalize_name(name)
+        if not identity_ids and not normalized:
+            return None
+        return {
+            "kind": kind,
+            "ids": identity_ids,
+            "name": normalized,
+            "display": name or title,
+            "server": str(context.get("server") or "").strip(),
+            "channel": str(context.get("channel") or "").strip(),
+        }
+
+    @staticmethod
+    def _residual_same_series(
+        record: Mapping[str, Any], identity: Mapping[str, Any]
+    ) -> bool:
+        """先行记录与当前事件是否同剧：服务器/渠道都已知时必须一致
+        （多服务器/多库同名剧不串扰；任一侧缺失时不作区分依据）；
+        两侧都有稳定 Id 时必须相交（同名不同 Id 视为不同剧）；
+        否则以规范化剧名相等为准。"""
+        for key in ("server", "channel"):
+            recorded = str(record.get(key) or "").strip().casefold()
+            current = str(identity.get(key) or "").strip().casefold()
+            if recorded and current and recorded != current:
+                return False
+        recorded_ids = {str(value) for value in record.get("ids") or [] if value}
+        current_ids = {str(value) for value in identity.get("ids") or [] if value}
+        if recorded_ids and current_ids:
+            return bool(recorded_ids & current_ids)
+        recorded_name = str(record.get("name") or "")
+        current_name = str(identity.get("name") or "")
+        return bool(recorded_name and current_name
+                    and recorded_name == current_name)
+
+    def _residual_load_records(
+        self, now: float
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """读状态并在内存中剔除超窗记录；返回 (记录, 读取是否可靠)。
+
+        读取抛错或格式损坏返回 ([], False)，调用方 fail-open；
+        绝不因状态文件损坏吞通知。
+        """
+        try:
+            state = self._residual_state_load()
+        except Exception as error:
+            self._log_info(
+                f"{RESIDUAL_LOG_PREFIX} 状态读取失败，fail-open 照常通知："
+                f"{type(error).__name__}: {error}")
+            return [], False
+        if state is None:
+            return [], True
+        if not isinstance(state, Mapping) or not isinstance(
+                state.get("records"), list):
+            self._log_info(
+                f"{RESIDUAL_LOG_PREFIX} 状态损坏或格式不符，"
+                "fail-open 照常通知")
+            return [], False
+        records: List[Dict[str, Any]] = []
+        for record in state["records"]:
+            if not isinstance(record, Mapping):
+                continue
+            try:
+                timestamp = float(record.get("ts"))
+            except (TypeError, ValueError):
+                continue
+            age = now - timestamp
+            if age > RESIDUAL_WINDOW_SECONDS or age < -300:
+                continue
+            records.append(dict(record))
+        return records, True
+
+    def _residual_save_records(self, records: List[Dict[str, Any]]) -> bool:
+        try:
+            self._residual_state_save({"version": 1, "records": records})
+            return True
+        except Exception as error:
+            self._log_info(
+                f"{RESIDUAL_LOG_PREFIX} 状态写入失败，fail-open 照常通知："
+                f"{type(error).__name__}: {error}")
+            return False
+
+    def _residual_delete_gate(
+        self, info: Any, context: Mapping[str, Any]
+    ) -> bool:
+        """删除事件残留门：先行季/集删除只记录不拦截；窗口内同剧
+        Series 整剧删除抑制（返回 True）并记日志。抑制后消费该条
+        记录（同一先行删除只抑制一次，窗口内重新入库再真删整剧
+        不被旧记录吞）。任何失败都 fail-open 返回 False。"""
+        try:
+            identity = self._residual_identity(info, context)
+            if identity is None:
+                return False
+            now = self._residual_now()
+            records, load_ok = self._residual_load_records(now)
+            if identity["kind"] != "series_whole":
+                # 先行记录：状态损坏时以新记录覆盖自愈；写入失败只
+                # 记日志，本条通知照常发送（后续空壳可能漏抑制）。
+                merged = False
+                for record in records:
+                    if self._residual_same_series(record, identity):
+                        record["ts"] = now
+                        record["kind"] = identity["kind"]
+                        known = [str(v) for v in record.get("ids") or [] if v]
+                        for value in identity["ids"]:
+                            if value not in known:
+                                known.append(value)
+                        record["ids"] = known
+                        if identity["name"]:
+                            record["name"] = identity["name"]
+                        if identity["display"]:
+                            record["display"] = identity["display"]
+                        for key in ("server", "channel"):
+                            if identity[key]:
+                                record[key] = identity[key]
+                        merged = True
+                        break
+                if not merged:
+                    records.append({
+                        "ids": list(identity["ids"]),
+                        "name": identity["name"],
+                        "display": identity["display"],
+                        "server": identity["server"],
+                        "channel": identity["channel"],
+                        "kind": identity["kind"],
+                        "ts": now,
+                    })
+                records.sort(key=lambda record: float(record.get("ts") or 0))
+                self._residual_save_records(records[-RESIDUAL_MAX_RECORDS:])
+                try:
+                    self._log_debug(
+                        f"{RESIDUAL_LOG_PREFIX} 已记录{identity['kind']}删除："
+                        f"{identity['display']}")
+                except Exception:
+                    pass
+                return False
+            if not load_ok:
+                return False
+            for index, record in enumerate(records):
+                if not self._residual_same_series(record, identity):
+                    continue
+                age_hours = (now - float(record.get("ts") or now)) / 3600
+                remaining = records[:index] + records[index + 1:]
+                if not self._residual_save_records(remaining):
+                    # 消费写入失败同样 fail-open：宁可多发一条，
+                    # 不凭未能落盘的状态吞通知。
+                    return False
+                self._log_info(
+                    f"{RESIDUAL_LOG_PREFIX} 已抑制残留 Series 删除通知："
+                    f"{identity['display'] or record.get('display') or ''}"
+                    f"（{age_hours:.1f} 小时前删过季/集，判定为 Series "
+                    "空壳清理，不重复通知）")
+                return True
+            return False
+        except Exception as error:
+            try:
+                self._log_info(
+                    f"{RESIDUAL_LOG_PREFIX} 残留判定失败，fail-open 照常通知："
+                    f"{type(error).__name__}: {error}")
+            except Exception:
+                pass
+            return False
 
     def _begin_operation(self) -> Optional[int]:
         with self._condition:
@@ -1566,6 +1838,12 @@ class MediaServerNotifyCore:
 
     def _wash_state_save(self, state: Dict[str, Any]) -> None:
         self._wash_memory_state = state
+
+    def _residual_state_load(self) -> Optional[Dict[str, Any]]:
+        return getattr(self, "_residual_memory_state", None)
+
+    def _residual_state_save(self, state: Dict[str, Any]) -> None:
+        self._residual_memory_state = state
 
     def _server_options(self) -> List[Dict[str, str]]:
         raise NotImplementedError

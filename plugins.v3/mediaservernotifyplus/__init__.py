@@ -25,7 +25,7 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
     plugin_name = "媒体库通知（X魔改版）"
     plugin_desc = "极简配置可自定义的媒体库通知消息"
     plugin_icon = "mediaplay.png"
-    plugin_version = "3.1.15"
+    plugin_version = "3.1.16"
     plugin_author = "changzhanghs"
     author_url = "https://github.com/changzhanghs"
     plugin_config_prefix = "mediaservernotifyplus_"
@@ -297,6 +297,32 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
 
     def _wash_state_save(self, state: Dict[str, Any]) -> None:
         path = self._wash_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        with tmp.open("w", encoding="utf-8") as handle:
+            json.dump(state, handle, ensure_ascii=False)
+        tmp.replace(path)
+
+    # 跨类型残留去重状态：与洗版快照同一模式，get_data_path 下独立
+    # JSON + tmp 原子替换。读取损坏返回标记由 core fail-open，
+    # 下一次季/集删除记录时覆盖自愈。
+    def _residual_state_path(self) -> Path:
+        return Path(self.get_data_path()) / "residual_delete_state.json"
+
+    def _residual_state_load(self) -> Optional[Dict[str, Any]]:
+        path = self._residual_state_path()
+        if not path.exists():
+            return None
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except Exception as error:
+            logger.info(
+                f"[residual-dedup] 状态读取失败，fail-open 照常通知：{error}")
+            return {"corrupt": True}
+
+    def _residual_state_save(self, state: Dict[str, Any]) -> None:
+        path = self._residual_state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
         with tmp.open("w", encoding="utf-8") as handle:
