@@ -1,4 +1,4 @@
-# Emby元数据翻译（embymetatranslate）一期
+# Emby元数据翻译（embymetatranslate）
 
 豆瓣中文优先 + AI 兜底，翻译演员/角色/简介/分集简介（标题默认不翻），
 译文写神医 cachepro override json + Emby People API 回写，不写 nfo。
@@ -36,13 +36,26 @@ volumes:
   （覆盖缓存总是优先于联网刮削）/ 关闭。作者本机现行「在线刮削并缓存」，
   此模式下 override 译文是否仍被消费、会不会被联网刮削覆盖，以真机
   小样本实证结论为准（见部署报告）；插件不替用户改神医档位。
-- 作者本机源路径为 `Docker/embyserver/config/emby-cachepro`，2026-12-24
+- 作者本机源路径为 `Docker/embyserver/config/cachepro`（cachepro 为自定名），2026-12-24
   用户已批准给 MP 增加此挂载并与装插件合并同一次重建。
 
 ## 本地验证
 
-- core 纯逻辑单测 9/9 通过（翻译判定、override 生成/原子写+备份、缓存、上限、重试冷却、演员上限、质量分、分集）
+- core 纯逻辑单测 16/16 通过（翻译判定、override 生成/原子写+备份、缓存、上限、重试冷却、演员上限、质量分、分集、类型归一、自建不覆盖、库过滤 fail-closed）
 - 设置页用 MP 标准 Vuetify 网格（cols=12 / md 分栏，与 HRRedirect 同模式）；
   本地无 Playwright/Chromium，未做 mock 截图，真机硬刷新后需看手机端
 - 未验证：豆瓣接口实际返回、MP LLMHelper 真机调用、People 回写端点、
   TransferComplete 事件字段、override 写后神医消费效果——均需挂载拍板后真机小样本验证
+
+## 1.0.1（2026-12-24 真机入库实测修复）
+
+- Bug1 电影误判 tv：MP MediaType 的 str() 是 `MediaType.MOVIE`、value 是
+  「电影」，1.0.0 两种形态都命不中。改为归一判定覆盖枚举/value/name/中英文。
+- Bug2 新入库无 override 永远失败：神医只写普通缓存不生成 override。
+  改为不存在时插件自建——电影用 MP 内置 TMDB details（含 casts，与样本
+  all.json 同构）；剧集按季集自建分集文件（tv credits + 分集 meta，
+  主演 credits.cast 纳入翻译）。自建绝不覆盖已有文件，备份目录记
+  `.created.json` 新建标记可回滚删除；译文未取得不落盘，避免英文
+  override 冻结神医后续联网刮削。
+- Bug3 整理完成自动触发未做库过滤：改为按 Emby 查条目所在库，只处理
+  已选库，查不到归属 fail-closed 跳过并记日志。

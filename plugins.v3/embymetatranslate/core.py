@@ -152,11 +152,18 @@ def apply_movie_translations(
     return data, changed, people
 
 
-def collect_episode_texts(data: dict) -> Dict[str, List[str]]:
+def _episode_casts(data: dict) -> List[dict]:
+    """分集演员表：credits.cast（主演）+ guest_stars，样本两者都有。"""
+    credits = data.get("credits") or {}
+    return list(credits.get("cast") or []) + list(
+        credits.get("guest_stars") or data.get("guest_stars") or [])
+
+
+def collect_episode_texts(data: dict, max_actors: int = 30) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {"person": [], "character": [], "overview": []}
     if needs_translation(data.get("overview")):
         out["overview"].append(data["overview"])
-    for c in (data.get("guest_stars") or [])[:30]:
+    for c in _episode_casts(data)[:max_actors]:
         if needs_translation(c.get("name")):
             out["person"].append(c["name"])
         ch = clean_character(c.get("character"))
@@ -168,7 +175,8 @@ def collect_episode_texts(data: dict) -> Dict[str, List[str]]:
 
 
 def apply_episode_translations(
-    data: dict, translations: Dict[str, str], add_role_prefix: bool = True
+    data: dict, translations: Dict[str, str], add_role_prefix: bool = True,
+    max_actors: int = 30,
 ) -> Tuple[dict, int, List[Tuple[str, str]]]:
     changed = 0
     people: List[Tuple[str, str]] = []
@@ -176,7 +184,7 @@ def apply_episode_translations(
     if ov and translations.get(ov) and translations[ov] != ov:
         data["overview"] = translations[ov]
         changed += 1
-    for c in data.get("guest_stars") or []:
+    for c in _episode_casts(data)[:max_actors]:
         name = c.get("name")
         if name and translations.get(name) and translations[name] != name:
             people.append((name, translations[name]))
@@ -286,3 +294,109 @@ class RetryState:
 
     def dump(self) -> dict:
         return self.data
+
+
+def normalize_media_type(value: Any) -> Optional[str]:
+    """把 MP MediaType 的各种形态归一为 movie/tv，无法判定返回 None。
+
+    实测 MP MediaType 枚举：str()='MediaType.MOVIE'、name='MOVIE'、
+    value='电影'（TV 同理 value='电视剧'）。1.0.0 只判「电影 in str」
+    与 lower()=='movie'，两种形态都命不中，电影被误判 tv。
+    """
+    if value is None:
+        return None
+    candidates = []
+    for attr in ("value", "name"):
+        v = getattr(value, attr, None)
+        if v:
+            candidates.append(str(v))
+    candidates.append(str(value))
+    for raw in candidates:
+        t = raw.strip().lower()
+        if t in ("movie", "电影", "mediatype.movie", "mov", "film"):
+            return "movie"
+        if t in ("tv", "电视剧", "mediatype.tv", "series", "show", "电视剧集"):
+            return "tv"
+    return None
+
+
+def build_movie_override(details: dict) -> dict:
+    """TMDB movie details -> override all.json（与神医/ETK 样本同构）。
+
+    实测 TmdbApi().movie.details 默认 append casts，顶层键与样本
+    all.json 一致（样本多 certification/mpaa/releases，缺失不影响消费）。
+    """
+    if not isinstance(details, dict) or not details.get("id"):
+        raise ValueError("TMDB 电影详情为空或缺 id")
+    casts = details.get("casts") or {}
+    if not (casts.get("cast") or casts.get("crew")):
+        raise ValueError("TMDB 电影详情缺 casts credits，无法自建 override")
+    return details
+
+
+def build_episode_override(tv_details: dict, episode: dict,
+                           season: int, episode_number: int) -> dict:
+    """TMDB tv details(credits) + 分集 meta -> season-*-episode-*.json。
+
+    样本键：air_date/credits{cast,crew,guest_stars}/episode_number/
+    external_ids/id/name/overview/season_number/still_path/videos/
+    vote_average。guest_stars 无数据源时留空表，不编造。
+    """
+    if not isinstance(tv_details, dict) or not tv_details.get("id"):
+        raise ValueError("TMDB 剧集详情为空或缺 id")
+    credits = tv_details.get("credits") or {}
+    if not (credits.get("cast") or credits.get("crew")):
+        raise ValueError("TMDB 剧集详情缺 credits，无法自建 override")
+    ep = episode or {}
+    return {
+        "air_date": ep.get("air_date") or "",
+        "credits": {"cast": credits.get("cast") or [],
+                    "crew": credits.get("crew") or [],
+                    "guest_stars": ep.get("guest_stars") or []},
+        "episode_number": int(episode_number),
+        "external_ids": ep.get("external_ids") or {},
+        "id": ep.get("id") or 0,
+        "name": ep.get("name") or "",
+        "overview": ep.get("overview") or "",
+        "season_number": int(season),
+        "still_path": ep.get("still_path"),
+        "videos": ep.get("videos") or {"results": []},
+        "vote_average": ep.get("vote_average") or 0,
+    }
+
+
+def remaining_untranslated(grouped: Dict[str, List[str]],
+                           translations: Dict[str, str]) -> int:
+    """自建 override 落盘前检查：还有多少待译文本没拿到译文。"""
+    return sum(1 for texts in grouped.values() for t in texts
+               if t not in translations)
+
+
+def library_allowed(selected: List[Any], found_in: List[Any]) -> bool:
+    """自动触发库过滤：条目实际所在库与已选库有交集才处理。
+
+    selected 为空或 found_in 为空（查不到归属）一律 False（fail-closed）。
+    """
+    if not selected or not found_in:
+        return False
+    return bool({str(x) for x in selected} & {str(x) for x in found_in})
+
+
+def write_new_override(path: Path, data: dict,
+                       backup_root: Optional[Path] = None) -> Path:
+    """自建 override：文件已存在绝不覆盖；落盘后在备份目录记新建标记，
+    回滚时按标记删除该文件即可还原到自建前状态。"""
+    if path.exists():
+        raise FileExistsError(f"override 已存在，不覆盖自建：{path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+    if backup_root is not None:
+        rel = Path(*path.parts[-3:])
+        marker = backup_root / time.strftime("%Y%m%d-%H%M%S") / rel
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        Path(str(marker) + ".created.json").write_text(
+            json.dumps({"created": str(path), "at": int(time.time())},
+                       ensure_ascii=False), encoding="utf-8")
+    return path

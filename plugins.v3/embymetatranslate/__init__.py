@@ -23,10 +23,12 @@ from app.schemas.types import EventType
 
 from .core import (
     CACHEPRO_MOUNT_HINT, RetryState, TranslationCache,
-    apply_episode_translations, cachepro_check,
+    apply_episode_translations, build_episode_override,
+    build_movie_override, cachepro_check,
     apply_movie_translations, cap_items, collect_episode_texts,
-    collect_movie_texts, needs_translation, override_path, quality_score,
-    write_override,
+    collect_movie_texts, library_allowed, needs_translation,
+    normalize_media_type, override_path, quality_score,
+    remaining_untranslated, write_new_override, write_override,
 )
 
 _DEFAULTS = {
@@ -50,6 +52,7 @@ _DEFAULTS = {
     "daily_days": 7,
     "daily_cron": "30 3 * * *",
     "delay_seconds": 120,
+    "refresh_after": True,   # 写 override 后触发 Emby 全量元数据刷新消费译文
 }
 
 
@@ -57,7 +60,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医 cachepro override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -130,6 +133,40 @@ class EmbyMetaTranslate(_PluginBase):
         except Exception as err:
             logger.warn(f"[Emby元数据翻译] 获取 Emby 库列表失败：{err}")
             return []
+
+    def _emby_refresh(self, media_type: str, tmdb_id: Any) -> bool:
+        """写 override 后触发 Emby FullRefresh+ReplaceAllMetadata。
+
+        实测 Default 刷新不消费新 override，FullRefresh 才消费；
+        失败不影响翻译结果，只记日志。
+        """
+        if not self._cfg.get("refresh_after", True):
+            return False
+        host, user, apikey = self._emby()
+        if not host or not apikey:
+            return False
+        item_type = "Movie" if media_type == "movie" else "Series"
+        try:
+            url = (f"{host}emby/Users/{user}/Items?Recursive=true"
+                   f"&IncludeItemTypes={item_type}"
+                   f"&AnyProviderIdEquals=tmdb.{tmdb_id}&Limit=1&api_key={apikey}")
+            with RequestUtils().get_res(url) as res:
+                items = (res.json() or {}).get("Items") or [] if res else []
+            if not items:
+                logger.info(f"[Emby元数据翻译] Emby 未找到 {media_type}:{tmdb_id}，跳过刷新")
+                return False
+            refresh = (f"{host}emby/Items/{items[0]['Id']}/Refresh?Recursive=true"
+                       f"&MetadataRefreshMode=FullRefresh&ImageRefreshMode=Default"
+                       f"&ReplaceAllMetadata=true&ReplaceAllImages=false"
+                       f"&api_key={apikey}")
+            with RequestUtils().post_res(refresh, data=b"") as res:
+                ok = bool(res and res.status_code in (200, 204))
+            logger.info(f"[Emby元数据翻译] Emby 刷新 {media_type}:{tmdb_id} "
+                        f"{'已触发' if ok else '失败'}")
+            return ok
+        except Exception as err:
+            logger.warn(f"[Emby元数据翻译] Emby 刷新失败：{err}")
+            return False
 
     def _people_update(self, people: List[Tuple[str, str]]) -> int:
         """Emby People 回写：按原名查 Person 条目，名称一致才改名写回。"""
@@ -275,8 +312,89 @@ class EmbyMetaTranslate(_PluginBase):
                     cache.put(k, v, "ai")
         return out
 
+    # ---------- TMDB 自建 override ----------
+    def _tmdb_movie_override(self, tmdb_id: Any) -> dict:
+        from app.modules.themoviedb.tmdbapi import TmdbApi
+        details = TmdbApi().movie.details(int(tmdb_id))
+        return build_movie_override(details)
+
+    def _tmdb_episode_override(self, tmdb_id: Any, season: int,
+                               episode: int) -> dict:
+        from app.modules.themoviedb.tmdbapi import TmdbApi
+        tv = TmdbApi().tv.details(int(tmdb_id))
+        ep_meta = {}
+        try:
+            from app.chain.tmdb import TmdbChain
+            for ep in TmdbChain().tmdb_episodes(tmdbid=int(tmdb_id),
+                                                season=int(season)) or []:
+                num = ep.get("episode_number") if isinstance(ep, dict) \
+                    else getattr(ep, "episode_number", None)
+                if int(num or 0) == int(episode):
+                    ep_meta = ep if isinstance(ep, dict) else {
+                        k: getattr(ep, k, None) for k in
+                        ("id", "name", "overview", "air_date",
+                         "still_path", "vote_average")}
+                    break
+        except Exception as err:
+            logger.warn(f"[Emby元数据翻译] 取分集 meta 失败，仅用剧集 credits 自建：{err}")
+        return build_episode_override(tv, ep_meta, int(season), int(episode))
+
+    def _emby_find_in_libraries(self, media_type: str, tmdb_id: Any) -> List[str]:
+        """条目实际所在库（只查已选库）；查不到返回空，调用方 fail-closed。"""
+        host, user, apikey = self._emby()
+        libraries = self._cfg.get("libraries") or []
+        if not host or not apikey or not libraries:
+            return []
+        item_type = "Movie" if media_type == "movie" else "Series"
+        found = []
+        for lib in libraries:
+            url = (f"{host}emby/Users/{user}/Items?ParentId={lib}&Recursive=true"
+                   f"&IncludeItemTypes={item_type}"
+                   f"&AnyProviderIdEquals=tmdb.{tmdb_id}&Limit=1&api_key={apikey}")
+            try:
+                with RequestUtils().get_res(url) as res:
+                    items = (res.json() or {}).get("Items") or [] if res else []
+                if items:
+                    found.append(str(lib))
+            except Exception as err:
+                logger.warn(f"[Emby元数据翻译] 查库归属失败 lib={lib}：{err}")
+        return found
+
+    def _emby_series_episodes(self, tmdb_id: Any) -> List[Tuple[int, int]]:
+        """Emby 中该剧已有分集 [(季,集)]，供剧集 override 自建枚举，上限 50。"""
+        host, user, apikey = self._emby()
+        if not host or not apikey:
+            return []
+        try:
+            url = (f"{host}emby/Users/{user}/Items?Recursive=true"
+                   f"&IncludeItemTypes=Series&AnyProviderIdEquals=tmdb.{tmdb_id}"
+                   f"&Limit=1&api_key={apikey}")
+            with RequestUtils().get_res(url) as res:
+                series = (res.json() or {}).get("Items") or [] if res else []
+            if not series:
+                return []
+            url = (f"{host}emby/Users/{user}/Items?ParentId={series[0]['Id']}"
+                   f"&Recursive=true&IncludeItemTypes=Episode"
+                   f"&Fields=ParentIndexNumber,IndexNumber&Limit=200"
+                   f"&api_key={apikey}")
+            with RequestUtils().get_res(url) as res:
+                eps = (res.json() or {}).get("Items") or [] if res else []
+            pairs = sorted({(int(e["ParentIndexNumber"]), int(e["IndexNumber"]))
+                            for e in eps
+                            if e.get("ParentIndexNumber") is not None
+                            and e.get("IndexNumber") is not None})
+            return pairs[:50]
+        except Exception as err:
+            logger.warn(f"[Emby元数据翻译] 枚举 Emby 分集失败：{err}")
+            return []
+
     # ---------- 处理单条目 ----------
-    def process_item(self, media_type: str, tmdb_id: Any, title: str = "") -> dict:
+    def process_item(self, media_type: Any, tmdb_id: Any, title: str = "",
+                     season: Any = None, episodes: Any = None) -> dict:
+        media_type = normalize_media_type(media_type)
+        if not media_type or not tmdb_id:
+            return {"ok": False, "changed": 0,
+                    "error": f"媒体类型无法判定或缺 tmdb_id：{media_type}/{tmdb_id}"}
         cachepro = (self._cfg.get("cachepro_path") or "/emby-cachepro").strip()
         root = Path(cachepro)
         check = cachepro_check(cachepro)
@@ -289,20 +407,41 @@ class EmbyMetaTranslate(_PluginBase):
         if not retry.should_try(key):
             return {"ok": False, "error": "重试冷却中", "changed": 0}
         backup_root = root / "override" / ".embymetatranslate-backup"
-        total_changed, people_all, files = 0, [], 0
+        total_changed, people_all, files, created, skipped_new = 0, [], 0, [], 0
         try:
+            # 目标文件清单：(路径, 自建数据或 None=读现有文件)
+            targets: List[Tuple[Path, Optional[dict]]] = []
             if media_type == "movie":
-                paths = [override_path(cachepro, "movie", tmdb_id)]
+                path = override_path(cachepro, "movie", tmdb_id)
+                targets.append((path, None if path.exists()
+                                else self._tmdb_movie_override(tmdb_id)))
             else:
                 tv_dir = root / "override" / "tmdb-tv" / str(tmdb_id)
-                paths = sorted(tv_dir.glob("season-*-episode-*.json"))[:50] \
-                    if tv_dir.is_dir() else []
-            if not paths or not any(p.exists() for p in paths):
-                raise FileNotFoundError("override 文件不存在（神医尚未刮削），稍后增量再试")
-            for path in paths:
-                if not path.exists():
-                    continue
-                data = json.loads(path.read_text(encoding="utf-8"))
+                existing = {}
+                if tv_dir.is_dir():
+                    for p in tv_dir.glob("season-*-episode-*.json"):
+                        existing[p.name] = p
+                wanted: List[Tuple[int, int]] = []
+                if season is not None and episodes:
+                    wanted = [(int(season), int(e)) for e in episodes]
+                elif existing:
+                    wanted = []
+                    targets = [(p, None) for p in
+                               sorted(existing.values())[:50]]
+                else:
+                    wanted = self._emby_series_episodes(tmdb_id)
+                for s_num, e_num in wanted[:50]:
+                    path = override_path(cachepro, "tv", tmdb_id, s_num, e_num)
+                    targets.append((path, None if path.exists() else
+                                    self._tmdb_episode_override(
+                                        tmdb_id, s_num, e_num)))
+            if not targets:
+                raise FileNotFoundError(
+                    "无 override 且无法自建（剧集未指定季集、Emby 未找到分集）")
+            for path, fresh in targets:
+                is_new = fresh is not None
+                data = fresh if is_new else json.loads(
+                    path.read_text(encoding="utf-8"))
                 item_title = title or data.get("title") or data.get("name") or ""
                 if media_type == "movie":
                     grouped = collect_movie_texts(data, int(self._cfg["max_actors"]))
@@ -312,22 +451,41 @@ class EmbyMetaTranslate(_PluginBase):
                         bool(self._cfg["add_role_prefix"]),
                         bool(self._cfg["remove_no_avatar"]))
                 else:
-                    grouped = collect_episode_texts(data)
+                    grouped = collect_episode_texts(
+                        data, int(self._cfg["max_actors"]))
                     tr = self._translate(grouped, item_title, cache)
                     data, changed, people = apply_episode_translations(
-                        data, tr, bool(self._cfg["add_role_prefix"]))
-                if changed:
+                        data, tr, bool(self._cfg["add_role_prefix"]),
+                        int(self._cfg["max_actors"]))
+                if is_new:
+                    # 自建文件只有译文基本齐了才落盘，避免英文 override
+                    # 冻结神医后续联网刮削的中文结果
+                    if remaining_untranslated(grouped, tr) and not changed:
+                        logger.warn(f"[Emby元数据翻译] {key} 自建 override "
+                                    "译文未取得，不落盘，稍后增量再试")
+                        skipped_new += 1
+                        continue
+                    write_new_override(path, data, backup_root=backup_root)
+                    created.append(str(path))
+                    files += 1
+                elif changed:
                     write_override(path, data, backup_root=backup_root)
                     files += 1
                 total_changed += changed
                 people_all.extend(people)
+            if skipped_new and not files:
+                raise RuntimeError("自建 override 译文未取得，未落盘")
             people_done = self._people_update(people_all)
+            refreshed = self._emby_refresh(media_type, tmdb_id)
             retry.record_success(key)
             result = {"ok": True, "changed": total_changed, "files": files,
-                      "people_updated": people_done, "title": title}
+                      "created": created, "people_updated": people_done,
+                      "refreshed": refreshed,
+                      "title": title}
         except Exception as err:
             retry.record_failure(key, str(err))
-            result = {"ok": False, "error": str(err), "changed": total_changed}
+            result = {"ok": False, "error": str(err), "changed": total_changed,
+                      "created": created}
             logger.error(f"[Emby元数据翻译] 处理 {key} 失败：{err}")
         self._status = {"last_run": int(time.time()), "last_item": key,
                         "last_result": result}
@@ -393,18 +551,37 @@ class EmbyMetaTranslate(_PluginBase):
         data = event.event_data if event else None
         mediainfo = getattr(data, "mediainfo", None) or (
             data.get("mediainfo") if isinstance(data, dict) else None)
+        meta = getattr(data, "meta", None) or (
+            data.get("meta") if isinstance(data, dict) else None)
         tmdb_id = getattr(mediainfo, "tmdb_id", None)
-        mtype = str(getattr(mediainfo, "type", "") or "")
-        if not tmdb_id:
+        # MP MediaType: str()='MediaType.MOVIE'、value='电影'，必须归一判定
+        media_type = normalize_media_type(getattr(mediainfo, "type", None))
+        if not tmdb_id or not media_type:
+            logger.warn("[Emby元数据翻译] 整理完成事件缺 tmdb_id 或类型无法判定，跳过")
             return
-        media_type = "movie" if "电影" in mtype or mtype.lower() == "movie" else "tv"
         title = getattr(mediainfo, "title", "") or ""
+        season = getattr(meta, "begin_season", None)
+        episodes = getattr(meta, "episode_list", None) or (
+            [meta.begin_episode] if getattr(meta, "begin_episode", None)
+            else None)
         delay = max(0, int(self._cfg.get("delay_seconds") or 0))
 
         def _job():
             time.sleep(delay)
             with self._lock:
-                self.process_item(media_type, tmdb_id, title)
+                # 库过滤：只处理已选库条目，查不到归属 fail-closed 跳过
+                selected = self._cfg.get("libraries") or []
+                if not selected:
+                    logger.info(f"[Emby元数据翻译] 未选择媒体库，自动触发跳过 "
+                                f"{media_type}:{tmdb_id} {title}")
+                    return
+                found = self._emby_find_in_libraries(media_type, tmdb_id)
+                if not library_allowed(selected, found):
+                    logger.info(f"[Emby元数据翻译] 条目不在已选库（或 Emby 尚未"
+                                f"入库查不到归属），跳过 {media_type}:{tmdb_id} {title}")
+                    return
+                self.process_item(media_type, tmdb_id, title,
+                                  season=season, episodes=episodes)
 
         threading.Thread(target=_job, daemon=True,
                          name="embymetatranslate-transfer").start()
@@ -452,7 +629,9 @@ class EmbyMetaTranslate(_PluginBase):
         payload = payload or {}
         return self.process_item(payload.get("media_type") or "movie",
                                  payload.get("tmdb_id"),
-                                 payload.get("title") or "")
+                                 payload.get("title") or "",
+                                 season=payload.get("season"),
+                                 episodes=payload.get("episodes"))
 
     @staticmethod
     def get_command() -> Optional[dict]:
@@ -495,7 +674,7 @@ class EmbyMetaTranslate(_PluginBase):
                 col(12, 12, {"component": "VSelect", "props": {
                     "model": "libraries", "label": "处理媒体库（多选，默认不含 NSFW 由勾选决定）",
                     "items": self._emby_libraries(), "multiple": True, "chips": True,
-                    "hint": "只处理勾选的库；不勾选则手动/定时扫描不处理任何库",
+                    "hint": "整理完成自动/手动/定时都只处理勾选的库；不勾选不处理任何库",
                     "persistent-hint": True}}),
                 col(12, 6, text("cachepro_path", "神医元数据缓存根目录（MP 容器内路径）",
                                 "把神医元数据缓存根目录挂载到 MP 容器内此路径；默认 /emby-cachepro")),
@@ -514,13 +693,14 @@ class EmbyMetaTranslate(_PluginBase):
                 col(12, 4, switch("douban_enabled", "豆瓣中文优先")),
                 col(12, 4, switch("add_role_prefix", "角色名加「饰」前缀")),
                 col(12, 4, switch("remove_no_avatar", "删除无头像演员")),
+                col(12, 4, switch("refresh_after", "写后刷新 Emby 元数据")),
                 col(6, 3, number("max_actors", "每条目演员上限")),
                 col(6, 3, number("manual_cap", "手动扫描上限")),
                 col(6, 3, number("daily_cap", "每日增量上限")),
                 col(6, 3, number("daily_days", "增量回溯天数")),
                 col(12, 6, text("daily_cron", "每日增量 Cron", "默认 30 3 * * *（03:30）")),
                 col(12, 6, number("delay_seconds", "整理后延迟秒数",
-                                  "等神医刮削生成 override 后再翻译，默认 120")),
+                                  "等 Emby 入库后核对库归属再翻译，默认 120；override 不存在时插件自建")),
             ]},
         ]}]
         return form, dict(_DEFAULTS)
