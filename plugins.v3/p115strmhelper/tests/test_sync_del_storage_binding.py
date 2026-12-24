@@ -258,6 +258,7 @@ def _cleaner(chain, storage_ref="storage-jax", storage_type="u115"):
         audio_exts=AUDIO,
         dir_cleanup_storages={"u115", "115网盘Plus", "CloudDrive储存",
                               storage_ref, storage_type},
+        sleep=lambda _: None,
     )
 
 

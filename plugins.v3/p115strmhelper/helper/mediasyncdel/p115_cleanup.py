@@ -6,9 +6,18 @@
 最后一次复核至删除之间的外部写入仍可能被一并删除
 """
 
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Set, Tuple
+
+try:
+    from app.sdk.logging import logger
+except Exception:  # 单测独立加载本模块时无宿主日志
+    import logging
+
+    logger = logging.getLogger(__name__)
 
 MAX_SUBTITLE_TAGS = 3
 # 只清理媒体刮削文件与字幕，未知文件保护所在目录及祖先
@@ -21,6 +30,12 @@ MIN_DIR_DEPTH_BELOW_ROOT = (
 MAX_DIR_DEPTH = 6
 MAX_DIR_ENTRIES = 10000
 MAX_DIR_VIDEOS = 2000
+# 115 删除是异步执行、同一账号串行占用：目录删除返回成功后服务端仍忙
+# >10 秒，紧接着的下一次删除会被拒（errno 990009/990019「操作尚未执行
+# 完成，请稍后再试」，2026-12-24 连删 3 部真机实锤）。相邻删除调用保持
+# 最小间隔，失败退避重试覆盖忙碌窗。
+DELETE_MIN_INTERVAL = 3.0
+DELETE_RETRY_WAITS = (5.0, 10.0, 20.0, 30.0)
 
 
 def _norm_exts(exts: Optional[Iterable[str]]) -> Set[str]:
@@ -175,6 +190,11 @@ class P115Cleaner:
     基于 MoviePilot StorageChain 接口的精确清理器
     """
 
+    # 清理器每任务新建，删除间隔状态须跨任务生效，故放类级并加锁串行
+    # 删除调用（主/分身是不同账号、不同模块副本，不跨实例共享）
+    _delete_lock = threading.Lock()
+    _last_delete_at = 0.0
+
     def __init__(
         self,
         storagechain: Any,
@@ -187,8 +207,16 @@ class P115Cleaner:
             "CloudDrive储存",
         ),
         purge_leftovers: bool = True,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        delete_interval: float = DELETE_MIN_INTERVAL,
+        retry_waits: Iterable[float] = DELETE_RETRY_WAITS,
     ) -> None:
         self.purge_leftovers = purge_leftovers
+        self._sleep = sleep
+        self._clock = clock
+        self._delete_interval = delete_interval
+        self._retry_waits = tuple(retry_waits)
         self.sc = storagechain
         # 仅对已验证“列表失败会抛异常、空列表即真空”的存储做目录清理
         self.dir_cleanup_storages = set(dir_cleanup_storages)
@@ -273,6 +301,81 @@ class P115Cleaner:
 
     def _snapshot(self, items: List[Any]) -> Set[Tuple[Any, ...]]:
         return {self._identity(item) for item in items}
+
+    def _delete_with_retry(self, storage: str, item: Any) -> bool:
+        """
+        带最小间隔与退避重试的删除（视频/字幕/目录共用）
+
+        115 删除异步串行占用，上一删除未执行完时下一次会被拒。相邻调用
+        间隔不足先补等；返回 False 或抛异常时按 5/10/20/30 秒退避重试
+        （共 5 次尝试）。每次重试前严格复核：目标已不存在视为删除成功
+        （首删可能实际已生效），identity 与计划不一致或复核异常立即停、
+        fail-closed 不再删。重试耗尽返回 False（末次为异常则抛出该异常，
+        保持调用方原有失败文案区分）。
+        """
+        path = _posix(item.path)
+        name = getattr(item, "name", None) or PurePosixPath(path).name
+        attempts = len(self._retry_waits) + 1
+        with P115Cleaner._delete_lock:
+            last_exc: Optional[Exception] = None
+            for attempt in range(1, attempts + 1):
+                if attempt > 1:
+                    try:
+                        current = self._get_item(storage, path)
+                    except Exception as e:
+                        raise RuntimeError(
+                            f"删除重试前复核失败，停止删除 {name}: {e}"
+                        ) from e
+                    if current is None:
+                        logger.warning(
+                            "【同步删除】%s 第 %d 次删除前复核目标已不存在，"
+                            "视为删除成功",
+                            name,
+                            attempt,
+                        )
+                        return True
+                    if self._identity(current) != self._identity(item):
+                        raise RuntimeError(
+                            f"删除重试前目标标识已变化，停止删除 {name}"
+                        )
+                wait = self._delete_interval - (
+                    self._clock() - P115Cleaner._last_delete_at
+                )
+                if wait > 0:
+                    self._sleep(wait)
+                try:
+                    ok = bool(self.sc.delete_file(item))
+                    last_exc = None
+                except Exception as e:
+                    ok = False
+                    last_exc = e
+                P115Cleaner._last_delete_at = self._clock()
+                if ok:
+                    if attempt > 1:
+                        logger.warning(
+                            "【同步删除】%s 第 %d/%d 次删除重试后成功",
+                            name,
+                            attempt,
+                            attempts,
+                        )
+                    return True
+                if attempt < attempts:
+                    delay = self._retry_waits[attempt - 1]
+                    logger.warning(
+                        "【同步删除】%s 第 %d/%d 次删除失败%s，%g 秒后重试",
+                        name,
+                        attempt,
+                        attempts,
+                        f"（{last_exc}）" if last_exc else "",
+                        delay,
+                    )
+                    self._sleep(delay)
+            logger.warning(
+                "【同步删除】%s 删除重试 %d 次仍失败", name, attempts
+            )
+            if last_exc is not None:
+                raise last_exc
+            return False
 
     def _is_sidecar(self, name: str) -> bool:
         return (
@@ -421,7 +524,7 @@ class P115Cleaner:
             r.video_already_absent = True
         else:
             try:
-                deleted = self.sc.delete_file(plan.video_item)
+                deleted = self._delete_with_retry(storage, plan.video_item)
             except Exception as e:
                 deleted = False
                 r.errors.append(f"视频删除异常: {e}")
@@ -448,7 +551,7 @@ class P115Cleaner:
                 ):
                     r.subtitles_kept.append(sub.name)
                     continue
-                ok = self.sc.delete_file(sub)
+                ok = self._delete_with_retry(storage, sub)
             except Exception as e:
                 ok = False
                 r.errors.append(f"字幕 {sub.name} 删除异常: {e}")
@@ -593,7 +696,7 @@ class P115Cleaner:
                 files + dirs
             ):
                 raise ValueError("目录内容已变化")
-            ok = self.sc.delete_file(d)
+            ok = self._delete_with_retry(storage, d)
         except Exception as e:
             ok = False
             r.errors.append(f"目录删除异常 {dp}: {e}")

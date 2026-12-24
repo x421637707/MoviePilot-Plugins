@@ -95,7 +95,7 @@ class FakeChain:
 
 
 def cleaner(chain):
-    return mod.P115Cleaner(chain, VIDEO, SUB, AUDIO)
+    return mod.P115Cleaner(chain, VIDEO, SUB, AUDIO, sleep=lambda _: None)
 
 
 M = f"{ROOT}/电影/Movie (2020)"
@@ -193,7 +193,7 @@ class DeleteGroup(TestCase):
 
     def test_purge_can_be_disabled(self):
         c = FakeChain([f"{M}/Movie.mkv", f"{M}/Movie.nfo"])
-        cl = mod.P115Cleaner(c, VIDEO, SUB, AUDIO, purge_leftovers=False)
+        cl = mod.P115Cleaner(c, VIDEO, SUB, AUDIO, purge_leftovers=False, sleep=lambda _: None)
         r = cl.delete_video_group("u115", f"{M}/Movie.mkv", ROOT)
         self.assertTrue(r.ok)
         self.assertEqual(c.files, {f"{M}/Movie.nfo"})
@@ -661,7 +661,7 @@ class PurgeHardening(TestCase):
         c = FakeChain(
             [f"{M}/Movie.mkv", f"{M}/Other.sup", f"{M}/Other.mka", f"{M}/theme.MP3"]
         )
-        cl = mod.P115Cleaner(c, VIDEO + [".mp3"], SUB + [".sup"], AUDIO + [".mp3"])
+        cl = mod.P115Cleaner(c, VIDEO + [".mp3"], SUB + [".sup"], AUDIO + [".mp3"], sleep=lambda _: None)
         r = cl.delete_video_group("u115", f"{M}/Movie.mkv", ROOT)
         self.assertTrue(r.ok, r)
         self.assertEqual(len(c.files), 3)
@@ -853,7 +853,7 @@ class OneCallDirDelete(TestCase):
 class Review2(TestCase):
     def test_strm_always_counts_as_video(self):
         c = FakeChain([f"{M}/Movie.mkv", f"{M}/a.nfo", f"{M}/Alt.strm"])
-        cl = mod.P115Cleaner(c, [".mkv"], SUB, AUDIO)  # 配置里没有 strm
+        cl = mod.P115Cleaner(c, [".mkv"], SUB, AUDIO, sleep=lambda _: None)  # 配置里没有 strm
         r = cl.delete_video_group("u115", f"{M}/Movie.mkv", ROOT)
         self.assertTrue(r.ok)
         self.assertEqual(c.files, {f"{M}/a.nfo", f"{M}/Alt.strm"})
@@ -1075,6 +1075,6 @@ class SafetyRegressions(TestCase):
         字幕或音频扩展名配置错误也不能解除 STRM 保护
         """
         c = FakeChain([f"{M}/Movie.mkv", f"{M}/Other.strm", f"{M}/poster.jpg"])
-        cl = mod.P115Cleaner(c, VIDEO, SUB + ["strm"], AUDIO + ["strm"])
+        cl = mod.P115Cleaner(c, VIDEO, SUB + ["strm"], AUDIO + ["strm"], sleep=lambda _: None)
         self.assertTrue(cl.delete_video_group("u115", f"{M}/Movie.mkv", ROOT).ok)
         self.assertIn(f"{M}/Other.strm", c.files)

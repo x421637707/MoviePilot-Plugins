@@ -106,7 +106,7 @@ class GluedChain:
 
 
 def cleaner(chain):
-    return mod.P115Cleaner(chain, VIDEO, SUB, [])
+    return mod.P115Cleaner(chain, VIDEO, SUB, [], sleep=lambda _: None)
 
 
 class GluedListPath(TestCase):
