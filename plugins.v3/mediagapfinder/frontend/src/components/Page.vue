@@ -221,12 +221,12 @@
                 已播 {{ unit.aired }} 集，已有 {{ unit.existing_count }} 集<span
                   v-if="unit.start_episode > 1">，从第 {{ unit.start_episode }} 集起查</span>
               </div>
-              <div v-if="unit.kind === 'tv' && !unit.whole_season && unit.missing.length <= 16"
+              <!-- 缺集全部逐集标签；多时在标签区内滚动（限高三行），
+                   不压成范围文本、不撑高卡片 -->
+              <div v-if="unit.kind === 'tv' && !unit.whole_season && unit.missing.length"
                 class="mgf-chips">
                 <span v-for="ep in unit.missing" :key="ep" class="mgf-chip">E{{ ep }}</span>
               </div>
-              <div v-else-if="unit.kind === 'tv' && !unit.whole_season"
-                class="text-caption mgf-unit-meta">缺集：{{ missingRanges(unit.missing) }}</div>
             </div>
           </div>
         </div>
@@ -1222,7 +1222,9 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 }
 .mgf-units {
   flex: 1 1 auto; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   padding-right: 4px; scrollbar-width: thin;
+  scrollbar-color: rgba(var(--v-theme-on-surface), 0.35) transparent;
 }
 .mgf-unit { margin-bottom: 10px; }
 .mgf-unit:last-child { margin-bottom: 2px; }
@@ -1257,7 +1259,22 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
   white-space: nowrap; text-align: left;
 }
 .mgf-unit-meta { margin-left: 40px; text-align: left; }
-.mgf-chips { display: flex; flex-wrap: wrap; gap: 7px; margin: 4px 0 4px 40px; }
+/* 缺集标签区：逐集显示，限高两行（chip 高 25px*2+gap 7px=57px，卡内可用高约 77px，三行会切半）
+   区内滚动；overscroll contain 让滚轮/触摸先滚标签区、不带动季列表，
+   细滚动条用主题色，深浅色成立。季列表 .mgf-units 本身也滚动，
+   两层互不打架靠 contain 截断滚动链。 */
+.mgf-chips {
+  display: flex; flex-wrap: wrap; gap: 7px; margin: 4px 0 4px 40px;
+  max-height: 57px; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch; padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--v-theme-on-surface), 0.35) transparent;
+}
+.mgf-chips::-webkit-scrollbar { width: 5px; }
+.mgf-chips::-webkit-scrollbar-thumb {
+  background: rgba(var(--v-theme-on-surface), 0.35); border-radius: 3px;
+}
+.mgf-chips::-webkit-scrollbar-track { background: transparent; }
 .mgf-chip {
   min-width: 42px; text-align: center; font-size: 13px; font-weight: 700;
   line-height: 1; padding: 5px 8px; border-radius: 8px; color: #dc2626;
