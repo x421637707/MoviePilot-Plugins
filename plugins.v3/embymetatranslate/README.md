@@ -67,3 +67,15 @@ volumes:
   用户定案）。删无头像时从后面补位到上限；剧集分集 cast+guest_stars 同口径。
 - AI 翻译分批（15 条/批，漏译 5 条/批重试一轮并记日志）：此前 50 人
   姓名+角色单批喂 AI 只返回前 30，31-50 角色残留英文。
+
+## 1.0.3（2026-12-24 People 改名 payload 修复）
+
+- 根因：MP RequestUtils 默认头冲掉 `json=` 自动设置的 Content-Type，
+  Emby 绑不到 DTO，POST /emby/Items/{Id} 报 400
+  `Value cannot be null. (Parameter 'source')`（ItemUpdateService
+  UpdateItem_Patch4 集合字段 ToList 空引用）。同一 payload 用 urllib 或
+  显式带 `Content-Type: application/json` 均 204。
+- 改名 payload 改白名单构造（core.build_person_payload）：保留
+  Id/Type/ProviderIds 等，集合字段补空数组，LockedFields 加 Name 防
+  后续刷新改回英文；失败逐人记状态与响应摘要，不中断整批。
+- People 改名需管理员 Key（设置页可选填，留空用 MP 媒体服务器 Key）。

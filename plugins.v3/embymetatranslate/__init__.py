@@ -25,7 +25,8 @@ from .core import (
     CACHEPRO_MOUNT_HINT, RetryState, TranslationCache,
     apply_episode_translations, build_episode_override,
     build_movie_override, cachepro_check,
-    apply_movie_translations, cap_items, chunked, collect_episode_texts,
+    apply_movie_translations, build_person_payload, cap_items, chunked,
+    collect_episode_texts,
     collect_movie_texts, library_allowed, needs_translation,
     normalize_media_type, override_path, quality_score,
     remaining_untranslated, write_new_override, write_override,
@@ -61,7 +62,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医 cachepro override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -187,13 +188,18 @@ class EmbyMetaTranslate(_PluginBase):
                 if not person or person.get("Name") != old or not person.get("Id"):
                     continue
                 found += 1
-                person["Name"] = new
-                with RequestUtils().post_res(
+                # 必须显式带 Content-Type：RequestUtils 默认头会冲掉
+                # json= 自动设置的头，Emby 绑不到 DTO 报 400 'source'
+                with RequestUtils(headers={"Content-Type": "application/json"}).post_res(
                         f"{host}emby/Items/{person['Id']}?api_key={apikey}",
-                        json=person) as res:
+                        json=build_person_payload(person, new)) as res:
                     last_status = getattr(res, "status_code", None)
                     if res and res.status_code in (200, 204):
                         done += 1
+                    else:
+                        body = (getattr(res, "text", "") or "")[:120].replace("\n", " ")
+                        logger.warn(f"[Emby元数据翻译] People 改名失败 {old}："
+                                    f"状态 {last_status} {body}")
             except Exception as err:
                 logger.warn(f"[Emby元数据翻译] People 回写失败 {old}：{err}")
         logger.info(f"[Emby元数据翻译] People 回写：候选 {len(dict(people))}，"

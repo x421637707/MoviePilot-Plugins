@@ -444,3 +444,29 @@ def write_new_override(path: Path, data: dict,
             json.dumps({"created": str(path), "at": int(time.time())},
                        ensure_ascii=False), encoding="utf-8")
     return path
+
+
+_PERSON_KEEP = ("Id", "Type", "ProviderIds", "Overview", "PremiereDate",
+                "ProductionYear", "SortName", "ForcedSortName", "LockData",
+                "DateCreated")
+_PERSON_COLLECTIONS = ("Genres", "Tags", "Studios", "People", "ExternalUrls",
+                       "RemoteTrailers", "Taglines")
+
+
+def build_person_payload(person: dict, new_name: str) -> dict:
+    """构造 Emby Person 改名 payload（POST /emby/Items/{Id}）。
+
+    实测（Emby 4.10.3）：最小 {Id,Name} 会因集合字段为 null 在
+    ItemUpdateService.UpdateItem_Patch4 抛 ArgumentNullException('source')；
+    白名单字段 + 集合字段补空数组 + LockedFields 含 Name 可成功（204）。
+    调用方还必须显式带 Content-Type: application/json——MP RequestUtils
+    默认头会冲掉 requests json= 自动设置的 Content-Type，Emby 绑不到 DTO
+    同样报 400 'source'（2026-12-24 真机复现）。
+    """
+    payload = {k: person[k] for k in _PERSON_KEEP if person.get(k) is not None}
+    payload["Name"] = new_name
+    payload["LockedFields"] = sorted(set(person.get("LockedFields") or []) | {"Name"})
+    for field in _PERSON_COLLECTIONS:
+        payload[field] = person.get(field) or []
+    payload.setdefault("ProviderIds", {})
+    return payload
