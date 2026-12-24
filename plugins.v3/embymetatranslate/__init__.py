@@ -25,7 +25,7 @@ from .core import (
     CACHEPRO_MOUNT_HINT, RetryState, TranslationCache,
     apply_episode_translations, build_episode_override,
     build_movie_override, cachepro_check,
-    apply_movie_translations, cap_items, collect_episode_texts,
+    apply_movie_translations, cap_items, chunked, collect_episode_texts,
     collect_movie_texts, library_allowed, needs_translation,
     normalize_media_type, override_path, quality_score,
     remaining_untranslated, write_new_override, write_override,
@@ -37,6 +37,7 @@ _DEFAULTS = {
     "notify": True,
     "libraries": [],                # Emby 库 ID 多选，空=不处理（默认不含 NSFW 由用户勾选决定）
     "emby_server": "",
+    "emby_admin_key": "",  # 可选：People 改名需管理员 Key，留空用 MP 媒体服务器 Key
     "cachepro_path": "/emby-cachepro",
     "ai_mode": "mp",                # mp=MP自带 / custom=单独配置
     "ai_endpoint": "",
@@ -44,7 +45,7 @@ _DEFAULTS = {
     "ai_key": "",
     "douban_cookie": "",
     "douban_enabled": True,
-    "max_actors": 30,
+    "max_actors": 50,
     "add_role_prefix": True,
     "remove_no_avatar": True,
     "manual_cap": 20,
@@ -60,7 +61,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医 cachepro override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -171,24 +172,32 @@ class EmbyMetaTranslate(_PluginBase):
     def _people_update(self, people: List[Tuple[str, str]]) -> int:
         """Emby People 回写：按原名查 Person 条目，名称一致才改名写回。"""
         host, user, apikey = self._emby()
+        apikey = (self._cfg.get("emby_admin_key") or "").strip() or apikey
         if not host or not apikey or not people:
             return 0
         done = 0
+        found = 0
+        last_status = None
         for old, new in dict(people).items():
             try:
                 url = (f"{host}emby/Persons/{quote(old)}?api_key={apikey}")
                 with RequestUtils().get_res(url) as res:
+                    last_status = getattr(res, "status_code", None)
                     person = res.json() if res and res.status_code == 200 else None
                 if not person or person.get("Name") != old or not person.get("Id"):
                     continue
+                found += 1
                 person["Name"] = new
                 with RequestUtils().post_res(
                         f"{host}emby/Items/{person['Id']}?api_key={apikey}",
                         json=person) as res:
+                    last_status = getattr(res, "status_code", None)
                     if res and res.status_code in (200, 204):
                         done += 1
             except Exception as err:
                 logger.warn(f"[Emby元数据翻译] People 回写失败 {old}：{err}")
+        logger.info(f"[Emby元数据翻译] People 回写：候选 {len(dict(people))}，"
+                    f"查到 {found}，改名 {done}，末次状态 {last_status}")
         return done
 
     # ---------- 翻译 ----------
@@ -306,10 +315,21 @@ class EmbyMetaTranslate(_PluginBase):
                     cache.put(k, v, "douban")
                 pending = [t for t in pending if t not in out]
             if pending:
-                ai = self._ai_translate(pending, kind)
-                for k, v in ai.items():
-                    out[k] = v
-                    cache.put(k, v, "ai")
+                # 分批翻译：单批 50 人姓名+角色一次喂 AI 会返回不全
+                # （实测只回前 30），15 条/批，漏译再以 5 条/批重试一轮
+                for size in (15, 5):
+                    missing = [t for t in pending if t not in out]
+                    if not missing:
+                        break
+                    for batch in chunked(missing, size):
+                        ai = self._ai_translate(batch, kind)
+                        for k, v in ai.items():
+                            out[k] = v
+                            cache.put(k, v, "ai")
+                missing = [t for t in pending if t not in out]
+                if missing:
+                    logger.warn(f"[Emby元数据翻译] {kind} 仍有 {len(missing)} 条"
+                                f"未译（分批重试后）：{missing[:5]}")
         return out
 
     # ---------- TMDB 自建 override ----------
@@ -444,7 +464,9 @@ class EmbyMetaTranslate(_PluginBase):
                     path.read_text(encoding="utf-8"))
                 item_title = title or data.get("title") or data.get("name") or ""
                 if media_type == "movie":
-                    grouped = collect_movie_texts(data, int(self._cfg["max_actors"]))
+                    grouped = collect_movie_texts(
+                        data, int(self._cfg["max_actors"]),
+                        bool(self._cfg["remove_no_avatar"]))
                     tr = self._translate(grouped, item_title, cache)
                     data, changed, people = apply_movie_translations(
                         data, tr, int(self._cfg["max_actors"]),
@@ -452,11 +474,13 @@ class EmbyMetaTranslate(_PluginBase):
                         bool(self._cfg["remove_no_avatar"]))
                 else:
                     grouped = collect_episode_texts(
-                        data, int(self._cfg["max_actors"]))
+                        data, int(self._cfg["max_actors"]),
+                        bool(self._cfg["remove_no_avatar"]))
                     tr = self._translate(grouped, item_title, cache)
                     data, changed, people = apply_episode_translations(
                         data, tr, bool(self._cfg["add_role_prefix"]),
-                        int(self._cfg["max_actors"]))
+                        int(self._cfg["max_actors"]),
+                        bool(self._cfg["remove_no_avatar"]))
                 if is_new:
                     # 自建文件只有译文基本齐了才落盘，避免英文 override
                     # 冻结神医后续联网刮削的中文结果
@@ -601,11 +625,11 @@ class EmbyMetaTranslate(_PluginBase):
     def get_api(self) -> List[dict]:
         return [
             {"path": "/scan", "endpoint": self.api_scan, "methods": ["POST"],
-             "auth": "bear", "summary": "手动增量扫描（带上限）"},
+             "auth": "apikey", "summary": "手动增量扫描（带上限）"},
             {"path": "/status", "endpoint": self.api_status, "methods": ["GET"],
-             "auth": "bear", "summary": "翻译状态与 cachepro 可写性"},
+             "auth": "apikey", "summary": "翻译状态与 cachepro 可写性"},
             {"path": "/process", "endpoint": self.api_process, "methods": ["POST"],
-             "auth": "bear", "summary": "手动处理单条目 {media_type, tmdb_id, title}"},
+             "auth": "apikey", "summary": "手动处理单条目 {media_type, tmdb_id, title}"},
         ]
 
     def api_scan(self):
@@ -623,6 +647,7 @@ class EmbyMetaTranslate(_PluginBase):
                 "cachepro_message": check["message"],
                 "override_exists": check["override_exists"],
                 "libraries": self._cfg.get("libraries") or [],
+                "max_actors": int(self._cfg.get("max_actors") or 50),
                 "status": self._status}
 
     def api_process(self, payload: dict = None):
@@ -679,6 +704,9 @@ class EmbyMetaTranslate(_PluginBase):
                 col(12, 6, text("cachepro_path", "神医元数据缓存根目录（MP 容器内路径）",
                                 "把神医元数据缓存根目录挂载到 MP 容器内此路径；默认 /emby-cachepro")),
                 col(12, 6, text("emby_server", "Emby 服务名（留空取第一个）")),
+                col(12, 6, text("emby_admin_key", "Emby 管理员 API Key（可选自填）",
+                                "演职人员改名回写需管理员权限；留空用 MP 媒体服务器 Key，改名失败时填此项",
+                                password=True)),
                 col(12, 4, {"component": "VSelect", "props": {
                     "model": "ai_mode", "label": "AI 来源",
                     "items": [{"title": "MP 自带 AI", "value": "mp"},
@@ -694,7 +722,8 @@ class EmbyMetaTranslate(_PluginBase):
                 col(12, 4, switch("add_role_prefix", "角色名加「饰」前缀")),
                 col(12, 4, switch("remove_no_avatar", "删除无头像演员")),
                 col(12, 4, switch("refresh_after", "写后刷新 Emby 元数据")),
-                col(6, 3, number("max_actors", "每条目演员上限")),
+                col(6, 3, number("max_actors", "每条目演员上限",
+                                 "保留上限个演员全翻，其余演员与导演/制片等 crew 删除；默认 50")),
                 col(6, 3, number("manual_cap", "手动扫描上限")),
                 col(6, 3, number("daily_cap", "每日增量上限")),
                 col(6, 3, number("daily_days", "增量回溯天数")),

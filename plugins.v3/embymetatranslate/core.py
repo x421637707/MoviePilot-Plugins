@@ -87,21 +87,44 @@ class TranslationCache:
 Translator = Callable[[List[str], str], Dict[str, str]]
 
 
-def collect_movie_texts(data: dict, max_actors: int = 30) -> Dict[str, List[str]]:
+def select_cast(cast: List[dict], max_actors: int = 50,
+                remove_no_avatar: bool = True) -> List[dict]:
+    """保留演员口径（2026-12-24 用户定案）：上限 max_actors 个全翻，
+    其余演员删除；删无头像时从后面补位到上限（ETK 样本无法证实补位与否，
+    按「保留上限个」字面实现）。"""
+    cap = max(1, int(max_actors or 50))
+    cast = list(cast or [])
+    if not remove_no_avatar:
+        return cast[:cap]
+    if len(cast) <= cap:
+        return [c for c in cast if c.get("profile_path")]
+    # 优先有头像补位到上限；有头像不足上限时无头像按原序补足，
+    # 保证「保留上限个」不因删无头像缩水（实测虎胆龙威3有头像仅43人）
+    kept = [c for c in cast if c.get("profile_path")][:cap]
+    if len(kept) < cap:
+        kept += [c for c in cast if not c.get("profile_path")][:cap - len(kept)]
+    order = {id(c): i for i, c in enumerate(cast)}
+    return sorted(kept, key=lambda c: order[id(c)])
+
+
+def chunked(texts: List[str], size: int = 15) -> List[List[str]]:
+    size = max(1, int(size or 15))
+    return [texts[i:i + size] for i in range(0, len(texts), size)]
+
+
+def collect_movie_texts(data: dict, max_actors: int = 50,
+                        remove_no_avatar: bool = True) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {"person": [], "character": [], "overview": []}
     if needs_translation(data.get("overview")):
         out["overview"].append(data["overview"])
     casts = (data.get("casts") or {}).get("cast") or []
-    for c in casts[:max_actors]:
+    for c in select_cast(casts, max_actors, remove_no_avatar):
         if needs_translation(c.get("name")):
             out["person"].append(c["name"])
         ch = clean_character(c.get("character"))
         if needs_translation(ch):
             out["character"].append(ch)
-    crew = (data.get("casts") or {}).get("crew") or []
-    for c in crew:
-        if c.get("job") == "Director" and needs_translation(c.get("name")):
-            out["person"].append(c["name"])
+    # crew（导演/制片等）按用户定案全部删除，不收集翻译
     for k in out:
         out[k] = list(dict.fromkeys(out[k]))
     return out
@@ -110,11 +133,14 @@ def collect_movie_texts(data: dict, max_actors: int = 30) -> Dict[str, List[str]
 def apply_movie_translations(
     data: dict,
     translations: Dict[str, str],
-    max_actors: int = 30,
+    max_actors: int = 50,
     add_role_prefix: bool = True,
-    remove_no_avatar: bool = False,
+    remove_no_avatar: bool = True,
 ) -> Tuple[dict, int, List[Tuple[str, str]]]:
-    """把译文写回 override dict，返回 (新dict, 改动数, [(原演员名, 译名)] 供 People 回写)。"""
+    """译文写回 + 保留口径：演员截断到上限全翻、其余删除、crew 全删。
+
+    返回 (新dict, 改动数含删除, [(原演员名, 译名)] 供 People 回写)。
+    """
     changed = 0
     people: List[Tuple[str, str]] = []
     ov = data.get("overview")
@@ -122,33 +148,30 @@ def apply_movie_translations(
         data["overview"] = translations[ov]
         changed += 1
     casts = (data.get("casts") or {}).get("cast") or []
-    kept = []
-    for idx, c in enumerate(casts):
-        if remove_no_avatar and idx < max_actors and not c.get("profile_path"):
+    kept = select_cast(casts, max_actors, remove_no_avatar)
+    changed += len(casts) - len(kept)
+    for c in kept:
+        name = c.get("name")
+        if name and translations.get(name) and translations[name] != name:
+            people.append((name, translations[name]))
+            c["name"] = translations[name]
             changed += 1
-            continue
-        if idx < max_actors:
-            name = c.get("name")
-            if name and translations.get(name) and translations[name] != name:
-                people.append((name, translations[name]))
-                c["name"] = translations[name]
-                changed += 1
-            ch = clean_character(c.get("character"))
-            new_ch = translations.get(ch, ch)
-            final = role_with_prefix(new_ch, add_role_prefix)
-            if final and final != c.get("character"):
-                c["character"] = final
-                changed += 1
-        kept.append(c)
+        # Emby 已有 Person 实体可能仍是英文名（override 中文名不覆盖存量
+        # Person），用 original_name 做回写映射把实体改成中文名
+        orig = c.get("original_name")
+        if orig and c.get("name") and orig != c["name"] and has_chinese(c["name"]):
+            people.append((orig, c["name"]))
+        ch = clean_character(c.get("character"))
+        final = role_with_prefix(translations.get(ch, ch), add_role_prefix)
+        if final and final != c.get("character"):
+            c["character"] = final
+            changed += 1
     if isinstance(data.get("casts"), dict):
         data["casts"]["cast"] = kept
-        for c in data["casts"].get("crew") or []:
-            if c.get("job") == "Director":
-                name = c.get("name")
-                if name and translations.get(name) and translations[name] != name:
-                    people.append((name, translations[name]))
-                    c["name"] = translations[name]
-                    changed += 1
+        crew = data["casts"].get("crew") or []
+        if crew:
+            changed += len(crew)
+        data["casts"]["crew"] = []
     return data, changed, people
 
 
@@ -159,11 +182,12 @@ def _episode_casts(data: dict) -> List[dict]:
         credits.get("guest_stars") or data.get("guest_stars") or [])
 
 
-def collect_episode_texts(data: dict, max_actors: int = 30) -> Dict[str, List[str]]:
+def collect_episode_texts(data: dict, max_actors: int = 50,
+                          remove_no_avatar: bool = True) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {"person": [], "character": [], "overview": []}
     if needs_translation(data.get("overview")):
         out["overview"].append(data["overview"])
-    for c in _episode_casts(data)[:max_actors]:
+    for c in select_cast(_episode_casts(data), max_actors, remove_no_avatar):
         if needs_translation(c.get("name")):
             out["person"].append(c["name"])
         ch = clean_character(c.get("character"))
@@ -176,7 +200,7 @@ def collect_episode_texts(data: dict, max_actors: int = 30) -> Dict[str, List[st
 
 def apply_episode_translations(
     data: dict, translations: Dict[str, str], add_role_prefix: bool = True,
-    max_actors: int = 30,
+    max_actors: int = 50, remove_no_avatar: bool = True,
 ) -> Tuple[dict, int, List[Tuple[str, str]]]:
     changed = 0
     people: List[Tuple[str, str]] = []
@@ -184,12 +208,32 @@ def apply_episode_translations(
     if ov and translations.get(ov) and translations[ov] != ov:
         data["overview"] = translations[ov]
         changed += 1
-    for c in _episode_casts(data)[:max_actors]:
+    kept = select_cast(_episode_casts(data), max_actors, remove_no_avatar)
+    kept_ids = {id(c) for c in kept}
+    changed += len(_episode_casts(data)) - len(kept)
+    credits = data.get("credits")
+    if isinstance(credits, dict):
+        if credits.get("crew"):
+            changed += len(credits["crew"])
+        credits["crew"] = []
+        credits["cast"] = [c for c in credits.get("cast") or []
+                           if id(c) in kept_ids]
+        credits["guest_stars"] = [c for c in credits.get("guest_stars") or []
+                                  if id(c) in kept_ids]
+    if isinstance(data.get("guest_stars"), list):
+        data["guest_stars"] = [c for c in data["guest_stars"]
+                               if id(c) in kept_ids]
+    for c in kept:
         name = c.get("name")
         if name and translations.get(name) and translations[name] != name:
             people.append((name, translations[name]))
             c["name"] = translations[name]
             changed += 1
+        # Emby 已有 Person 实体可能仍是英文名（override 中文名不覆盖存量
+        # Person），用 original_name 做回写映射把实体改成中文名
+        orig = c.get("original_name")
+        if orig and c.get("name") and orig != c["name"] and has_chinese(c["name"]):
+            people.append((orig, c["name"]))
         ch = clean_character(c.get("character"))
         final = role_with_prefix(translations.get(ch, ch), add_role_prefix)
         if final and final != c.get("character"):
