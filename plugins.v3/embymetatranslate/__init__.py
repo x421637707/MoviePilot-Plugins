@@ -4,6 +4,7 @@
 部署前提：需把神医元数据缓存根目录挂载到 MP 容器 /emby-cachepro，未挂载时插件只报告不可写、不写任何文件。
 """
 import asyncio
+import copy
 import json
 import threading
 import time
@@ -22,13 +23,16 @@ from app.schemas import NotificationType
 from app.schemas.types import EventType
 
 from .core import (
-    CACHEPRO_MOUNT_HINT, RetryState, TranslationCache,
+    CACHEPRO_MOUNT_HINT, EventMerger, MemoCache, ProcessedStore,
+    RetryState, TranslationCache,
     apply_episode_translations, build_episode_override,
     build_movie_override, cachepro_check,
     apply_movie_translations, build_person_payload, cap_items, chunked,
     collect_episode_texts,
-    collect_movie_texts, library_allowed, needs_translation,
-    normalize_media_type, override_path, quality_score,
+    collect_movie_texts, config_signature, files_fingerprint,
+    library_allowed, needs_translation,
+    normalize_media_type, override_path, people_mappings, plan_post_actions,
+    quality_score,
     remaining_untranslated, write_new_override, write_override,
 )
 
@@ -62,7 +66,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医 cachepro override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -73,6 +77,8 @@ class EmbyMetaTranslate(_PluginBase):
         super().__init__()
         self._cfg = dict(_DEFAULTS)
         self._lock = threading.Lock()
+        self._merger = EventMerger(window_seconds=600)
+        self._merger_lock = threading.Lock()
         self._douban_last = 0.0
         self._status: Dict[str, Any] = {}
 
@@ -93,9 +99,15 @@ class EmbyMetaTranslate(_PluginBase):
     def _retry(self) -> RetryState:
         return RetryState(self.get_data("retry_state") or {})
 
-    def _save_state(self, cache: TranslationCache, retry: RetryState):
+    def _processed(self) -> ProcessedStore:
+        return ProcessedStore(self.get_data("processed") or {})
+
+    def _save_state(self, cache: TranslationCache, retry: RetryState,
+                    processed: Optional[ProcessedStore] = None):
         self.save_data("translation_cache", cache.dump())
         self.save_data("retry_state", retry.dump())
+        if processed is not None:
+            self.save_data("processed", processed.dump())
         self.save_data("status", self._status)
 
     # ---------- Emby ----------
@@ -170,14 +182,20 @@ class EmbyMetaTranslate(_PluginBase):
             logger.warn(f"[Emby元数据翻译] Emby 刷新失败：{err}")
             return False
 
-    def _people_update(self, people: List[Tuple[str, str]]) -> int:
-        """Emby People 回写：按原名查 Person 条目，名称一致才改名写回。"""
+    def _people_update(self, people: List[Tuple[str, str]]) -> Tuple[int, int]:
+        """Emby People 回写：按原名查 Person 条目，名称一致才改名写回。
+
+        返回 (改名数, 残留数)；残留=查到英文实体但改名失败，
+        指纹据此决定下次是否仍需走 People。查不到实体（已中文/不存在）
+        不算残留。
+        """
         host, user, apikey = self._emby()
         apikey = (self._cfg.get("emby_admin_key") or "").strip() or apikey
         if not host or not apikey or not people:
-            return 0
+            return 0, len(dict(people)) if people else 0
         done = 0
         found = 0
+        errors = 0
         last_status = None
         for old, new in dict(people).items():
             try:
@@ -201,19 +219,16 @@ class EmbyMetaTranslate(_PluginBase):
                         logger.warn(f"[Emby元数据翻译] People 改名失败 {old}："
                                     f"状态 {last_status} {body}")
             except Exception as err:
+                errors += 1
                 logger.warn(f"[Emby元数据翻译] People 回写失败 {old}：{err}")
         logger.info(f"[Emby元数据翻译] People 回写：候选 {len(dict(people))}，"
-                    f"查到 {found}，改名 {done}，末次状态 {last_status}")
-        return done
+                    f"查到 {found}，改名 {done}，残留 {found - done + errors}，"
+                    f"末次状态 {last_status}")
+        return done, found - done + errors
 
     # ---------- 翻译 ----------
-    def _douban_person(self, title: str, names: List[str]) -> Dict[str, str]:
-        """豆瓣中文优先（best-effort）：按片名搜条目，演职员中文名与英文名匹配。
-
-        豆瓣接口可能风控/改版，失败一律返回空走 AI 兜底；冷却 1 秒。
-        """
-        if not self._cfg.get("douban_enabled") or not title or not names:
-            return {}
+    def _douban_casts(self, title: str) -> List[dict]:
+        """豆瓣按片名搜条目演职员（best-effort，冷却 1 秒，失败返回空）。"""
         wait = 1.0 - (time.time() - self._douban_last)
         if wait > 0:
             time.sleep(wait)
@@ -226,17 +241,30 @@ class EmbyMetaTranslate(_PluginBase):
             url = f"https://movie.douban.com/j/subject_suggest?q={quote(title)}"
             with RequestUtils(headers=headers).get_res(url) as res:
                 data = res.json() if res and res.status_code == 200 else []
-            out: Dict[str, str] = {}
+            persons: List[dict] = []
             for item in data or []:
-                for person in (item.get("casts") or []) + (item.get("directors") or []):
-                    cn = (person.get("name") or "").strip()
-                    en = (person.get("name_en") or "").strip()
-                    if cn and en and en in names:
-                        out[en] = cn
-            return out
+                persons += (item.get("casts") or []) + (item.get("directors") or [])
+            return persons
         except Exception as err:
             logger.warn(f"[Emby元数据翻译] 豆瓣查询失败，走 AI 兜底：{err}")
+            return []
+
+    def _douban_person(self, title: str, names: List[str],
+                       ctx: Optional[dict] = None) -> Dict[str, str]:
+        """豆瓣中文优先：演职员中文名与英文名匹配；同剧一次处理只查 1 次。"""
+        if not self._cfg.get("douban_enabled") or not title or not names:
             return {}
+        if ctx is not None:
+            persons = ctx["douban"].get(title, lambda: self._douban_casts(title))
+        else:
+            persons = self._douban_casts(title)
+        out: Dict[str, str] = {}
+        for person in persons:
+            cn = (person.get("name") or "").strip()
+            en = (person.get("name_en") or "").strip()
+            if cn and en and en in names:
+                out[en] = cn
+        return out
 
     def _ai_translate(self, texts: List[str], kind: str) -> Dict[str, str]:
         if not texts:
@@ -304,7 +332,8 @@ class EmbyMetaTranslate(_PluginBase):
             return ""
 
     def _translate(self, grouped: Dict[str, List[str]], title: str,
-                   cache: TranslationCache) -> Dict[str, str]:
+                   cache: TranslationCache,
+                   ctx: Optional[dict] = None) -> Dict[str, str]:
         out: Dict[str, str] = {}
         for kind, texts in grouped.items():
             pending = []
@@ -315,7 +344,7 @@ class EmbyMetaTranslate(_PluginBase):
                 else:
                     pending.append(t)
             if kind == "person" and pending:
-                douban = self._douban_person(title, pending)
+                douban = self._douban_person(title, pending, ctx)
                 for k, v in douban.items():
                     out[k] = v
                     cache.put(k, v, "douban")
@@ -345,14 +374,25 @@ class EmbyMetaTranslate(_PluginBase):
         return build_movie_override(details)
 
     def _tmdb_episode_override(self, tmdb_id: Any, season: int,
-                               episode: int) -> dict:
+                               episode: int,
+                               ctx: Optional[dict] = None) -> dict:
         from app.modules.themoviedb.tmdbapi import TmdbApi
-        tv = TmdbApi().tv.details(int(tmdb_id))
+        if ctx is not None:
+            tv = ctx["tmdb_tv"].get(
+                int(tmdb_id), lambda: TmdbApi().tv.details(int(tmdb_id)))
+            tv = copy.deepcopy(tv)  # 各集独立副本，避免 cast 字典共享串改
+        else:
+            tv = TmdbApi().tv.details(int(tmdb_id))
         ep_meta = {}
         try:
-            from app.chain.tmdb import TmdbChain
-            for ep in TmdbChain().tmdb_episodes(tmdbid=int(tmdb_id),
-                                                season=int(season)) or []:
+            def _fetch_eps():
+                from app.chain.tmdb import TmdbChain
+                return TmdbChain().tmdb_episodes(
+                    tmdbid=int(tmdb_id), season=int(season)) or []
+            eps = ctx["tmdb_eps"].get((int(tmdb_id), int(season)),
+                                      _fetch_eps) if ctx is not None \
+                else _fetch_eps()
+            for ep in eps:
                 num = ep.get("episode_number") if isinstance(ep, dict) \
                     else getattr(ep, "episode_number", None)
                 if int(num or 0) == int(episode):
@@ -416,7 +456,15 @@ class EmbyMetaTranslate(_PluginBase):
 
     # ---------- 处理单条目 ----------
     def process_item(self, media_type: Any, tmdb_id: Any, title: str = "",
-                     season: Any = None, episodes: Any = None) -> dict:
+                     season: Any = None, episodes: Any = None,
+                     episode_pairs: Any = None, force: bool = False) -> dict:
+        """处理单条目。force=True（手动 /process 默认）不查已处理指纹。
+
+        优化包（1.0.4）：指纹命中且 People 残留清零整条跳过；
+        残留未清零只补 People 不刷新不重翻；上次刷新失败只补刷新；
+        changed=0 且非新建不刷新（无指纹时先走一轮 People 确认残留
+        并建指纹，之后零调用）；剧集 TMDB/豆瓣一次处理内去重。
+        """
         media_type = normalize_media_type(media_type)
         if not media_type or not tmdb_id:
             return {"ok": False, "changed": 0,
@@ -428,42 +476,101 @@ class EmbyMetaTranslate(_PluginBase):
             msg = check["message"]
             logger.error(f"[Emby元数据翻译] {msg}")
             return {"ok": False, "error": msg, "changed": 0}
-        cache, retry = self._cache(), self._retry()
+        cache, retry, processed = self._cache(), self._retry(), self._processed()
         key = f"{media_type}:{tmdb_id}"
-        if not retry.should_try(key):
-            return {"ok": False, "error": "重试冷却中", "changed": 0}
+        cfg_sig = config_signature(self._cfg)
+        max_actors = int(self._cfg["max_actors"])
+        remove_no_avatar = bool(self._cfg["remove_no_avatar"])
+        ctx = {"douban": MemoCache(), "tmdb_tv": MemoCache(),
+               "tmdb_eps": MemoCache()}
+        calls = {"douban": 0, "tmdb": 0}
         backup_root = root / "override" / ".embymetatranslate-backup"
         total_changed, people_all, files, created, skipped_new = 0, [], 0, [], 0
+        result: Dict[str, Any] = {}
         try:
-            # 目标文件清单：(路径, 自建数据或 None=读现有文件)
-            targets: List[Tuple[Path, Optional[dict]]] = []
+            # 目标路径清单先定（不触发 TMDB/豆瓣），供指纹判定
+            wanted: List[Tuple[int, int]] = []
+            if episode_pairs:
+                wanted = sorted({(int(a), int(b)) for a, b in episode_pairs
+                                 if a is not None and b is not None})
+            elif season is not None and episodes:
+                wanted = [(int(season), int(e)) for e in episodes]
             if media_type == "movie":
-                path = override_path(cachepro, "movie", tmdb_id)
-                targets.append((path, None if path.exists()
-                                else self._tmdb_movie_override(tmdb_id)))
+                target_paths = [override_path(cachepro, "movie", tmdb_id)]
+                fp_paths = target_paths
             else:
                 tv_dir = root / "override" / "tmdb-tv" / str(tmdb_id)
-                existing = {}
-                if tv_dir.is_dir():
-                    for p in tv_dir.glob("season-*-episode-*.json"):
-                        existing[p.name] = p
-                wanted: List[Tuple[int, int]] = []
-                if season is not None and episodes:
-                    wanted = [(int(season), int(e)) for e in episodes]
+                existing = sorted(tv_dir.glob("season-*-episode-*.json")) \
+                    if tv_dir.is_dir() else []
+                if wanted:
+                    target_paths = [override_path(cachepro, "tv", tmdb_id, a, b)
+                                    for a, b in wanted[:50]]
                 elif existing:
-                    wanted = []
-                    targets = [(p, None) for p in
-                               sorted(existing.values())[:50]]
+                    target_paths = existing[:50]
                 else:
                     wanted = self._emby_series_episodes(tmdb_id)
-                for s_num, e_num in wanted[:50]:
-                    path = override_path(cachepro, "tv", tmdb_id, s_num, e_num)
-                    targets.append((path, None if path.exists() else
-                                    self._tmdb_episode_override(
-                                        tmdb_id, s_num, e_num)))
-            if not targets:
+                    target_paths = [override_path(cachepro, "tv", tmdb_id, a, b)
+                                    for a, b in wanted[:50]]
+                # 指纹覆盖该剧全部现有分集文件，外部增删改都失效
+                fp_paths = sorted(set(existing) | set(target_paths))
+            if not target_paths:
                 raise FileNotFoundError(
                     "无 override 且无法自建（剧集未指定季集、Emby 未找到分集）")
+            fp = files_fingerprint(fp_paths)
+            action = "run" if force else processed.lookup(
+                key, fp, cfg_sig,
+                refresh_enabled=bool(self._cfg.get("refresh_after", True)))
+            if action == "skip":
+                result = {"ok": True, "changed": 0, "files": 0, "created": [],
+                          "people_updated": 0, "people_residual": 0,
+                          "refreshed": False, "skipped": True, "title": title}
+                logger.debug(f"[Emby元数据翻译] 已处理跳过 {key} {title}")
+                self._status = {"last_run": int(time.time()), "last_item": key,
+                                "last_result": result}
+                self._save_state(cache, retry, processed)
+                return result
+            if action in ("people_only", "refresh_only"):
+                people_done, residual, refreshed = 0, 0, True
+                if action == "people_only":
+                    mappings: List[Tuple[str, str]] = []
+                    for path in fp_paths:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        mappings += people_mappings(
+                            data, media_type, max_actors, remove_no_avatar)
+                    people_done, residual = self._people_update(
+                        list(dict.fromkeys(mappings)))
+                prev_refreshed = (processed.data.get(key) or {}).get(
+                    "refreshed", True)
+                if (self._cfg.get("refresh_after", True)
+                        and prev_refreshed is False):
+                    refreshed = self._emby_refresh(media_type, tmdb_id)
+                processed.record(key, fp, cfg_sig, residual,
+                                 refreshed=refreshed)
+                result = {"ok": True, "changed": 0, "files": 0, "created": [],
+                          "people_updated": people_done,
+                          "people_residual": residual,
+                          "refreshed": refreshed, "skipped": action,
+                          "title": title}
+                self._status = {"last_run": int(time.time()), "last_item": key,
+                                "last_result": result}
+                self._save_state(cache, retry, processed)
+                return result
+            if not retry.should_try(key):
+                return {"ok": False, "error": "重试冷却中", "changed": 0}
+            # 全流程：缺文件才自建（TMDB/豆瓣经 ctx 去重）
+            targets: List[Tuple[Path, Optional[dict]]] = []
+            for path in target_paths:
+                if path.exists():
+                    targets.append((path, None))
+                elif media_type == "movie":
+                    calls["tmdb"] += 1
+                    targets.append((path, self._tmdb_movie_override(tmdb_id)))
+                else:
+                    name = path.name  # season-<s>-episode-<e>.json
+                    s_num = int(name.split("-")[1])
+                    e_num = int(name.split("-")[3].split(".")[0])
+                    targets.append((path, self._tmdb_episode_override(
+                        tmdb_id, s_num, e_num, ctx)))
             for path, fresh in targets:
                 is_new = fresh is not None
                 data = fresh if is_new else json.loads(
@@ -471,22 +578,18 @@ class EmbyMetaTranslate(_PluginBase):
                 item_title = title or data.get("title") or data.get("name") or ""
                 if media_type == "movie":
                     grouped = collect_movie_texts(
-                        data, int(self._cfg["max_actors"]),
-                        bool(self._cfg["remove_no_avatar"]))
-                    tr = self._translate(grouped, item_title, cache)
+                        data, max_actors, remove_no_avatar)
+                    tr = self._translate(grouped, item_title, cache, ctx)
                     data, changed, people = apply_movie_translations(
-                        data, tr, int(self._cfg["max_actors"]),
-                        bool(self._cfg["add_role_prefix"]),
-                        bool(self._cfg["remove_no_avatar"]))
+                        data, tr, max_actors,
+                        bool(self._cfg["add_role_prefix"]), remove_no_avatar)
                 else:
                     grouped = collect_episode_texts(
-                        data, int(self._cfg["max_actors"]),
-                        bool(self._cfg["remove_no_avatar"]))
-                    tr = self._translate(grouped, item_title, cache)
+                        data, max_actors, remove_no_avatar)
+                    tr = self._translate(grouped, item_title, cache, ctx)
                     data, changed, people = apply_episode_translations(
                         data, tr, bool(self._cfg["add_role_prefix"]),
-                        int(self._cfg["max_actors"]),
-                        bool(self._cfg["remove_no_avatar"]))
+                        max_actors, remove_no_avatar)
                 if is_new:
                     # 自建文件只有译文基本齐了才落盘，避免英文 override
                     # 冻结神医后续联网刮削的中文结果
@@ -505,12 +608,34 @@ class EmbyMetaTranslate(_PluginBase):
                 people_all.extend(people)
             if skipped_new and not files:
                 raise RuntimeError("自建 override 译文未取得，未落盘")
-            people_done = self._people_update(people_all)
-            refreshed = self._emby_refresh(media_type, tmdb_id)
+            calls["douban"] = sum(ctx["douban"].calls.values())
+            calls["tmdb"] += (sum(ctx["tmdb_tv"].calls.values())
+                              + sum(ctx["tmdb_eps"].calls.values()))
+            people_all = list(dict.fromkeys(people_all))
+            do_people, do_refresh = plan_post_actions(
+                total_changed, bool(created), len(people_all))
+            people_done, residual, refreshed = 0, 0, False
+            if do_people:
+                people_done, residual = self._people_update(people_all)
+            elif total_changed == 0 and not created and people_all:
+                # 无指纹/指纹失效且 override 已中文：走一轮 People 确认
+                # 英文名残留并建指纹；残留清零后后续整条跳过零调用。
+                # 不刷新（无改动，Emby 已消费现状）。
+                people_done, residual = self._people_update(people_all)
+            if do_refresh:
+                refreshed = self._emby_refresh(media_type, tmdb_id)
             retry.record_success(key)
+            # 指纹按处理后文件状态记录；刷新未触发（无改动）视为已消费，
+            # 刷新触发但失败记 refreshed=False，下次只补刷新
+            fp_after = files_fingerprint(fp_paths)
+            processed.record(
+                key, fp_after, cfg_sig, residual,
+                refreshed=refreshed or not do_refresh
+                or not self._cfg.get("refresh_after", True))
             result = {"ok": True, "changed": total_changed, "files": files,
                       "created": created, "people_updated": people_done,
-                      "refreshed": refreshed,
+                      "people_residual": residual,
+                      "refreshed": refreshed, "calls": calls,
                       "title": title}
         except Exception as err:
             retry.record_failure(key, str(err))
@@ -519,7 +644,7 @@ class EmbyMetaTranslate(_PluginBase):
             logger.error(f"[Emby元数据翻译] 处理 {key} 失败：{err}")
         self._status = {"last_run": int(time.time()), "last_item": key,
                         "last_result": result}
-        self._save_state(cache, retry)
+        self._save_state(cache, retry, processed)
         return result
 
     # ---------- 扫描 ----------
@@ -558,6 +683,7 @@ class EmbyMetaTranslate(_PluginBase):
         picked, dropped = cap_items(candidates, cap)
         results = [self.process_item(t, i, title) for t, i, title in picked]
         summary = {"ok": True, "candidates": len(candidates), "processed": len(picked),
+                   "skipped": sum(1 for r in results if r.get("skipped")),
                    "dropped_by_cap": dropped,
                    "changed": sum(r.get("changed") or 0 for r in results),
                    "failed": sum(1 for r in results if not r.get("ok"))}
@@ -595,11 +721,25 @@ class EmbyMetaTranslate(_PluginBase):
             [meta.begin_episode] if getattr(meta, "begin_episode", None)
             else None)
         delay = max(0, int(self._cfg.get("delay_seconds") or 0))
+        key = f"{media_type}:{tmdb_id}"
+        if media_type == "tv" and season is not None and episodes:
+            pairs = {(int(season), int(e)) for e in episodes}
+        else:
+            pairs = {()}
+        with self._merger_lock:
+            verdict = self._merger.offer(key, pairs)
+        if verdict != "schedule":
+            logger.info(f"[Emby元数据翻译] 整理完成事件合并（{verdict}）"
+                        f"跳过重复触发 {key} {title}")
+            return
 
         def _job():
             time.sleep(delay)
+            with self._merger_lock:
+                drained = self._merger.drain(key)
             with self._lock:
-                # 库过滤：只处理已选库条目，查不到归属 fail-closed 跳过
+                # 库过滤：只处理已选库条目，查不到归属 fail-closed 跳过；
+                # 合并后整批只查一次库归属
                 selected = self._cfg.get("libraries") or []
                 if not selected:
                     logger.info(f"[Emby元数据翻译] 未选择媒体库，自动触发跳过 "
@@ -610,8 +750,9 @@ class EmbyMetaTranslate(_PluginBase):
                     logger.info(f"[Emby元数据翻译] 条目不在已选库（或 Emby 尚未"
                                 f"入库查不到归属），跳过 {media_type}:{tmdb_id} {title}")
                     return
+                ep_pairs = sorted(p for p in drained if p)
                 self.process_item(media_type, tmdb_id, title,
-                                  season=season, episodes=episodes)
+                                  episode_pairs=ep_pairs or None)
 
         threading.Thread(target=_job, daemon=True,
                          name="embymetatranslate-transfer").start()
@@ -654,15 +795,18 @@ class EmbyMetaTranslate(_PluginBase):
                 "override_exists": check["override_exists"],
                 "libraries": self._cfg.get("libraries") or [],
                 "max_actors": int(self._cfg.get("max_actors") or 50),
+                "processed_count": len(self._processed().data),
                 "status": self._status}
 
     def api_process(self, payload: dict = None):
         payload = payload or {}
+        # 手动显式指定默认强制重跑（不查指纹）；force=false 时走指纹跳过
         return self.process_item(payload.get("media_type") or "movie",
                                  payload.get("tmdb_id"),
                                  payload.get("title") or "",
                                  season=payload.get("season"),
-                                 episodes=payload.get("episodes"))
+                                 episodes=payload.get("episodes"),
+                                 force=payload.get("force", True) is not False)
 
     @staticmethod
     def get_command() -> Optional[dict]:

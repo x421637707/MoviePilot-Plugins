@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -470,3 +471,186 @@ def build_person_payload(person: dict, new_name: str) -> dict:
         payload[field] = person.get(field) or []
     payload.setdefault("ProviderIds", {})
     return payload
+
+
+# ---------- 1.0.4 优化包：已处理指纹 / 事件合并 / 调用去重 ----------
+
+# 指纹结构版本：翻译口径变化（演员保留/crew 删除等）时 bump 使旧指纹失效；
+# 普通版本升级不失效，避免每次发版全量重跑 People。
+FINGERPRINT_VERSION = 1
+
+
+def files_fingerprint(paths: List[Path]) -> Optional[str]:
+    """override 文件内容指纹（相对文件名 + 内容 sha256）。
+
+    任一文件不存在返回 None（需自建/外部删除，不可跳过）；
+    外部改动任一文件内容指纹即变化。
+    """
+    h = hashlib.sha256()
+    for p in sorted(paths, key=lambda x: x.name):
+        if not p.is_file():
+            return None
+        h.update(p.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def config_signature(cfg: dict) -> str:
+    """影响翻译结果的关键配置签名；变化则旧指纹失效重跑。"""
+    keys = ("max_actors", "add_role_prefix", "remove_no_avatar",
+            "cachepro_path")
+    raw = json.dumps({k: cfg.get(k) for k in keys},
+                     ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+class ProcessedStore:
+    """已成功处理条目指纹，存插件数据，有界（超上限删最旧）。
+
+    记录 {fp, cfg, people_residual, at, v}：
+    - fp/cfg/v 全匹配且 people_residual==0 才可整条跳过；
+    - people_residual>0（Emby Person 英文名未清零）不得跳过 People，
+      只走 People 回写、不刷新、不重翻；
+    - 手动 /process 显式强制时调用方不查本表。
+    """
+
+    def __init__(self, data: Optional[dict] = None, max_entries: int = 2000):
+        self.data: Dict[str, dict] = dict(data or {})
+        self.max_entries = max(1, int(max_entries or 2000))
+
+    def lookup(self, key: str, fp: Optional[str], cfg_sig: str,
+               refresh_enabled: bool = True) -> str:
+        """返回 skip / people_only / refresh_only / run。
+
+        people_residual>0 只补 People（不重翻）；上次刷新失败
+        （refreshed=False）只补刷新；两者皆清才整条跳过。
+        """
+        row = self.data.get(key)
+        if not row or not fp:
+            return "run"
+        if (row.get("fp") != fp or row.get("cfg") != cfg_sig
+                or int(row.get("v") or 0) != FINGERPRINT_VERSION):
+            return "run"
+        if int(row.get("people_residual") or 0) > 0:
+            return "people_only"
+        if refresh_enabled and row.get("refreshed") is False:
+            return "refresh_only"
+        return "skip"
+
+    def record(self, key: str, fp: Optional[str], cfg_sig: str,
+               people_residual: int, refreshed: bool = True):
+        if not fp:
+            return
+        self.data[key] = {"fp": fp, "cfg": cfg_sig, "v": FINGERPRINT_VERSION,
+                          "people_residual": max(0, int(people_residual or 0)),
+                          "refreshed": bool(refreshed),
+                          "at": int(time.time())}
+        if len(self.data) > self.max_entries:
+            oldest = sorted(self.data.items(),
+                            key=lambda kv: int(kv[1].get("at") or 0))
+            for k, _ in oldest[:len(self.data) - self.max_entries]:
+                self.data.pop(k, None)
+
+    def dump(self) -> dict:
+        return self.data
+
+
+def people_mappings(data: dict, media_type: str,
+                    max_actors: int = 50,
+                    remove_no_avatar: bool = True) -> List[Tuple[str, str]]:
+    """从已翻译 override 提取 People 改名映射 [(英文原名, 中文名)]。
+
+    只用 original_name->name（name 已中文时），供指纹 people_only
+    路径与首次建指纹确认残留用，不触发翻译。
+    """
+    if media_type == "movie":
+        cast = (data.get("casts") or {}).get("cast") or []
+    else:
+        cast = _episode_casts(data)
+    out: List[Tuple[str, str]] = []
+    for c in select_cast(cast, max_actors, remove_no_avatar):
+        orig, name = c.get("original_name"), c.get("name")
+        if orig and name and orig != name and has_chinese(name):
+            out.append((orig, name))
+    return list(dict.fromkeys(out))
+
+
+def plan_post_actions(changed: int, created: bool,
+                      people_count: int) -> Tuple[bool, bool]:
+    """处理后是否走 People 回写 / Emby FullRefresh。
+
+    有改动或新建 override 才两者都走；changed=0 且非新建时不刷新、
+    不查 People——但调用方在无指纹记录时需先走一轮 People 确认
+    英文名残留并建指纹（见插件层），此函数只管已有指纹语义下的
+    常规后置动作判定。people_count=0 时 People 本就无事可做。
+    """
+    if changed > 0 or created:
+        return people_count > 0, True
+    return False, False
+
+
+class MemoCache:
+    """一次处理内的调用去重缓存（剧集 tv.details/分集列表/豆瓣）。
+
+    整季 50 集自建时 tv.details 与同一季分集列表只取 1 次、
+    豆瓣按剧只查 1 次；calls 记录实际执行次数供单测/日志断言。
+    """
+
+    def __init__(self):
+        self._data: Dict[Any, Any] = {}
+        self.calls: Dict[Any, int] = {}
+
+    def get(self, key: Any, fn: Callable[[], Any]) -> Any:
+        if key not in self._data:
+            self.calls[key] = self.calls.get(key, 0) + 1
+            self._data[key] = fn()
+        return self._data[key]
+
+
+class EventMerger:
+    """TransferComplete 事件合并：同 media_type+tmdb_id 窗口内只处理一次。
+
+    offer 返回 schedule（新开延迟任务）/ merged（已有任务等待中，
+    集数累积进待处理集）/ skip（窗口内已处理过相同集数）。
+    窗口内出现未处理过的新集数不误跳过，重新 schedule。
+    电影 pairs 用 {()} 表示整条。
+    """
+
+    def __init__(self, window_seconds: int = 600, max_keys: int = 500):
+        self.window = max(1, int(window_seconds or 600))
+        self.max_keys = max(1, int(max_keys or 500))
+        self._state: Dict[str, dict] = {}
+
+    def offer(self, key: str, pairs, now: Optional[float] = None) -> str:
+        now = time.time() if now is None else now
+        pairs = set(pairs or {()})
+        st = self._state.get(key)
+        if st and st["scheduled"]:
+            st["pending"] |= pairs
+            return "merged"
+        if (st and now - st["last_at"] < self.window
+                and pairs <= st["done"]):
+            return "skip"
+        self._state[key] = {"pending": set(pairs),
+                            "done": set(st["done"]) if st else set(),
+                            "scheduled": True, "last_at": now}
+        if len(self._state) > self.max_keys:
+            oldest = sorted(self._state.items(),
+                            key=lambda kv: kv[1]["last_at"])
+            for k, _ in oldest[:len(self._state) - self.max_keys]:
+                if k != key:
+                    self._state.pop(k, None)
+        return "schedule"
+
+    def drain(self, key: str) -> set:
+        """延迟任务开始时取走累积集数，并记为已处理集。"""
+        st = self._state.get(key)
+        if not st:
+            return set()
+        pairs = set(st["pending"])
+        st["pending"] = set()
+        st["scheduled"] = False
+        st["done"] |= pairs
+        return pairs

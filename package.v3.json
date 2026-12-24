@@ -203,6 +203,7 @@
     "author": "x421637707",
     "description": "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医元数据缓存根目录 override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。注意：需把神医元数据缓存根目录挂载到 MP 容器 /emby-cachepro，未挂载时 override 写入不可用",
     "history": {
+      "v1.0.4": "调用优化包：已处理指纹跳过（override内容哈希+关键配置+People残留，残留未清零只补People、刷新失败只补刷新、手动/process默认强制）；无改动不刷新不查People；剧集TMDB/豆瓣一次处理内去重（整季50集TMDB 100→2、豆瓣50→1）；整理完成事件10分钟窗口合并",
       "v1.0.3": "修复 People 改名 400：MP RequestUtils 默认头冲掉 json Content-Type 致 Emby 绑不到 DTO，改名请求显式带 application/json；payload 改白名单构造（集合字段补空、LockedFields 加 Name 防刷新改回英文），失败逐人记状态与响应摘要",
       "v1.0.2": "演员保留口径：上限默认50个全翻（姓名+角色），其余演员与导演/制片等crew全部删除，删无头像补位到上限，剧集同口径；AI翻译分批（15条/批、漏译5条/批重试）修复单批只返回前30致31-50角色英文残留",
       "v1.0.1": "修复真机入库三问题：电影误判 tv（MediaType 枚举形态归一判定）；新入库无 override 时插件自建（TMDB details/分集 credits，自建不覆盖、记新建标记可回滚、译文未取得不落盘）；整理完成自动触发增加媒体库过滤（只处理已选库，查不到归属 fail-closed 跳过）",
@@ -212,6 +213,6 @@
     "labels": "Emby,元数据,翻译,神医",
     "level": 1,
     "name": "Emby元数据翻译",
-    "version": "1.0.3"
+    "version": "1.0.4"
   }
 }
