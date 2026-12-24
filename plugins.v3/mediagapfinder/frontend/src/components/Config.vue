@@ -2,7 +2,7 @@
   <div class="mgf-config">
     <v-card variant="flat" class="mgf-config-card">
       <v-card-title class="d-flex align-center mgf-config-title">
-        查漏补缺配置
+        Emby查漏补缺配置
         <v-spacer />
         <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-view-list-outline"
           @click="emit('switch')">返回列表页</v-btn>

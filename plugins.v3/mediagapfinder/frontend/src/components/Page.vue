@@ -4,7 +4,7 @@
       <div class="mgf-title-wrap">
         <div class="mgf-logo"><v-icon color="white">mdi-access-point-network</v-icon></div>
         <div>
-          <div class="mgf-main-title">查漏补缺</div>
+          <div class="mgf-main-title">Emby查漏补缺</div>
           <div class="mgf-subtitle">缺季缺集与合集缺片 · 断层补全</div>
         </div>
       </div>

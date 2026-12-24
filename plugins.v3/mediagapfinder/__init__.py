@@ -1,4 +1,4 @@
-"""查漏补缺：扫描 Emby 缺季/缺集与电影合集缺片，联动搜索与订阅补齐。
+"""EmbyEmby查漏补缺：扫描 Emby 缺季/缺集与电影合集缺片，联动搜索与订阅补齐。
 
 移植自 Muvyo「查漏补缺」，适配 MoviePilot 独立插件。插件不删任何媒体文件。
 """
@@ -171,12 +171,12 @@ def build_search_sites_payload(sites: Any, default_ids: Any) -> Dict[str, Any]:
 
 
 class MediaGapFinder(_PluginBase):
-    """查漏补缺插件主类。"""
+    """Emby查漏补缺插件主类。"""
 
-    plugin_name = "查漏补缺"
+    plugin_name = "Emby查漏补缺"
     plugin_desc = "对比媒体库与 TMDB 资料找剧集缺季缺集、电影合集缺片，融合媒体库缺集扫描的断层口径与卡片 UI：检查范围三选一（全部/仅库中已有季/仅订阅中的季）、一剧一卡、永久忽略（含合集/屏蔽全剧/完结免检）、批量订阅上限护栏与订阅记录撤销，联动 MoviePilot 搜索下载与订阅补齐。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.9"
+    plugin_version = "1.2.10"
     plugin_label = "媒体库,Emby,检查,订阅"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -214,7 +214,7 @@ class MediaGapFinder(_PluginBase):
             self._config["onlyonce"] = False
             self.update_config(dict(self._config))
             if self._enabled:
-                self._queue(SCAN_JOB_ID, self.run_scan, "查漏补缺扫描")
+                self._queue(SCAN_JOB_ID, self.run_scan, "Emby查漏补缺扫描")
 
     def get_state(self) -> bool:
         return self._enabled
@@ -270,9 +270,9 @@ class MediaGapFinder(_PluginBase):
         try:
             trigger = CronTrigger.from_crontab(self._config["scan_cron"])
         except ValueError as err:
-            logger.error(f"查漏补缺：scan_cron 无效：{err}")
+            logger.error(f"Emby查漏补缺：scan_cron 无效：{err}")
             return []
-        return [{"id": f"{self.__class__.__name__}.scan_cron", "name": "查漏补缺定时扫描",
+        return [{"id": f"{self.__class__.__name__}.scan_cron", "name": "Emby查漏补缺定时扫描",
                  "trigger": trigger, "func": self.run_scheduled_scan, "kwargs": {}}]
 
     @staticmethod
@@ -301,7 +301,7 @@ class MediaGapFinder(_PluginBase):
     def api_scan(self) -> Response[ScanData]:
         if not self._enabled:
             return Response(success=False, message="插件未启用", data=ScanData(queued=False))
-        queued = self._queue(SCAN_JOB_ID, self.run_scan, "查漏补缺扫描")
+        queued = self._queue(SCAN_JOB_ID, self.run_scan, "Emby查漏补缺扫描")
         return Response(success=queued, message="已开始查漏" if queued else "已有任务进行中",
                         data=ScanData(queued=queued))
 
@@ -334,7 +334,7 @@ class MediaGapFinder(_PluginBase):
             from app.db.oper.site import SiteOper
             sites = SiteOper().list_active() or []
         except Exception as err:
-            logger.error(f"查漏补缺：读取启用站点失败：{type(err).__name__}")
+            logger.error(f"Emby查漏补缺：读取启用站点失败：{type(err).__name__}")
             return Response(success=False, message="读取站点列表失败", data={})
         default_ids: Any = []
         try:
@@ -349,7 +349,7 @@ class MediaGapFinder(_PluginBase):
                     SystemConfigKey.IndexerSites) or []
             except Exception as err:
                 logger.error(
-                    f"查漏补缺：读取搜索站点设置失败：{type(err).__name__}，"
+                    f"Emby查漏补缺：读取搜索站点设置失败：{type(err).__name__}，"
                     "按全部启用站点默认勾选")
                 default_ids = []
         return Response(success=True,
@@ -370,7 +370,7 @@ class MediaGapFinder(_PluginBase):
         try:
             candidates = asyncio.run(self._search(unit))
         except Exception as err:
-            logger.error(f"查漏补缺：搜索候选失败：{err}", exc_info=True)
+            logger.error(f"Emby查漏补缺：搜索候选失败：{err}", exc_info=True)
             return Response(success=False, message=f"搜索失败：{err}", data={})
         self._candidate_cache[payload.unit_key] = {
             "time": time.time(), "candidates": candidates}
@@ -417,7 +417,7 @@ class MediaGapFinder(_PluginBase):
         queued = self._queue(
             SUBSCRIBE_JOB_ID,
             lambda: self.run_subscribe_all(payload.keys or None),
-            "查漏补缺批量订阅")
+            "Emby查漏补缺批量订阅")
         message = (f"已开始批量订阅：共 {total} 项，本次最多新建 {will_create} 项"
                    + (f"，超出上限 {truncated} 项留待下次" if truncated else "")
                    ) if queued else "已有任务进行中"
@@ -548,14 +548,14 @@ class MediaGapFinder(_PluginBase):
                             data=ScanData(queued=False))
         queued = self._queue(
             "rescan", lambda: self.run_rescan(payload.unit_key),
-            f"查漏补缺单项重扫 {unit.get('title') or ''}")
+            f"Emby查漏补缺单项重扫 {unit.get('title') or ''}")
         return Response(success=queued,
                         message="已开始重新扫描该条目" if queued else "已有任务进行中",
                         data=ScanData(queued=queued))
 
     def run_rescan(self, unit_key: str) -> None:
         if not self._acquire():
-            logger.info("查漏补缺：已有任务进行中，跳过单项重扫")
+            logger.info("Emby查漏补缺：已有任务进行中，跳过单项重扫")
             return
         try:
             self._stop_event.clear()
@@ -595,7 +595,7 @@ class MediaGapFinder(_PluginBase):
                     merged_rules, added, _ = merge_scanner_records(
                         state["ignore_rules"], new_exempt)
                     state["ignore_rules"] = merged_rules
-                    logger.info(f"查漏补缺：单项重扫完结自动免检新增 {added} 部")
+                    logger.info(f"Emby查漏补缺：单项重扫完结自动免检新增 {added} 部")
             else:
                 movie_libs = [lib for lib in libraries
                               if lib["collection_type"] in ("movies", "")]
@@ -606,7 +606,7 @@ class MediaGapFinder(_PluginBase):
                                      unit.get("libraries") or []))
             if self._stop_event.is_set():
                 self._progress = "已停止"
-                logger.info("查漏补缺：单项重扫被停止，保留原结果")
+                logger.info("Emby查漏补缺：单项重扫被停止，保留原结果")
                 return
             if errors:
                 raise RuntimeError("；".join(errors[:3]))
@@ -628,11 +628,11 @@ class MediaGapFinder(_PluginBase):
             state["dismissed"] = [k for k in state["dismissed"]
                                   if k not in old_keys]
             self.save_data(STATE_KEY, state)
-            logger.info(f"查漏补缺：单项重扫完成 {unit.get('title')}，"
+            logger.info(f"Emby查漏补缺：单项重扫完成 {unit.get('title')}，"
                         f"该条目现 {len(new_units)} 项缺失")
         except Exception as err:
             self._last_error = str(err)
-            logger.error(f"查漏补缺：单项重扫失败：{err}", exc_info=True)
+            logger.error(f"Emby查漏补缺：单项重扫失败：{err}", exc_info=True)
         finally:
             if self._progress != "已停止":
                 self._progress = ""
@@ -658,7 +658,7 @@ class MediaGapFinder(_PluginBase):
                 oper.delete(sid)
                 revoked.append(sid)
             except Exception as err:
-                logger.error(f"查漏补缺：撤销订阅 {sid} 失败：{err}")
+                logger.error(f"Emby查漏补缺：撤销订阅 {sid} 失败：{err}")
                 failed.append(sid)
         state["subscribe_records"] = [
             r for r in state["subscribe_records"]
@@ -674,7 +674,7 @@ class MediaGapFinder(_PluginBase):
 
     def run_scan(self, scheduled: bool = False) -> None:
         if not self._acquire():
-            logger.info("查漏补缺：已有任务进行中，跳过扫描")
+            logger.info("Emby查漏补缺：已有任务进行中，跳过扫描")
             return
         started = time.time()
         try:
@@ -715,10 +715,10 @@ class MediaGapFinder(_PluginBase):
                         state["ignore_rules"], new_exempt)
                     state["ignore_rules"] = merged_rules
                     stats["completed_exempt_added"] = added
-                    logger.info(f"查漏补缺：完结自动免检新增 {added} 部")
+                    logger.info(f"Emby查漏补缺：完结自动免检新增 {added} 部")
             if self._stop_event.is_set():
                 self._progress = "已停止"
-                logger.info("查漏补缺：扫描被停止，保留上次报告")
+                logger.info("Emby查漏补缺：扫描被停止，保留上次报告")
                 return
             if config["check_collection"]:
                 movie_libs = [lib for lib in libraries
@@ -726,7 +726,7 @@ class MediaGapFinder(_PluginBase):
                 units.extend(self._scan_collections(reader, movie_libs, stats, errors, ignore_rules, deadline))
             if self._stop_event.is_set():
                 self._progress = "已停止"
-                logger.info("查漏补缺：扫描被停止，保留上次报告")
+                logger.info("Emby查漏补缺：扫描被停止，保留上次报告")
                 return
             units.sort(key=lambda u: (u["kind"], u["title"], u.get("season") or 0))
             previous = self.get_data(REPORT_KEY) or {}
@@ -753,20 +753,19 @@ class MediaGapFinder(_PluginBase):
             self.save_data(REPORT_KEY, report)
             state["dismissed"] = []
             self.save_data(STATE_KEY, state)
-            logger.info(f"查漏补缺：扫描完成，剧集缺失 {report['tv_units']} 季、"
+            logger.info(f"Emby查漏补缺：扫描完成，剧集缺失 {report['tv_units']} 季、"
                         f"合集缺片 {report['collection_units']} 部，"
                         f"耗时 {report['duration']} 秒，错误 {len(errors)}")
             if config["notify"] and new_units:
-                lines = [self._unit_label(u) for u in new_units[:20]]
                 self.post_message(
                     mtype=MessageType.Plugin,
-                    title=f"【查漏补缺】新增 {len(new_units)} 项缺失",
-                    text="\n".join(lines))
+                    title=f"🔍【Emby查漏补缺】新增 {len(new_units)} 项缺失",
+                    text=self._notify_new_text(new_units))
             if scheduled and config["auto_subscribe"]:
                 self._auto_subscribe(units)
         except Exception as err:
             self._last_error = str(err)
-            logger.error(f"查漏补缺：扫描失败：{err}", exc_info=True)
+            logger.error(f"Emby查漏补缺：扫描失败：{err}", exc_info=True)
         finally:
             if self._progress != "已停止":
                 self._progress = ""
@@ -1113,18 +1112,18 @@ class MediaGapFinder(_PluginBase):
                 context=cached["context"], episodes=episodes,
                 downloader=self._config["downloader"] or None,
                 save_path=self._config["save_path"] or None,
-                source="查漏补缺", user_specified=True, return_detail=True)
+                source="Emby查漏补缺", user_specified=True, return_detail=True)
         except Exception as err:
-            logger.error(f"查漏补缺：提交失败：{err}", exc_info=True)
+            logger.error(f"Emby查漏补缺：提交失败：{err}", exc_info=True)
             return {"submitted": False, "message": f"提交失败：{err}"}
         if download_hash:
             self._submitted_candidates.add(candidate_id)
-            logger.info(f"查漏补缺：已提交下载 {cached['title']}")
+            logger.info(f"Emby查漏补缺：已提交下载 {cached['title']}")
             return {"submitted": True, "message": "已提交下载，MoviePilot 将自动整理入库",
                     "download_hash": str(download_hash)}
         return {"submitted": False, "message": str(error_msg or "下载器未接受该资源")}
 
-    def _subscribe_unit(self, unit: Dict[str, Any], source: str = "查漏补缺",
+    def _subscribe_unit(self, unit: Dict[str, Any], source: str = "Emby查漏补缺",
                         existing_map: Optional[Dict[str, Dict[int, int]]] = None,
                         record: bool = True) -> Dict[str, Any]:
         """建订阅：起始集=首个缺集；已有订阅跳过不重置；新建记入审计记录。"""
@@ -1152,7 +1151,7 @@ class MediaGapFinder(_PluginBase):
                 media_source=MediaSource.TMDB, media_id=str(unit["tmdb_id"]),
                 exist_ok=True, source=source, **kwargs)
         except Exception as err:
-            logger.error(f"查漏补缺：订阅 {unit['title']} 失败：{err}", exc_info=True)
+            logger.error(f"Emby查漏补缺：订阅 {unit['title']} 失败：{err}", exc_info=True)
             return {"success": False, "status": "failed", "subscribe_id": None,
                     "start_episode": start_episode, "message": f"订阅失败：{err}"}
         success = bool(subscribe_id)
@@ -1186,7 +1185,7 @@ class MediaGapFinder(_PluginBase):
         try:
             existing_map = self._load_subscriptions()
         except Exception as err:
-            logger.error(f"查漏补缺：读取现有订阅失败，{action}中止：{err}")
+            logger.error(f"Emby查漏补缺：读取现有订阅失败，{action}中止：{err}")
             existing_map = None
         items = []
         created = skipped = failed = 0
@@ -1217,19 +1216,19 @@ class MediaGapFinder(_PluginBase):
         state = self._state()
         state["last_action"] = summary
         self.save_data(STATE_KEY, state)
-        logger.info(f"查漏补缺：{action}完成，共 {len(units)} 项，上限 {limit}，"
+        logger.info(f"Emby查漏补缺：{action}完成，共 {len(units)} 项，上限 {limit}，"
                     f"新建 {created}，跳过已有 {skipped}，失败 {failed}，"
                     f"超出上限 {truncated}")
         if self._config["notify"] and (created or failed or truncated):
             self.post_message(
-                mtype=MessageType.Plugin, title=f"【查漏补缺】{action}完成",
-                text=(f"新建 {created} 项，跳过已有 {skipped} 项，失败 {failed} 项"
-                      + (f"，超出单次上限 {truncated} 项留待下次" if truncated else "")))
+                mtype=MessageType.Plugin,
+                title=f"🔔【Emby查漏补缺】{action}完成",
+                text=self._notify_subscribe_text(created, skipped, failed, truncated))
         return summary
 
     def run_subscribe_all(self, keys: Optional[List[str]] = None) -> None:
         if not self._acquire():
-            logger.info("查漏补缺：已有任务进行中，跳过批量订阅")
+            logger.info("Emby查漏补缺：已有任务进行中，跳过批量订阅")
             return
         try:
             self._stop_event.clear()
@@ -1240,7 +1239,7 @@ class MediaGapFinder(_PluginBase):
                      and (not keys or u["key"] in set(keys))]
             self._run_subscribe_batch(
                 units, self._config["batch_subscribe_limit"],
-                "批量订阅", "查漏补缺批量订阅")
+                "批量订阅", "Emby查漏补缺批量订阅")
         finally:
             self._progress = ""
             self._lock.release()
@@ -1250,7 +1249,47 @@ class MediaGapFinder(_PluginBase):
         tv_units = [u for u in units if u["kind"] == "tv"]
         self._run_subscribe_batch(
             tv_units, self._config["auto_subscribe_limit"],
-            "自动订阅", "查漏补缺自动订阅")
+            "自动订阅", "Emby查漏补缺自动订阅")
+
+    @staticmethod
+    def _notify_new_text(new_units: List[Dict[str, Any]]) -> str:
+        """扫描新增缺失通知正文：汇总一行 + 最多 10 行明细，超出折叠。"""
+        tv = [u for u in new_units if u.get("kind") == "tv"]
+        coll = [u for u in new_units if u.get("kind") != "tv"]
+        parts = []
+        if tv:
+            parts.append(f"剧集 {len(tv)} 季")
+        if coll:
+            parts.append(f"合集 {len(coll)} 部")
+        if tv:
+            parts.append(f"共缺 {sum(len(u.get('missing') or []) for u in tv)} 集")
+        lines = ["📊 " + " · ".join(parts)]
+        for unit in new_units[:10]:
+            if unit.get("kind") == "tv":
+                whole = "（整季）" if unit.get("whole_season") else ""
+                lines.append(f"📺 {unit['title']} S{unit.get('season') or 0:02d} "
+                             f"缺 {len(unit.get('missing') or [])} 集{whole}")
+            else:
+                lines.append(f"🎬 {unit.get('collection_name') or '合集'} "
+                             f"缺《{unit['title']}》")
+        if len(new_units) > 10:
+            lines.append(f"…等共 {len(new_units)} 项，详情见插件页")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _notify_subscribe_text(created: int, skipped: int, failed: int,
+                               truncated: int) -> str:
+        """订阅完成通知正文：只显示非零项。"""
+        parts = []
+        if created:
+            parts.append(f"✅ 新建 {created}")
+        if skipped:
+            parts.append(f"⏭️ 跳过已有 {skipped}")
+        if failed:
+            parts.append(f"❌ 失败 {failed}")
+        if truncated:
+            parts.append(f"⚠️ 超限 {truncated} 留待下次")
+        return " · ".join(parts)
 
     @staticmethod
     def _unit_label(unit: Dict[str, Any]) -> str:
