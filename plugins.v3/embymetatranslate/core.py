@@ -1,0 +1,288 @@
+"""Emby元数据翻译核心逻辑（纯函数，无 MP/网络依赖，可单测）。
+
+对齐老 ETK 现行行为：演员/角色/简介/分集简介翻译、标题默认不翻、
+角色名「饰」前缀、删无头像演员（可配）、每条目演员上限、质量分。
+译文写入神医 cachepro override 的 TMDB 原生格式 json（all.json / season-*-episode-*.json）。
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_CJK = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_LETTER = re.compile(r"[A-Za-zÀ-ÿ]")
+
+
+def has_chinese(text: Optional[str]) -> bool:
+    return bool(text and _CJK.search(text))
+
+
+def needs_translation(text: Optional[str]) -> bool:
+    """含外文字母且无中文才需要翻译；纯数字/符号/已中文跳过。"""
+    if not text or not isinstance(text, str):
+        return False
+    t = text.strip()
+    if not t or has_chinese(t):
+        return False
+    return bool(_LETTER.search(t))
+
+
+def clean_character(name: Optional[str]) -> str:
+    """去掉角色名里的括号注释与多余空白（对齐 ETK clean_character_name 思路）。"""
+    if not name:
+        return ""
+    t = re.sub(r"\s*\([^)]*\)\s*$", "", str(name)).strip()
+    return re.sub(r"\s+", " ", t)
+
+
+def role_with_prefix(character: str, add_prefix: bool = True) -> str:
+    c = clean_character(character)
+    if not c:
+        return c
+    if add_prefix and has_chinese(c) and not c.startswith("饰"):
+        return f"饰 {c}"
+    return c
+
+
+def quality_score(cast: List[dict]) -> float:
+    """演员表质量分 0-10：中文名 +5、中文角色 +5（按占比），对齐 ETK 评分思路。"""
+    if not cast:
+        return 0.0
+    name_ok = sum(1 for c in cast if has_chinese(c.get("name")))
+    role_ok = sum(1 for c in cast if has_chinese(clean_character(c.get("character"))))
+    return round(5.0 * name_ok / len(cast) + 5.0 * role_ok / len(cast), 2)
+
+
+class TranslationCache:
+    """原文->译文缓存，存插件数据（dict 持久化由插件层负责）。"""
+
+    def __init__(self, data: Optional[dict] = None):
+        self.data: Dict[str, dict] = dict(data or {})
+
+    def get(self, text: str) -> Optional[str]:
+        row = self.data.get(text)
+        if row and row.get("translated"):
+            row["hit_count"] = int(row.get("hit_count") or 0) + 1
+            return row["translated"]
+        return None
+
+    def put(self, text: str, translated: str, engine: str):
+        if text and translated and translated != text:
+            self.data[text] = {
+                "translated": translated,
+                "engine": engine,
+                "hit_count": 0,
+                "updated_at": int(time.time()),
+            }
+
+    def dump(self) -> dict:
+        return self.data
+
+
+# translator: (texts, kind) -> {原文: 译文}，kind in person/character/overview
+Translator = Callable[[List[str], str], Dict[str, str]]
+
+
+def collect_movie_texts(data: dict, max_actors: int = 30) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {"person": [], "character": [], "overview": []}
+    if needs_translation(data.get("overview")):
+        out["overview"].append(data["overview"])
+    casts = (data.get("casts") or {}).get("cast") or []
+    for c in casts[:max_actors]:
+        if needs_translation(c.get("name")):
+            out["person"].append(c["name"])
+        ch = clean_character(c.get("character"))
+        if needs_translation(ch):
+            out["character"].append(ch)
+    crew = (data.get("casts") or {}).get("crew") or []
+    for c in crew:
+        if c.get("job") == "Director" and needs_translation(c.get("name")):
+            out["person"].append(c["name"])
+    for k in out:
+        out[k] = list(dict.fromkeys(out[k]))
+    return out
+
+
+def apply_movie_translations(
+    data: dict,
+    translations: Dict[str, str],
+    max_actors: int = 30,
+    add_role_prefix: bool = True,
+    remove_no_avatar: bool = False,
+) -> Tuple[dict, int, List[Tuple[str, str]]]:
+    """把译文写回 override dict，返回 (新dict, 改动数, [(原演员名, 译名)] 供 People 回写)。"""
+    changed = 0
+    people: List[Tuple[str, str]] = []
+    ov = data.get("overview")
+    if ov and translations.get(ov) and translations[ov] != ov:
+        data["overview"] = translations[ov]
+        changed += 1
+    casts = (data.get("casts") or {}).get("cast") or []
+    kept = []
+    for idx, c in enumerate(casts):
+        if remove_no_avatar and idx < max_actors and not c.get("profile_path"):
+            changed += 1
+            continue
+        if idx < max_actors:
+            name = c.get("name")
+            if name and translations.get(name) and translations[name] != name:
+                people.append((name, translations[name]))
+                c["name"] = translations[name]
+                changed += 1
+            ch = clean_character(c.get("character"))
+            new_ch = translations.get(ch, ch)
+            final = role_with_prefix(new_ch, add_role_prefix)
+            if final and final != c.get("character"):
+                c["character"] = final
+                changed += 1
+        kept.append(c)
+    if isinstance(data.get("casts"), dict):
+        data["casts"]["cast"] = kept
+        for c in data["casts"].get("crew") or []:
+            if c.get("job") == "Director":
+                name = c.get("name")
+                if name and translations.get(name) and translations[name] != name:
+                    people.append((name, translations[name]))
+                    c["name"] = translations[name]
+                    changed += 1
+    return data, changed, people
+
+
+def collect_episode_texts(data: dict) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {"person": [], "character": [], "overview": []}
+    if needs_translation(data.get("overview")):
+        out["overview"].append(data["overview"])
+    for c in (data.get("guest_stars") or [])[:30]:
+        if needs_translation(c.get("name")):
+            out["person"].append(c["name"])
+        ch = clean_character(c.get("character"))
+        if needs_translation(ch):
+            out["character"].append(ch)
+    for k in out:
+        out[k] = list(dict.fromkeys(out[k]))
+    return out
+
+
+def apply_episode_translations(
+    data: dict, translations: Dict[str, str], add_role_prefix: bool = True
+) -> Tuple[dict, int, List[Tuple[str, str]]]:
+    changed = 0
+    people: List[Tuple[str, str]] = []
+    ov = data.get("overview")
+    if ov and translations.get(ov) and translations[ov] != ov:
+        data["overview"] = translations[ov]
+        changed += 1
+    for c in data.get("guest_stars") or []:
+        name = c.get("name")
+        if name and translations.get(name) and translations[name] != name:
+            people.append((name, translations[name]))
+            c["name"] = translations[name]
+            changed += 1
+        ch = clean_character(c.get("character"))
+        final = role_with_prefix(translations.get(ch, ch), add_role_prefix)
+        if final and final != c.get("character"):
+            c["character"] = final
+            changed += 1
+    return data, changed, people
+
+
+def override_path(cachepro: str, media_type: str, tmdb_id: Any,
+                  season: Optional[int] = None, episode: Optional[int] = None) -> Path:
+    base = Path(cachepro) / "override"
+    if media_type == "movie":
+        return base / "tmdb-movies2" / str(tmdb_id) / "all.json"
+    if season is not None and episode is not None:
+        return base / "tmdb-tv" / str(tmdb_id) / f"season-{season}-episode-{episode}.json"
+    return base / "tmdb-tv" / str(tmdb_id) / "all.json"
+
+
+def write_override(path: Path, data: dict, backup_root: Optional[Path] = None) -> Optional[Path]:
+    """原子写 override；原文件存在时先按相对路径备份，返回备份路径。"""
+    backup = None
+    if path.exists() and backup_root is not None:
+        rel = Path(*path.parts[-3:])
+        backup = backup_root / time.strftime("%Y%m%d-%H%M%S") / rel
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, backup)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+    return backup
+
+
+CACHEPRO_MOUNT_HINT = (
+    "需把神医元数据缓存根目录（神医「构建」设置中「元数据源缓存根目录」所指目录）"
+    "挂载到 MP 容器 /emby-cachepro（加挂载需重建 MP 容器）；"
+    "未挂载时 override 写入不可用，翻译不会落盘。"
+    "插件侧目标路径可在设置中配置，默认 /emby-cachepro。"
+)
+
+
+def cachepro_check(cachepro: str) -> Dict[str, Any]:
+    """运行时自检：cachepro 是否已挂载且 override 可写。
+
+    返回 {mounted, writable, override_exists, message}；未挂载/不可写时
+    message 明确报未挂载并给出挂载方法，不静默失败。不写任何探针文件，
+    只做存在性与权限位检查（os.access）。
+    """
+    import os
+
+    root = Path(cachepro or "/emby-cachepro")
+    override = root / "override"
+    if not root.is_dir() or not override.is_dir():
+        return {
+            "mounted": False, "writable": False, "override_exists": False,
+            "message": f"未挂载：{root}/override 不存在。{CACHEPRO_MOUNT_HINT}",
+        }
+    writable = os.access(override, os.W_OK)
+    if not writable:
+        return {
+            "mounted": True, "writable": False, "override_exists": True,
+            "message": f"已挂载但不可写：{override} 无写权限，override 写入不可用。"
+                       f"{CACHEPRO_MOUNT_HINT}",
+        }
+    return {
+        "mounted": True, "writable": True, "override_exists": True,
+        "message": f"神医元数据缓存根目录已挂载且可写：{override}",
+    }
+
+
+def cap_items(items: List[Any], cap: int) -> Tuple[List[Any], int]:
+    cap = max(1, int(cap or 1))
+    return items[:cap], max(0, len(items) - cap)
+
+
+class RetryState:
+    """有界重试：失败不永久跳过，超过上限进冷却，状态可持久化。"""
+
+    def __init__(self, data: Optional[dict] = None, max_attempts: int = 3,
+                 cooldown_seconds: int = 86400):
+        self.data: Dict[str, dict] = dict(data or {})
+        self.max_attempts = max_attempts
+        self.cooldown = cooldown_seconds
+
+    def should_try(self, key: str, now: Optional[float] = None) -> bool:
+        row = self.data.get(key)
+        if not row:
+            return True
+        if int(row.get("attempts") or 0) < self.max_attempts:
+            return True
+        return (now or time.time()) - float(row.get("last_at") or 0) >= self.cooldown
+
+    def record_failure(self, key: str, error: str = ""):
+        row = self.data.get(key) or {"attempts": 0}
+        row["attempts"] = int(row.get("attempts") or 0) + 1
+        row["last_at"] = time.time()
+        row["error"] = str(error)[:200]
+        self.data[key] = row
+
+    def record_success(self, key: str):
+        self.data.pop(key, None)
+
+    def dump(self) -> dict:
+        return self.data

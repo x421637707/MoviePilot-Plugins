@@ -198,5 +198,17 @@
       "v1.2.9": "卡片缺集标签取消范围压缩全部逐集显示，标签区限高两行区内滚动（细滚动条），卡片等高不被撑爆",
       "v1.2.10": "显示名改「Emby查漏补缺」（插件ID不变）；通知文本优化：带图标、汇总一行、明细最多10行折叠，订阅结果只显示非零项"
     }
+  },
+  "EmbyMetaTranslate": {
+    "author": "x421637707",
+    "description": "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医元数据缓存根目录 override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。注意：需把神医元数据缓存根目录挂载到 MP 容器 /emby-cachepro，未挂载时 override 写入不可用",
+    "history": {
+      "v1.0.0": "首个版本：豆瓣中文优先+AI 兜底（默认 MP 自带 AI，可单独配置）翻译演员/角色/简介/分集简介，写神医元数据缓存 override（写前备份、原子写）+ Emby People 回写；整理完成自动+手动扫描+每日增量带上限；媒体库多选默认不处理任何库；设置页/状态页含神医元数据缓存根目录挂载注意事项与运行时自检（未挂载明确报错）"
+    },
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Emby_A.png",
+    "labels": "Emby,元数据,翻译,神医",
+    "level": 1,
+    "name": "Emby元数据翻译",
+    "version": "1.0.0"
   }
 }
