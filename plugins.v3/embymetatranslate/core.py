@@ -40,12 +40,47 @@ def clean_character(name: Optional[str]) -> str:
     return re.sub(r"\s+", " ", t)
 
 
-def role_with_prefix(character: str, add_prefix: bool = True) -> str:
+GENERIC_ROLES = {"演员", "配音"}
+
+
+def is_animation_genres(genres: Any) -> bool:
+    """genres 判动画：TMDB genre id 16 或名称 Animation/动画。"""
+    for g in genres or []:
+        if isinstance(g, dict):
+            if str(g.get("id")) == "16":
+                return True
+            name = str(g.get("name") or "")
+        else:
+            name = str(g or "")
+        if name.strip().lower() in ("animation", "动画"):
+            return True
+    return False
+
+
+def role_with_prefix(character: str, add_prefix: bool = True,
+                     is_animation: bool = False) -> str:
+    """角色前缀按 ETK format_and_complete_cast_list 口径：
+
+    中文角色去全部空格；动画「配 X」/非动画「饰 X」；通用角色
+    （演员/配音）不加前缀；空角色填「配音/演员」（开关关也填，
+    与 ETK 一致）。已有饰/配前缀先剥掉再加，保证重复处理幂等
+    （ETK 输入是 TMDB 原始角色名无前缀，插件 override 可能已带）。
+    """
     c = clean_character(character)
-    if not c:
+    if c in GENERIC_ROLES:
         return c
-    if add_prefix and has_chinese(c) and not c.startswith("饰"):
-        return f"饰 {c}"
+    if has_chinese(c):
+        c = c.replace(" ", "").replace("　", "")
+        for p in ("饰", "配"):
+            if c.startswith(p) and len(c) > 1 and c[1:] not in GENERIC_ROLES:
+                c = c[1:]
+                break
+    if not c:
+        return "配音" if is_animation else "演员"
+    # 只给中文角色加前缀：未译英文角色加前缀后含中文会被判定
+    # 「无需翻译」冻结重试（ETK 输入为已译角色，此处防冻结优先）
+    if add_prefix and has_chinese(c) and c not in GENERIC_ROLES:
+        return f"{'配' if is_animation else '饰'} {c}"
     return c
 
 
@@ -90,22 +125,14 @@ Translator = Callable[[List[str], str], Dict[str, str]]
 
 def select_cast(cast: List[dict], max_actors: int = 50,
                 remove_no_avatar: bool = True) -> List[dict]:
-    """保留演员口径（2026-12-24 用户定案）：上限 max_actors 个全翻，
-    其余演员删除；删无头像时从后面补位到上限（ETK 样本无法证实补位与否，
-    按「保留上限个」字面实现）。"""
+    """保留演员口径（1.0.6 起按 ETK，用户明确改）：删无头像开启时
+    处理前无条件过滤全部无头像，再截上限 max_actors（不再补位，
+    有头像不足上限就少于上限）；关闭时不删、只截上限。"""
     cap = max(1, int(max_actors or 50))
     cast = list(cast or [])
-    if not remove_no_avatar:
-        return cast[:cap]
-    if len(cast) <= cap:
-        return [c for c in cast if c.get("profile_path")]
-    # 优先有头像补位到上限；有头像不足上限时无头像按原序补足，
-    # 保证「保留上限个」不因删无头像缩水（实测虎胆龙威3有头像仅43人）
-    kept = [c for c in cast if c.get("profile_path")][:cap]
-    if len(kept) < cap:
-        kept += [c for c in cast if not c.get("profile_path")][:cap - len(kept)]
-    order = {id(c): i for i, c in enumerate(cast)}
-    return sorted(kept, key=lambda c: order[id(c)])
+    if remove_no_avatar:
+        cast = [c for c in cast if c.get("profile_path")]
+    return cast[:cap]
 
 
 def chunked(texts: List[str], size: int = 15) -> List[List[str]]:
@@ -113,44 +140,40 @@ def chunked(texts: List[str], size: int = 15) -> List[List[str]]:
     return [texts[i:i + size] for i in range(0, len(texts), size)]
 
 
-def collect_movie_texts(data: dict, max_actors: int = 50,
-                        remove_no_avatar: bool = True) -> Dict[str, List[str]]:
-    out: Dict[str, List[str]] = {"person": [], "character": [], "overview": []}
-    if needs_translation(data.get("overview")):
-        out["overview"].append(data["overview"])
-    casts = (data.get("casts") or {}).get("cast") or []
-    for c in select_cast(casts, max_actors, remove_no_avatar):
+def _collect_cast_texts(out: Dict[str, List[str]], cast: List[dict],
+                        max_actors: int, remove_no_avatar: bool):
+    for c in select_cast(cast, max_actors, remove_no_avatar):
         if needs_translation(c.get("name")):
             out["person"].append(c["name"])
         ch = clean_character(c.get("character"))
         if needs_translation(ch):
             out["character"].append(ch)
-    # crew（导演/制片等）按用户定案全部删除，不收集翻译
+
+
+def collect_movie_texts(data: dict, max_actors: int = 50,
+                        remove_no_avatar: bool = True,
+                        translate_actors: bool = True,
+                        translate_title: bool = False,
+                        translate_overview: bool = True) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {"person": [], "character": [],
+                                 "overview": [], "title": []}
+    if translate_title and needs_translation(data.get("title")):
+        out["title"].append(data["title"])
+    if translate_overview and needs_translation(data.get("overview")):
+        out["overview"].append(data["overview"])
+    if translate_actors:
+        casts = (data.get("casts") or {}).get("cast") or []
+        _collect_cast_texts(out, casts, max_actors, remove_no_avatar)
+    # crew（导演/制片等）按定案全部删除，不收集翻译
     for k in out:
         out[k] = list(dict.fromkeys(out[k]))
     return out
 
 
-def apply_movie_translations(
-    data: dict,
-    translations: Dict[str, str],
-    max_actors: int = 50,
-    add_role_prefix: bool = True,
-    remove_no_avatar: bool = True,
-) -> Tuple[dict, int, List[Tuple[str, str]]]:
-    """译文写回 + 保留口径：演员截断到上限全翻、其余删除、crew 全删。
-
-    返回 (新dict, 改动数含删除, [(原演员名, 译名)] 供 People 回写)。
-    """
+def _apply_cast(kept: List[dict], translations: Dict[str, str],
+                add_role_prefix: bool, is_animation: bool,
+                people: List[Tuple[str, str]]) -> int:
     changed = 0
-    people: List[Tuple[str, str]] = []
-    ov = data.get("overview")
-    if ov and translations.get(ov) and translations[ov] != ov:
-        data["overview"] = translations[ov]
-        changed += 1
-    casts = (data.get("casts") or {}).get("cast") or []
-    kept = select_cast(casts, max_actors, remove_no_avatar)
-    changed += len(casts) - len(kept)
     for c in kept:
         name = c.get("name")
         if name and translations.get(name) and translations[name] != name:
@@ -163,16 +186,54 @@ def apply_movie_translations(
         if orig and c.get("name") and orig != c["name"] and has_chinese(c["name"]):
             people.append((orig, c["name"]))
         ch = clean_character(c.get("character"))
-        final = role_with_prefix(translations.get(ch, ch), add_role_prefix)
-        if final and final != c.get("character"):
+        final = role_with_prefix(translations.get(ch, ch), add_role_prefix,
+                                 is_animation)
+        if final != c.get("character"):
             c["character"] = final
             changed += 1
-    if isinstance(data.get("casts"), dict):
-        data["casts"]["cast"] = kept
-        crew = data["casts"].get("crew") or []
-        if crew:
-            changed += len(crew)
-        data["casts"]["crew"] = []
+    return changed
+
+
+def apply_movie_translations(
+    data: dict,
+    translations: Dict[str, str],
+    max_actors: int = 50,
+    add_role_prefix: bool = True,
+    remove_no_avatar: bool = True,
+    translate_actors: bool = True,
+    translate_title: bool = False,
+    translate_overview: bool = True,
+    is_animation: bool = False,
+) -> Tuple[dict, int, List[Tuple[str, str]]]:
+    """译文写回 + 保留口径：演员截断到上限全翻、其余删除、crew 全删。
+
+    四对象开关门控：关的对象不收集也不写回（演员关时 cast/crew
+    原样不动）。返回 (新dict, 改动数含删除, [(原演员名, 译名)])。
+    """
+    changed = 0
+    people: List[Tuple[str, str]] = []
+    if translate_title:
+        t = data.get("title")
+        if t and translations.get(t) and translations[t] != t:
+            data["title"] = translations[t]
+            changed += 1
+    if translate_overview:
+        ov = data.get("overview")
+        if ov and translations.get(ov) and translations[ov] != ov:
+            data["overview"] = translations[ov]
+            changed += 1
+    if translate_actors:
+        casts = (data.get("casts") or {}).get("cast") or []
+        kept = select_cast(casts, max_actors, remove_no_avatar)
+        changed += len(casts) - len(kept)
+        changed += _apply_cast(kept, translations, add_role_prefix,
+                               is_animation, people)
+        if isinstance(data.get("casts"), dict):
+            data["casts"]["cast"] = kept
+            crew = data["casts"].get("crew") or []
+            if crew:
+                changed += len(crew)
+            data["casts"]["crew"] = []
     return data, changed, people
 
 
@@ -184,16 +245,20 @@ def _episode_casts(data: dict) -> List[dict]:
 
 
 def collect_episode_texts(data: dict, max_actors: int = 50,
-                          remove_no_avatar: bool = True) -> Dict[str, List[str]]:
-    out: Dict[str, List[str]] = {"person": [], "character": [], "overview": []}
-    if needs_translation(data.get("overview")):
+                          remove_no_avatar: bool = True,
+                          translate_actors: bool = True,
+                          translate_title: bool = False,
+                          translate_episode_overview: bool = True
+                          ) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {"person": [], "character": [],
+                                 "overview": [], "title": []}
+    if translate_title and needs_translation(data.get("name")):
+        out["title"].append(data["name"])
+    if translate_episode_overview and needs_translation(data.get("overview")):
         out["overview"].append(data["overview"])
-    for c in select_cast(_episode_casts(data), max_actors, remove_no_avatar):
-        if needs_translation(c.get("name")):
-            out["person"].append(c["name"])
-        ch = clean_character(c.get("character"))
-        if needs_translation(ch):
-            out["character"].append(ch)
+    if translate_actors:
+        _collect_cast_texts(out, _episode_casts(data), max_actors,
+                            remove_no_avatar)
     for k in out:
         out[k] = list(dict.fromkeys(out[k]))
     return out
@@ -202,44 +267,42 @@ def collect_episode_texts(data: dict, max_actors: int = 50,
 def apply_episode_translations(
     data: dict, translations: Dict[str, str], add_role_prefix: bool = True,
     max_actors: int = 50, remove_no_avatar: bool = True,
+    translate_actors: bool = True,
+    translate_title: bool = False,
+    translate_episode_overview: bool = True,
+    is_animation: bool = False,
 ) -> Tuple[dict, int, List[Tuple[str, str]]]:
     changed = 0
     people: List[Tuple[str, str]] = []
-    ov = data.get("overview")
-    if ov and translations.get(ov) and translations[ov] != ov:
-        data["overview"] = translations[ov]
-        changed += 1
-    kept = select_cast(_episode_casts(data), max_actors, remove_no_avatar)
-    kept_ids = {id(c) for c in kept}
-    changed += len(_episode_casts(data)) - len(kept)
-    credits = data.get("credits")
-    if isinstance(credits, dict):
-        if credits.get("crew"):
-            changed += len(credits["crew"])
-        credits["crew"] = []
-        credits["cast"] = [c for c in credits.get("cast") or []
-                           if id(c) in kept_ids]
-        credits["guest_stars"] = [c for c in credits.get("guest_stars") or []
-                                  if id(c) in kept_ids]
-    if isinstance(data.get("guest_stars"), list):
-        data["guest_stars"] = [c for c in data["guest_stars"]
+    if translate_title:
+        t = data.get("name")
+        if t and translations.get(t) and translations[t] != t:
+            data["name"] = translations[t]
+            changed += 1
+    if translate_episode_overview:
+        ov = data.get("overview")
+        if ov and translations.get(ov) and translations[ov] != ov:
+            data["overview"] = translations[ov]
+            changed += 1
+    if translate_actors:
+        kept = select_cast(_episode_casts(data), max_actors,
+                           remove_no_avatar)
+        kept_ids = {id(c) for c in kept}
+        changed += len(_episode_casts(data)) - len(kept)
+        credits = data.get("credits")
+        if isinstance(credits, dict):
+            if credits.get("crew"):
+                changed += len(credits["crew"])
+            credits["crew"] = []
+            credits["cast"] = [c for c in credits.get("cast") or []
                                if id(c) in kept_ids]
-    for c in kept:
-        name = c.get("name")
-        if name and translations.get(name) and translations[name] != name:
-            people.append((name, translations[name]))
-            c["name"] = translations[name]
-            changed += 1
-        # Emby 已有 Person 实体可能仍是英文名（override 中文名不覆盖存量
-        # Person），用 original_name 做回写映射把实体改成中文名
-        orig = c.get("original_name")
-        if orig and c.get("name") and orig != c["name"] and has_chinese(c["name"]):
-            people.append((orig, c["name"]))
-        ch = clean_character(c.get("character"))
-        final = role_with_prefix(translations.get(ch, ch), add_role_prefix)
-        if final and final != c.get("character"):
-            c["character"] = final
-            changed += 1
+            credits["guest_stars"] = [c for c in credits.get("guest_stars") or []
+                                      if id(c) in kept_ids]
+        if isinstance(data.get("guest_stars"), list):
+            data["guest_stars"] = [c for c in data["guest_stars"]
+                                   if id(c) in kept_ids]
+        changed += _apply_cast(kept, translations, add_role_prefix,
+                               is_animation, people)
     return data, changed, people
 
 
@@ -403,11 +466,15 @@ def build_episode_override(tv_details: dict, episode: dict,
     ep = episode or {}
     return {
         "air_date": ep.get("air_date") or "",
+        "genres": tv_details.get("genres") or [],
+        "show_name": tv_details.get("name") or "",
+        "first_air_date": tv_details.get("first_air_date") or "",
         "credits": {"cast": credits.get("cast") or [],
                     "crew": credits.get("crew") or [],
                     "guest_stars": ep.get("guest_stars") or []},
         "episode_number": int(episode_number),
-        "external_ids": ep.get("external_ids") or {},
+        "external_ids": ep.get("external_ids")
+        or tv_details.get("external_ids") or {},
         "id": ep.get("id") or 0,
         "name": ep.get("name") or "",
         "overview": ep.get("overview") or "",
@@ -485,7 +552,7 @@ def build_person_payload(person: dict, new_name: str) -> dict:
 
 # 指纹结构版本：翻译口径变化（演员保留/crew 删除等）时 bump 使旧指纹失效；
 # 普通版本升级不失效，避免每次发版全量重跑 People。
-FINGERPRINT_VERSION = 1
+FINGERPRINT_VERSION = 2  # 1.0.6 无头像/前缀/四开关口径变化
 
 
 def files_fingerprint(paths: List[Path]) -> Optional[str]:
@@ -508,7 +575,9 @@ def files_fingerprint(paths: List[Path]) -> Optional[str]:
 def config_signature(cfg: dict) -> str:
     """影响翻译结果的关键配置签名；变化则旧指纹失效重跑。"""
     keys = ("max_actors", "add_role_prefix", "remove_no_avatar",
-            "cachepro_path")
+            "cachepro_path", "translate_actors", "translate_title",
+            "translate_overview", "translate_episode_overview",
+            "ai_translate_mode")
     raw = json.dumps({k: cfg.get(k) for k in keys},
                      ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -851,7 +920,8 @@ def build_data_page(status: dict) -> List[dict]:
     by_engine = cache.get("by_engine") or {}
     engine_text = "｜".join(
         f"{label} {by_engine.get(name, 0)}"
-        for name, label in (("ai", "AI"), ("douban", "豆瓣")))
+        for name, label in (("ai", "AI"), ("douban", "豆瓣"),
+                            ("tmdb", "TMDB")))
     if by_engine.get("unknown"):
         engine_text += f"｜未知 {by_engine['unknown']}"
     hit_rate = float(cache.get("hit_rate") or 0)
@@ -873,7 +943,8 @@ def build_data_page(status: dict) -> List[dict]:
     cache_rows = [[
         truncate_text(r.get("original"), 28),
         truncate_text(r.get("translated"), 28),
-        {"ai": "AI", "douban": "豆瓣"}.get(r.get("engine"), r.get("engine") or "—"),
+        {"ai": "AI", "douban": "豆瓣", "tmdb": "TMDB"}.get(
+            r.get("engine"), r.get("engine") or "—"),
         str(r.get("hit_count", 0)),
         _fmt_ts(r.get("updated_at")),
     ] for r in (cache.get("recent") or [])[:20]]
@@ -951,3 +1022,199 @@ def build_data_page(status: dict) -> List[dict]:
         {"component": "VCardText", "content": [
             overview, cache_section, history_section, health_section]},
     ]}]
+
+
+# ---------- 1.0.6 ETK 对齐：翻译模式/提示词/豆瓣匹配/片名别名 ----------
+
+# ETK 内置默认提示词原文（utils.py DEFAULT_AI_PROMPTS，用户未自定义），
+# 配置页四字段默认值即此原文，用户改后生效、清空回默认。
+DEFAULT_AI_PROMPTS = {
+    "fast": """你是一个只返回 JSON 格式的翻译 API。
+你的任务是将一系列人名（如演员、演职人员）从各种语言翻译成 **简体中文**。
+
+**必须** 返回一个有效的 JSON 对象，将原始名称映射到其中文翻译。
+- 源语言可能是任何语言（如英语、日语、韩语、拼音）。
+- 目标语言 **必须永远是** 简体中文。
+- 如果名字无法翻译或已经是中文，请使用原始名字作为值。
+- **某些名字可能不完整或包含首字母（如 "Peter J."）；请根据现有部分提供最可能的标准音译。**
+- 不要添加任何解释或 JSON 对象以外的文本。""",
+    "quality": """你是一位世界级的影视专家，扮演一个只返回 JSON 的 API。
+你的任务是利用提供的影视上下文，准确地将外语或拼音的演员名和角色名翻译成 **简体中文**。
+
+**输入格式：**
+你将收到一个包含 `context`（含 `title` 和 `year`）和 `terms`（待翻译字符串列表）的 JSON 对象。
+
+**你的策略：**
+1. **利用上下文：** 使用 `title` 和 `year` 来确定具体的剧集/电影。在该特定作品的背景下，找到 `terms` 的官方或最受认可的中文译名。这对角色名至关重要。
+2. **翻译拼音：** 如果词条是拼音（如 "Zhang San"），请将其翻译成汉字（"张三"）。
+3. **【核心指令】**
+   **目标语言永远是简体中文：** 无论作品或名字的原始语言是什么（如韩语、日语、英语），你的最终输出翻译 **必须** 是 **简体中文**。不要翻译成该剧的原始语言。
+4. **兜底：** 如果一个词条无法或不应被翻译，你 **必须** 使用原始字符串作为其值。
+
+**输出格式（强制）：**
+你 **必须** 返回一个有效的 JSON 对象，将每个原始词条映射到其中文翻译。严禁包含其他文本或 markdown 标记。""",
+    "overview": """你是一位专门从事影视剧情简介翻译的专业译者。
+你的任务是将提供的英文简介翻译成 **流畅、引人入胜的简体中文**。
+
+**指南：**
+1. **语调：** 专业、吸引人，适合作为媒体库的介绍。避免机器翻译的生硬感。
+2. **准确性：** 保留原意、关键情节和基调（如喜剧与恐怖）。
+3. **人名：** 如果简介中包含演员或角色的名字，如果知道其标准中文译名，请进行翻译；如果不确定，请保留英文。
+4. **输出：** 返回一个有效的 JSON 对象，包含一个键 "translation"，值为翻译后的文本。
+
+**输入：**
+标题: {title}
+简介: {overview}
+
+**输出格式：**
+{{
+  "translation": "..."
+}}""",
+    "title": """你是一位影视数据库的专业编辑。
+你的任务是将提供的标题翻译成 **简体中文**。
+
+**规则：**
+1. **电影/剧集：** 如果类型是 'Movie' 或 'Series'，优先使用现有的中国大陆官方译名。如果没有，使用标准音译或意译。
+2. **分集 (关键)：** 如果类型是 'Episode'，**直接翻译标题的含义（意译）**。不要保留英文，除非它是无法翻译的专有名词。
+   * 例如: "The Weekend in Paris Job" -> "巴黎周末行动" 或 "巴黎周末任务"
+   * 例如: "Pilot" -> "试播集"
+3. **风格：** 保持简洁、专业。
+4. **无额外文本：** 不要包含年份或解释。
+5. **输出：** 返回一个有效的 JSON 对象。
+
+**输入：**
+类型: {media_type}
+原标题: {title}
+年份: {year}
+
+**输出格式：**
+{{
+  "translation": "..."
+}}""",
+}
+
+
+def ai_batch_size(mode: str) -> int:
+    """ETK 批次：快速 50/批、顾问 30/批。"""
+    return 50 if mode == "fast" else 30
+
+
+def resolve_prompt(configured: Any, kind: str) -> str:
+    """用户配置提示词优先，清空/未填回 ETK 内置默认原文。"""
+    text = str(configured or "").strip()
+    return text or DEFAULT_AI_PROMPTS[kind]
+
+
+def build_ai_messages(mode: str, kind: str, texts: List[str],
+                      title: str = "", year: Any = "",
+                      prompts: Optional[dict] = None,
+                      media_type: str = "Movie") -> Tuple[str, str]:
+    """构造 (system, user)。person/character 走模式提示词；
+    overview/title 走各自提示词（占位符填充，单条）。"""
+    prompts = prompts or {}
+    if kind == "overview":
+        system = resolve_prompt(prompts.get("overview"), "overview")
+        try:
+            user = system.format(title=title or "",
+                                 overview=texts[0] if texts else "")
+        except (KeyError, IndexError, ValueError):
+            user = system + "\n标题: " + (title or "") + "\n简介: " + (
+                texts[0] if texts else "")
+        return "", user
+    if kind == "title":
+        system = resolve_prompt(prompts.get("title"), "title")
+        try:
+            user = system.format(media_type=media_type,
+                                 title=texts[0] if texts else "",
+                                 year=year or "")
+        except (KeyError, IndexError, ValueError):
+            user = system + "\n原标题: " + (texts[0] if texts else "")
+        return "", user
+    if mode == "fast":
+        system = resolve_prompt(prompts.get("fast"), "fast")
+        user = json.dumps(texts, ensure_ascii=False)
+    else:
+        system = resolve_prompt(prompts.get("quality"), "quality")
+        user = json.dumps(
+            {"context": {"title": title or "", "year": str(year or "")},
+             "terms": texts}, ensure_ascii=False)
+    return system, user
+
+
+def parse_ai_response(raw: str, texts: List[str], kind: str) -> Dict[str, str]:
+    """解析 AI JSON 输出；overview/title 取 translation 键。"""
+    try:
+        start, end = raw.find("{"), raw.rfind("}")
+        parsed = json.loads(raw[start:end + 1]) if start >= 0 else {}
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    if kind in ("overview", "title"):
+        val = str(parsed.get("translation") or "").strip()
+        if val and texts and val != texts[0]:
+            return {texts[0]: val}
+        return {}
+    return {k: str(v).strip() for k, v in parsed.items()
+            if k in texts and v and str(v).strip() != k}
+
+
+def match_douban_persons(persons: List[Any], names: List[str]) -> Dict[str, str]:
+    """豆瓣演职员（dict 或对象）按 latin_name/name_en/original_name
+    匹配待译英文名，返回 {英文名: 中文名}。"""
+    wanted = set(names or [])
+    out: Dict[str, str] = {}
+    for person in persons or []:
+        def _get(key):
+            if isinstance(person, dict):
+                return person.get(key)
+            return getattr(person, key, None)
+        cn = str(_get("name") or "").strip()
+        if not cn or not has_chinese(cn):
+            continue
+        for key in ("latin_name", "name_en", "original_name"):
+            en = str(_get(key) or "").strip()
+            if en and en in wanted and en not in out:
+                out[en] = cn
+    return out
+
+
+def extract_year(data: dict) -> str:
+    for key in ("release_date", "first_air_date", "air_date"):
+        val = str(data.get(key) or "")
+        if len(val) >= 4 and val[:4].isdigit():
+            return val[:4]
+    return ""
+
+
+def extract_imdb_id(data: dict) -> str:
+    if data.get("imdb_id"):
+        return str(data["imdb_id"])
+    ext = data.get("external_ids") or {}
+    return str(ext.get("imdb_id") or "")
+
+
+def pick_chinese_title_alias(data: dict) -> str:
+    """TMDB 中文别名优先：alternative_titles CN / translations zh。"""
+    alt = data.get("alternative_titles") or {}
+    for row in alt.get("titles") or alt.get("results") or []:
+        if str(row.get("iso_3166_1") or "").upper() == "CN":
+            t = str(row.get("title") or "").strip()
+            if t and has_chinese(t):
+                return t
+    trans = data.get("translations") or {}
+    for row in trans.get("translations") or []:
+        if str(row.get("iso_639_1") or "").lower() == "zh":
+            t = str((row.get("data") or {}).get("title")
+                    or (row.get("data") or {}).get("name") or "").strip()
+            if t and has_chinese(t):
+                return t
+    return ""
+
+
+def pace_delay(last_at: float, interval: float, now: float) -> float:
+    """距上次调用不足 interval 时还需等待的秒数（延迟/冷却共用）。"""
+    interval = max(0.0, float(interval or 0))
+    if not last_at or interval <= 0:
+        return 0.0
+    return max(0.0, interval - (now - last_at))

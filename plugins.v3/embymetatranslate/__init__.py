@@ -23,7 +23,10 @@ from app.schemas import NotificationType
 from app.schemas.types import EventType
 
 from .core import (
-    CACHEPRO_MOUNT_HINT, EventMerger, HistoryStore, MemoCache,
+    CACHEPRO_MOUNT_HINT, DEFAULT_AI_PROMPTS, EventMerger, HistoryStore,
+    MemoCache, ai_batch_size, build_ai_messages, extract_imdb_id,
+    extract_year, is_animation_genres, match_douban_persons, pace_delay,
+    parse_ai_response, pick_chinese_title_alias,
     ProcessedStore, RetryState, StatsStore, TranslationCache,
     apply_episode_translations, build_data_page, build_episode_override,
     build_movie_override, cache_stats, cachepro_check,
@@ -59,19 +62,35 @@ _DEFAULTS = {
     "daily_cron": "30 3 * * *",
     "delay_seconds": 120,
     "refresh_after": True,   # 写 override 后触发 Emby 全量元数据刷新消费译文
+    # 1.0.6 ETK 对齐
+    "item_delay_seconds": 0.5,      # 批量处理项目间延迟（ETK 0.5）
+    "ai_batch_delay_seconds": 1.5,  # AI 批次间隔（ETK 1.5）
+    "douban_cooldown_seconds": 1,   # 豆瓣冷却（ETK 可配默认 1）
+    "ai_translate_mode": "quality",  # fast 快速 / quality 顾问（ETK 现行）
+    "prompt_fast": DEFAULT_AI_PROMPTS["fast"],
+    "prompt_quality": DEFAULT_AI_PROMPTS["quality"],
+    "prompt_overview": DEFAULT_AI_PROMPTS["overview"],
+    "prompt_title": DEFAULT_AI_PROMPTS["title"],
+    "translate_actors": True,
+    "translate_title": False,
+    "translate_overview": True,
+    "translate_episode_overview": True,
 }
 
 
 class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
-    plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医 cachepro override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。"
+    plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；快速/顾问翻译模式与提示词对齐老 ETK，增量触发、带上限。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.5"
+    plugin_version = "1.0.6"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
     plugin_order = 30
     auth_level = 1
+
+    _douban_lock = threading.Lock()  # 类级锁，所有路径串行（对齐 ETK）
+    _douban_last = 0.0
 
     def __init__(self):
         super().__init__()
@@ -79,7 +98,7 @@ class EmbyMetaTranslate(_PluginBase):
         self._lock = threading.Lock()
         self._merger = EventMerger(window_seconds=600)
         self._merger_lock = threading.Lock()
-        self._douban_last = 0.0
+        self._ai_last = 0.0
         self._status: Dict[str, Any] = {}
 
     # ---------- 配置 ----------
@@ -272,52 +291,93 @@ class EmbyMetaTranslate(_PluginBase):
         return done, found - done + errors
 
     # ---------- 翻译 ----------
-    def _douban_casts(self, title: str) -> List[dict]:
-        """豆瓣按片名搜条目演职员（best-effort，冷却 1 秒，失败返回空）。"""
-        wait = 1.0 - (time.time() - self._douban_last)
-        if wait > 0:
-            time.sleep(wait)
-        self._douban_last = time.time()
-        headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://movie.douban.com/"}
-        cookie = (self._cfg.get("douban_cookie") or "").strip()
-        if cookie:
-            headers["Cookie"] = cookie
-        try:
-            url = f"https://movie.douban.com/j/subject_suggest?q={quote(title)}"
-            with RequestUtils(headers=headers).get_res(url) as res:
-                data = res.json() if res and res.status_code == 200 else []
-            persons: List[dict] = []
-            for item in data or []:
-                persons += (item.get("casts") or []) + (item.get("directors") or [])
-            return persons
-        except Exception as err:
-            logger.warn(f"[Emby元数据翻译] 豆瓣查询失败，走 AI 兜底：{err}")
-            return []
+    def _prompts(self) -> dict:
+        return {"fast": self._cfg.get("prompt_fast"),
+                "quality": self._cfg.get("prompt_quality"),
+                "overview": self._cfg.get("prompt_overview"),
+                "title": self._cfg.get("prompt_title")}
+
+    def _douban_casts(self, title: str, media_type: str = "movie",
+                      year: str = "", imdb_id: str = "") -> List[Any]:
+        """豆瓣演职员：复用 MP 内置豆瓣模块（chain.match_doubaninfo
+        按 IMDb/片名+年份匹配条目 → apiv2 celebrities 取演职员，
+        含 latin_name）。1.0.5 的网页 suggest 接口不带演职员恒空，
+        已弃用。冷却可配+类级锁串行；失败记日志可见、不静默。"""
+        cooldown = float(self._cfg.get("douban_cooldown_seconds") or 0)
+        with EmbyMetaTranslate._douban_lock:
+            wait = pace_delay(EmbyMetaTranslate._douban_last, cooldown,
+                              time.time())
+            if wait > 0:
+                time.sleep(wait)
+            EmbyMetaTranslate._douban_last = time.time()
+            try:
+                from app.schemas.types import MediaType
+                mtype = MediaType.MOVIE if media_type == "movie" \
+                    else MediaType.TV
+                info = self.chain.match_doubaninfo(
+                    name=title, imdbid=imdb_id or None, mtype=mtype,
+                    year=year or None)
+                douban_id = str((info or {}).get("id") or "")
+                if not douban_id:
+                    logger.warn(f"[Emby元数据翻译] 豆瓣未匹配到条目："
+                                f"{title} ({year}) imdb={imdb_id or '-'}，走 AI")
+                    return []
+                # PluginChain 无 movie_credits、douban_info 投影后
+                # actors 不带 latin_name（真机实测匹配 0）；直接用 MP
+                # 内置豆瓣模块 apiv2 celebrities 原始响应（含 latin_name，
+                # frodo 签名在 MP 模块内）
+                from app.modules.douban.apiv2 import DoubanApi
+                api = DoubanApi()
+                detail = (api.movie_celebrities(subject_id=douban_id)
+                          if media_type == "movie"
+                          else api.tv_celebrities(subject_id=douban_id)) or {}
+                persons = list(detail.get("actors") or []) + list(
+                    detail.get("directors") or [])
+                logger.info(f"[Emby元数据翻译] 豆瓣命中条目 {title} "
+                            f"douban_id={douban_id}，演职员 {len(persons)} 人")
+                return persons
+            except Exception as err:
+                logger.warn(f"[Emby元数据翻译] 豆瓣查询失败，走 AI 兜底：{err}")
+                return []
 
     def _douban_person(self, title: str, names: List[str],
-                       ctx: Optional[dict] = None) -> Dict[str, str]:
-        """豆瓣中文优先：演职员中文名与英文名匹配；同剧一次处理只查 1 次。"""
+                       ctx: Optional[dict] = None,
+                       media_type: str = "movie", year: str = "",
+                       imdb_id: str = "") -> Dict[str, str]:
+        """豆瓣中文优先：latin_name 匹配英文名；同剧一次处理只查 1 次。"""
         if not self._cfg.get("douban_enabled") or not title or not names:
             return {}
+        key = (media_type, imdb_id or title, year)
         if ctx is not None:
-            persons = ctx["douban"].get(title, lambda: self._douban_casts(title))
+            persons = ctx["douban"].get(
+                key, lambda: self._douban_casts(title, media_type, year,
+                                                 imdb_id))
         else:
-            persons = self._douban_casts(title)
-        out: Dict[str, str] = {}
-        for person in persons:
-            cn = (person.get("name") or "").strip()
-            en = (person.get("name_en") or "").strip()
-            if cn and en and en in names:
-                out[en] = cn
+            persons = self._douban_casts(title, media_type, year, imdb_id)
+        out = match_douban_persons(persons, names)
+        logger.info(f"[Emby元数据翻译] 豆瓣人名匹配 {title}："
+                    f"待译 {len(names)}，命中 {len(out)}")
         return out
 
-    def _ai_translate(self, texts: List[str], kind: str) -> Dict[str, str]:
+    def _ai_pace(self):
+        """AI 批次间隔（默认 1.5 秒对齐 ETK），首批不等待。"""
+        interval = float(self._cfg.get("ai_batch_delay_seconds") or 0)
+        wait = pace_delay(self._ai_last, interval, time.time())
+        if wait > 0:
+            time.sleep(wait)
+        self._ai_last = time.time()
+
+    def _ai_translate(self, texts: List[str], kind: str,
+                      title: str = "", year: str = "",
+                      media_type: str = "movie") -> Dict[str, str]:
         if not texts:
             return {}
-        prompt = (
-            "把下面影视元数据逐条翻译成简体中文，只输出 JSON 对象，键为原文、值为译文，"
-            "不要解释。人名用通行中文译名，角色名只译角色本身不要加“饰”，简介保持原意简洁。\n"
-            + json.dumps(texts, ensure_ascii=False))
+        mode = self._cfg.get("ai_translate_mode") or "quality"
+        system, user = build_ai_messages(
+            mode, kind, texts, title=title, year=year,
+            prompts=self._prompts(),
+            media_type="Movie" if media_type == "movie" else "Series")
+        self._ai_pace()
         raw = ""
         if self._cfg.get("ai_mode") == "custom":
             endpoint = (self._cfg.get("ai_endpoint") or "").strip().rstrip("/")
@@ -329,25 +389,26 @@ class EmbyMetaTranslate(_PluginBase):
             headers = {"Content-Type": "application/json"}
             if key:
                 headers["Authorization"] = f"Bearer {key}"
+            messages = ([{"role": "system", "content": system}]
+                        if system else []) + [{"role": "user", "content": user}]
             with RequestUtils(headers=headers).post_res(
                     f"{endpoint}/chat/completions",
-                    json={"model": model, "temperature": 0.2,
-                          "messages": [{"role": "user", "content": prompt}]}) as res:
+                    json={"model": model, "temperature": 0,
+                          "messages": messages}) as res:
                 if not res or res.status_code != 200:
                     logger.warn(f"[Emby元数据翻译] AI 请求失败 status={getattr(res, 'status_code', None)}")
                     return {}
                 raw = ((res.json().get("choices") or [{}])[0]
                        .get("message", {}).get("content") or "")
         else:
-            raw = self._mp_llm(prompt)
-        try:
-            start, end = raw.find("{"), raw.rfind("}")
-            parsed = json.loads(raw[start:end + 1]) if start >= 0 else {}
-            return {k: str(v).strip() for k, v in parsed.items()
-                    if k in texts and v and str(v).strip() != k}
-        except Exception as err:
-            logger.warn(f"[Emby元数据翻译] AI 结果解析失败：{err}")
-            return {}
+            # MP LLMHelper 现行入口只收单条 prompt，未证实支持 system
+            # 角色，system+user 拼单条发送（单独配置路径用真 system）
+            raw = self._mp_llm((system + "\n\n" + user) if system else user)
+        out = parse_ai_response(raw, texts, kind)
+        if not out and raw:
+            logger.warn(f"[Emby元数据翻译] AI 结果解析为空 kind={kind} "
+                        f"条数={len(texts)}")
+        return out
 
     def _mp_llm(self, prompt: str) -> str:
         """MP 自带 AI：走 app.agent.llm.helper.LLMHelper（读 MP 的 LLM_* 配置）。"""
@@ -358,7 +419,7 @@ class EmbyMetaTranslate(_PluginBase):
             return ""
 
         async def _run() -> str:
-            llm = await LLMHelper.get_llm(temperature=0.2)
+            llm = await LLMHelper.get_llm(temperature=0)
             try:
                 resp = await llm.ainvoke(prompt)
                 return getattr(resp, "content", "") or str(resp)
@@ -378,8 +439,12 @@ class EmbyMetaTranslate(_PluginBase):
 
     def _translate(self, grouped: Dict[str, List[str]], title: str,
                    cache: TranslationCache,
-                   ctx: Optional[dict] = None) -> Dict[str, str]:
+                   ctx: Optional[dict] = None,
+                   media_type: str = "movie", year: str = "",
+                   imdb_id: str = "", title_alias: str = ""
+                   ) -> Dict[str, str]:
         out: Dict[str, str] = {}
+        mode = self._cfg.get("ai_translate_mode") or "quality"
         for kind, texts in grouped.items():
             pending = []
             for t in texts:
@@ -388,24 +453,41 @@ class EmbyMetaTranslate(_PluginBase):
                     out[t] = hit
                 else:
                     pending.append(t)
+            if kind == "title" and pending and title_alias:
+                # TMDB 中文别名优先于 AI
+                for t in list(pending):
+                    out[t] = title_alias
+                    cache.put(t, title_alias, "tmdb")
+                pending = []
             if kind == "person" and pending:
-                douban = self._douban_person(title, pending, ctx)
+                douban = self._douban_person(title, pending, ctx,
+                                             media_type, year, imdb_id)
                 for k, v in douban.items():
                     out[k] = v
                     cache.put(k, v, "douban")
                 pending = [t for t in pending if t not in out]
             if pending:
-                # 分批翻译：单批 50 人姓名+角色一次喂 AI 会返回不全
-                # （实测只回前 30），15 条/批，漏译再以 5 条/批重试一轮
-                for size in (15, 5):
-                    missing = [t for t in pending if t not in out]
-                    if not missing:
-                        break
-                    for batch in chunked(missing, size):
-                        ai = self._ai_translate(batch, kind)
+                if kind in ("overview", "title"):
+                    # 简介/片名提示词单条占位，逐条调用
+                    for t in pending:
+                        ai = self._ai_translate([t], kind, title, year,
+                                                media_type)
                         for k, v in ai.items():
                             out[k] = v
                             cache.put(k, v, "ai")
+                else:
+                    # 模式批次（快速50/顾问30），漏译 5 条/批重试一轮；
+                    # 批间间隔由 _ai_pace 按配置执行
+                    for size in (ai_batch_size(mode), 5):
+                        missing = [t for t in pending if t not in out]
+                        if not missing:
+                            break
+                        for batch in chunked(missing, size):
+                            ai = self._ai_translate(batch, kind, title,
+                                                    year, media_type)
+                            for k, v in ai.items():
+                                out[k] = v
+                                cache.put(k, v, "ai")
                 missing = [t for t in pending if t not in out]
                 if missing:
                     logger.warn(f"[Emby元数据翻译] {kind} 仍有 {len(missing)} 条"
@@ -622,25 +704,74 @@ class EmbyMetaTranslate(_PluginBase):
                     e_num = int(name.split("-")[3].split(".")[0])
                     targets.append((path, self._tmdb_episode_override(
                         tmdb_id, s_num, e_num, ctx)))
+            switches = {
+                "translate_actors": bool(self._cfg.get("translate_actors", True)),
+                "translate_title": bool(self._cfg.get("translate_title", False)),
+                "translate_overview": bool(self._cfg.get("translate_overview", True)),
+                "translate_episode_overview": bool(
+                    self._cfg.get("translate_episode_overview", True)),
+            }
+            tv_meta: dict = {}
+            need_tv_meta = media_type == "tv" and any(
+                fresh is None for _, fresh in targets)
+            if need_tv_meta:
+                # 存量分集 override 可能缺 genres/年份/剧名，一次处理
+                # 内取 1 次 tv.details 补齐（ctx 去重），失败不阻断
+                try:
+                    from app.modules.themoviedb.tmdbapi import TmdbApi
+                    tv_meta = ctx["tmdb_tv"].get(
+                        int(tmdb_id),
+                        lambda: TmdbApi().tv.details(int(tmdb_id))) or {}
+                except Exception as err:
+                    logger.warn(f"[Emby元数据翻译] 取剧集 meta 失败，"
+                                f"动画判定按非动画：{err}")
             for path, fresh in targets:
                 is_new = fresh is not None
                 data = fresh if is_new else json.loads(
                     path.read_text(encoding="utf-8"))
-                item_title = title or data.get("title") or data.get("name") or ""
+                meta_src = {**tv_meta, **data} if media_type == "tv" else data
+                item_title = (title or data.get("title")
+                              or data.get("show_name")
+                              or tv_meta.get("name")
+                              or data.get("name") or "")
+                year = extract_year(meta_src)
+                imdb_id = extract_imdb_id(meta_src)
+                animation = is_animation_genres(
+                    data.get("genres") or tv_meta.get("genres"))
+                alias = pick_chinese_title_alias(meta_src) \
+                    if switches["translate_title"] else ""
                 if media_type == "movie":
                     grouped = collect_movie_texts(
-                        data, max_actors, remove_no_avatar)
-                    tr = self._translate(grouped, item_title, cache, ctx)
+                        data, max_actors, remove_no_avatar,
+                        translate_actors=switches["translate_actors"],
+                        translate_title=switches["translate_title"],
+                        translate_overview=switches["translate_overview"])
+                    tr = self._translate(grouped, item_title, cache, ctx,
+                                         media_type, year, imdb_id, alias)
                     data, changed, people = apply_movie_translations(
                         data, tr, max_actors,
-                        bool(self._cfg["add_role_prefix"]), remove_no_avatar)
+                        bool(self._cfg["add_role_prefix"]), remove_no_avatar,
+                        translate_actors=switches["translate_actors"],
+                        translate_title=switches["translate_title"],
+                        translate_overview=switches["translate_overview"],
+                        is_animation=animation)
                 else:
                     grouped = collect_episode_texts(
-                        data, max_actors, remove_no_avatar)
-                    tr = self._translate(grouped, item_title, cache, ctx)
+                        data, max_actors, remove_no_avatar,
+                        translate_actors=switches["translate_actors"],
+                        translate_title=switches["translate_title"],
+                        translate_episode_overview=switches[
+                            "translate_episode_overview"])
+                    tr = self._translate(grouped, item_title, cache, ctx,
+                                         media_type, year, imdb_id, alias)
                     data, changed, people = apply_episode_translations(
                         data, tr, bool(self._cfg["add_role_prefix"]),
-                        max_actors, remove_no_avatar)
+                        max_actors, remove_no_avatar,
+                        translate_actors=switches["translate_actors"],
+                        translate_title=switches["translate_title"],
+                        translate_episode_overview=switches[
+                            "translate_episode_overview"],
+                        is_animation=animation)
                 if is_new:
                     # 自建文件只有译文基本齐了才落盘，避免英文 override
                     # 冻结神医后续联网刮削的中文结果
@@ -730,7 +861,12 @@ class EmbyMetaTranslate(_PluginBase):
                         "movie" if item.get("Type") == "Movie" else "tv",
                         tmdb, item.get("Name") or ""))
         picked, dropped = cap_items(candidates, cap)
-        results = [self.process_item(t, i, title) for t, i, title in picked]
+        item_delay = float(self._cfg.get("item_delay_seconds") or 0)
+        results = []
+        for idx, (t, i, title) in enumerate(picked):
+            if idx and item_delay > 0:
+                time.sleep(item_delay)  # 项目间延迟（对齐 ETK 0.5 秒）
+            results.append(self.process_item(t, i, title))
         summary = {"ok": True, "candidates": len(candidates), "processed": len(picked),
                    "skipped": sum(1 for r in results if r.get("skipped")),
                    "dropped_by_cap": dropped,
@@ -845,6 +981,12 @@ class EmbyMetaTranslate(_PluginBase):
                 "override_exists": check["override_exists"],
                 "libraries": self._cfg.get("libraries") or [],
                 "max_actors": int(self._cfg.get("max_actors") or 50),
+                "ai_translate_mode": self._cfg.get("ai_translate_mode"),
+                "translate_switches": {
+                    k: bool(self._cfg.get(k)) for k in (
+                        "translate_actors", "translate_title",
+                        "translate_overview",
+                        "translate_episode_overview")},
                 "processed_count": len(self._processed().data),
                 "stats": self._stats().dump(),
                 "cache": cache_stats(self._cache().data),
@@ -886,6 +1028,16 @@ class EmbyMetaTranslate(_PluginBase):
                 props["type"] = "password"
             return {"component": "VTextField", "props": props}
 
+        def textarea(model, label, hint=""):
+            return {"component": "VTextarea", "props": {
+                "model": model, "label": label, "rows": 4, "auto-grow": True,
+                "hint": hint, "persistent-hint": bool(hint)}}
+
+        def section(title):
+            return {"component": "div",
+                    "props": {"class": "text-subtitle-1 font-weight-bold mt-2"},
+                    "text": title}
+
         def number(model, label, hint=""):
             return {"component": "VTextField",
                     "props": {"model": model, "label": label, "type": "number",
@@ -925,14 +1077,40 @@ class EmbyMetaTranslate(_PluginBase):
                 col(12, 4, text("ai_model", "AI 模型（单独配置时）")),
                 col(12, 6, text("ai_key", "AI Key（单独配置时自填）", password=True)),
                 col(12, 6, text("douban_cookie", "豆瓣 Cookie（可选自填）",
-                                "留空也可查询，填了更稳；插件不提取任何现有 cookie",
+                                "豆瓣取数走 MP 内置豆瓣模块，此项保留备用；插件不提取任何现有 cookie",
                                 password=True)),
+                col(12, 12, section("翻译对象")),
+                col(6, 3, switch("translate_actors", "翻译演员与角色")),
+                col(6, 3, switch("translate_title", "翻译片名")),
+                col(6, 3, switch("translate_overview", "翻译简介")),
+                col(6, 3, switch("translate_episode_overview", "翻译分集简介")),
+                col(12, 12, section("演职员口径（对齐老 ETK）")),
                 col(12, 4, switch("douban_enabled", "豆瓣中文优先")),
-                col(12, 4, switch("add_role_prefix", "角色名加「饰」前缀")),
+                col(12, 4, switch("add_role_prefix", "角色前缀（动画配/非动画饰）")),
                 col(12, 4, switch("remove_no_avatar", "删除无头像演员")),
                 col(12, 4, switch("refresh_after", "写后刷新 Emby 元数据")),
+                col(12, 12, section("翻译模式与提示词（默认抄老 ETK，清空回默认）")),
+                col(12, 4, {"component": "VSelect", "props": {
+                    "model": "ai_translate_mode", "label": "翻译模式",
+                    "items": [{"title": "顾问模式（带片名年份，30条/批）",
+                               "value": "quality"},
+                              {"title": "快速模式（无上下文，50条/批）",
+                               "value": "fast"}]}}),
+                col(12, 6, textarea("prompt_quality", "顾问模式提示词")),
+                col(12, 6, textarea("prompt_fast", "快速模式提示词")),
+                col(12, 6, textarea("prompt_overview", "简介提示词",
+                                    "占位符 {title} {overview}")),
+                col(12, 6, textarea("prompt_title", "片名提示词",
+                                    "占位符 {media_type} {title} {year}")),
+                col(12, 12, section("延迟与冷却（秒）")),
+                col(6, 3, number("item_delay_seconds", "项目间延迟",
+                                 "批量扫描每条目间隔，默认 0.5")),
+                col(6, 3, number("ai_batch_delay_seconds", "AI 批次间隔",
+                                 "默认 1.5")),
+                col(6, 3, number("douban_cooldown_seconds", "豆瓣冷却",
+                                 "默认 1")),
                 col(6, 3, number("max_actors", "每条目演员上限",
-                                 "保留上限个演员全翻，其余演员与导演/制片等 crew 删除；默认 50")),
+                                 "先删无头像（开启时）再截上限全翻，其余演员与 crew 删除；默认 50")),
                 col(6, 3, number("manual_cap", "手动扫描上限")),
                 col(6, 3, number("daily_cap", "每日增量上限")),
                 col(6, 3, number("daily_days", "增量回溯天数")),
