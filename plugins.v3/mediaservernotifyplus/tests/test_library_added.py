@@ -841,11 +841,58 @@ class WashReconcileTest(unittest.TestCase):
                       modified="2026-12-22T02:00:00.000Z", source_id="src-2"))
         kind, changes = core.wash_classify(old, washed)
         self.assertEqual(kind, "candidate")
-        self.assertEqual(changes, ["path", "size", "media_source"])
+        self.assertEqual(changes, ["file", "size"])
         refreshed = core.wash_snapshot_entry(
             wash_item(modified="2026-12-22T03:00:00.000Z"))
         self.assertEqual(core.wash_classify(old, refreshed), ("noise", []))
         self.assertEqual(core.wash_classify(old, dict(old)), ("unchanged", []))
+
+    def test_classify_zero_size_not_candidate(self):
+        # 3.1.17 收紧：大小任一侧为 0 不算候选（130 轮 29 条误报形态）。
+        zero = core.wash_snapshot_entry(wash_item(size=0))
+        real = core.wash_snapshot_entry(wash_item(size=1000))
+        later = "2026-12-22T02:00:00.000Z"
+        self.assertEqual(core.wash_classify(
+            zero, core.wash_snapshot_entry(
+                wash_item(size=1000, modified=later))), ("noise", []))
+        self.assertEqual(core.wash_classify(
+            real, core.wash_snapshot_entry(
+                wash_item(size=0, modified=later))), ("noise", []))
+        self.assertEqual(core.wash_classify(zero, dict(zero)),
+                         ("unchanged", []))
+        # 双侧非零大小不同仍是候选；相同不报。
+        self.assertEqual(core.wash_classify(
+            real, core.wash_snapshot_entry(wash_item(size=2000))),
+            ("candidate", ["size"]))
+        self.assertEqual(core.wash_classify(real, dict(real)),
+                         ("unchanged", []))
+        # 文件名变更单独触发（大小一侧为 0 也算）。
+        self.assertEqual(core.wash_classify(
+            zero, core.wash_snapshot_entry(
+                wash_item(path="/media/剧/S01E01.2160p.mkv", size=0))),
+            ("candidate", ["file"]))
+        # 仅目录移动/媒体源变化不再触发。
+        self.assertEqual(core.wash_classify(
+            real, core.wash_snapshot_entry(
+                wash_item(path="/media/新目录/S01E01.mkv",
+                          modified=later, source_id="src-9"))),
+            ("noise", []))
+
+    def test_zero_size_round_silent_and_noise_detail_logged(self):
+        plugin = self.make_plugin([
+            [wash_item(size=0), wash_item("ep-2")],
+            [wash_item(size=1000, modified="2026-12-22T05:00:00.000Z")],
+        ])
+        plugin.run_round()
+        plugin.run_round()
+        self.assertEqual(plugin.sent, [])
+        summary = [line for line in plugin.infos if "汇总" in line]
+        self.assertIn("candidate=0 noise=1", summary[0])
+        noise = [line for line in plugin.infos if "noise server=" in line]
+        self.assertEqual(len(noise), 1)
+        self.assertIn("size=0->1000", noise[0])
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        self.assertEqual(state["items"]["ep-1"]["s"], 1000)  # 快照已更新
 
     def test_baseline_first_run_no_candidates_no_notify(self):
         plugin = self.make_plugin([[wash_item(), wash_item("ep-2")]])

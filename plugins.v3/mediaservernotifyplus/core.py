@@ -374,19 +374,21 @@ def wash_snapshot_entry(item: Mapping[str, Any]) -> Dict[str, Any]:
 def wash_classify(old: Optional[Mapping[str, Any]],
                   new: Mapping[str, Any]) -> Tuple[str, List[str]]:
     """分类单个条目：new 新增 / candidate 洗版候选 / noise 刷新噪音 /
-    unchanged 未变化。候选判定只看 path/size/media source 变化，
-    仅 DateModified 变化是刮削刷新类噪音。"""
+    unchanged 未变化。候选只认文件名变更或双侧非零大小变化；大小
+    任一侧为 0 视为未知不算候选，其余仅 DateModified 变化是噪音。"""
     if old is None:
         return "new", []
+    # 收紧口径（3.1.17）：130 轮样本 29 条候选全为大小 0↔真实值跳变
+    # （Emby 媒体信息探测/刮削时大小字段清零又恢复），文件名从未变。
+    # 大小任一侧为 0 只静默更新快照；路径目录移动/media source
+    # 变化不再单独触发候选。
     changes = []
-    if old.get("p") != new.get("p"):
-        changes.append("path")
-    if int(old.get("s") or 0) != int(new.get("s") or 0):
+    old_name, new_name = str(old.get("f") or ""), str(new.get("f") or "")
+    if old_name and new_name and old_name != new_name:
+        changes.append("file")
+    old_size, new_size = int(old.get("s") or 0), int(new.get("s") or 0)
+    if old_size > 0 and new_size > 0 and old_size != new_size:
         changes.append("size")
-    if old.get("m") != new.get("m"):
-        changes.append("media_source")
-    if int(old.get("n") or 0) != int(new.get("n") or 0):
-        changes.append("source_count")
     if changes:
         return "candidate", changes
     if str(old.get("d") or "") != str(new.get("d") or ""):
@@ -1787,6 +1789,7 @@ class MediaServerNotifyCore:
             return None
         counts = {"candidate": 0, "noise": 0, "new": 0, "unchanged": 0}
         candidate_lines: List[str] = []
+        noise_lines: List[str] = []
         max_modified = watermark
         for item in items:
             item_id = str(item.get("Id") or "")
@@ -1802,6 +1805,12 @@ class MediaServerNotifyCore:
                     f"label={entry['label']} changes={','.join(changes)} "
                     f"size={int(old.get('s') or 0)}->{entry['s']} "
                     f"file={old.get('f') or ''}->{entry['f']}")
+            if kind == "noise" and len(noise_lines) < WASH_CANDIDATE_LOG_LIMIT:
+                noise_lines.append(
+                    f"{WASH_LOG_PREFIX} noise server={server_name} "
+                    f"label={entry['label']} "
+                    f"size={int(old.get('s') or 0)}->{entry['s']} "
+                    f"file={old.get('f') or ''}->{entry['f']}")
             snapshot[item_id] = entry
             max_modified = max(max_modified, entry["d"])
         # 增量模式不判删除：快照中未再出现的条目保留，靠现有删除事件；
@@ -1811,6 +1820,12 @@ class MediaServerNotifyCore:
             if items else run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
         for line in candidate_lines:
             self._log_info(line)
+        for line in noise_lines:
+            self._log_info(line)
+        if counts["noise"] > len(noise_lines):
+            self._log_info(
+                f"{WASH_LOG_PREFIX} noise 明细已截断 "
+                f"shown={len(noise_lines)} total={counts['noise']}")
         if counts["candidate"] > len(candidate_lines):
             self._log_info(
                 f"{WASH_LOG_PREFIX} candidate 明细已截断 "
