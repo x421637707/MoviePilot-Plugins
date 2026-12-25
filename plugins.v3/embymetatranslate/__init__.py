@@ -80,9 +80,9 @@ _DEFAULTS = {
 
 class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
-    plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；快速/顾问翻译模式与提示词对齐老 ETK，增量触发、带上限。"
+    plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；支持快速/顾问翻译模式与自定义提示词，增量触发、带上限。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.6"
+    plugin_version = "1.0.7"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -1019,7 +1019,8 @@ class EmbyMetaTranslate(_PluginBase):
                     "content": [comp]}
 
         def switch(model, label):
-            return {"component": "VSwitch", "props": {"model": model, "label": label}}
+            return {"component": "VSwitch", "props": {
+                "model": model, "label": label, "hide-details": True}}
 
         def text(model, label, hint="", password=False):
             props = {"model": model, "label": label, "hint": hint,
@@ -1029,13 +1030,14 @@ class EmbyMetaTranslate(_PluginBase):
             return {"component": "VTextField", "props": props}
 
         def textarea(model, label, hint=""):
+            # 固定行高+区内滚动，避免长提示词把设置页撑满一屏
             return {"component": "VTextarea", "props": {
-                "model": model, "label": label, "rows": 4, "auto-grow": True,
+                "model": model, "label": label, "rows": 6,
                 "hint": hint, "persistent-hint": bool(hint)}}
 
         def section(title):
             return {"component": "div",
-                    "props": {"class": "text-subtitle-1 font-weight-bold mt-2"},
+                    "props": {"class": "text-subtitle-1 font-weight-bold mt-4 mb-1"},
                     "text": title}
 
         def number(model, label, hint=""):
@@ -1049,11 +1051,12 @@ class EmbyMetaTranslate(_PluginBase):
             "type": "success" if check["writable"] else "warning",
             "variant": "tonal", "class": "mb-2",
             "title": "⚠️ 注意事项：需挂载神医元数据缓存根目录",
-            "text": (check["message"] if check["writable"] else
-                     CACHEPRO_MOUNT_HINT + "当前自检：" + check["message"])}}
+            # 自检 message 在未挂载/不可写时已含挂载说明，不重复拼接
+            "text": check["message"]}}
         form = [{"component": "VForm", "content": [
             {"component": "VRow", "content": [
                 col(12, 12, alert),
+                col(12, 12, section("基本设置")),
                 col(12, 4, switch("enabled", "启用插件")),
                 col(12, 4, switch("auto_trigger", "整理完成自动翻译")),
                 col(12, 4, switch("notify", "发送通知")),
@@ -1064,12 +1067,15 @@ class EmbyMetaTranslate(_PluginBase):
                     "persistent-hint": True}}),
                 col(12, 6, text("cachepro_path", "神医元数据缓存根目录（MP 容器内路径）",
                                 "把神医元数据缓存根目录挂载到 MP 容器内此路径；默认 /emby-cachepro")),
-                col(12, 6, text("emby_server", "Emby 服务名（留空取第一个）")),
+                col(12, 6, text("emby_server", "Emby 服务名", "留空取第一个 Emby 服务")),
                 col(12, 6, text("emby_admin_key", "Emby 管理员 API Key（可选自填）",
                                 "演职人员改名回写需管理员权限；留空用 MP 媒体服务器 Key，改名失败时填此项",
                                 password=True)),
+                col(12, 12, section("AI 与豆瓣")),
                 col(12, 4, {"component": "VSelect", "props": {
                     "model": "ai_mode", "label": "AI 来源",
+                    "hint": "默认用 MP 自带 AI；单独配置时填下方 Endpoint/模型/Key",
+                    "persistent-hint": True,
                     "items": [{"title": "MP 自带 AI", "value": "mp"},
                               {"title": "单独配置", "value": "custom"}]}}),
                 col(12, 4, text("ai_endpoint", "AI Endpoint（单独配置时）",
@@ -1084,25 +1090,30 @@ class EmbyMetaTranslate(_PluginBase):
                 col(6, 3, switch("translate_title", "翻译片名")),
                 col(6, 3, switch("translate_overview", "翻译简介")),
                 col(6, 3, switch("translate_episode_overview", "翻译分集简介")),
-                col(12, 12, section("演职员口径（对齐老 ETK）")),
-                col(12, 4, switch("douban_enabled", "豆瓣中文优先")),
-                col(12, 4, switch("add_role_prefix", "角色前缀（动画配/非动画饰）")),
-                col(12, 4, switch("remove_no_avatar", "删除无头像演员")),
-                col(12, 4, switch("refresh_after", "写后刷新 Emby 元数据")),
-                col(12, 12, section("翻译模式与提示词（默认抄老 ETK，清空回默认）")),
-                col(12, 4, {"component": "VSelect", "props": {
+                col(12, 12, section("演职员口径")),
+                col(6, 3, switch("douban_enabled", "豆瓣中文优先")),
+                col(6, 3, switch("add_role_prefix", "角色前缀（动画配/非动画饰）")),
+                col(6, 3, switch("remove_no_avatar", "删除无头像演员")),
+                col(6, 3, switch("refresh_after", "写后刷新 Emby 元数据")),
+                col(12, 12, section("翻译模式与提示词（清空回默认）")),
+                col(12, 6, {"component": "VSelect", "props": {
                     "model": "ai_translate_mode", "label": "翻译模式",
+                    "hint": "顾问模式带片名与年份上下文；快速模式只发词条列表",
+                    "persistent-hint": True,
                     "items": [{"title": "顾问模式（带片名年份，30条/批）",
                                "value": "quality"},
                               {"title": "快速模式（无上下文，50条/批）",
                                "value": "fast"}]}}),
+                col(12, 6, {"component": "div",
+                            "props": {"class": "text-body-2 text-medium-emphasis mt-3"},
+                            "text": "下方四条提示词留空使用内置默认，修改后保存生效。"}),
                 col(12, 6, textarea("prompt_quality", "顾问模式提示词")),
                 col(12, 6, textarea("prompt_fast", "快速模式提示词")),
                 col(12, 6, textarea("prompt_overview", "简介提示词",
                                     "占位符 {title} {overview}")),
                 col(12, 6, textarea("prompt_title", "片名提示词",
                                     "占位符 {media_type} {title} {year}")),
-                col(12, 12, section("延迟与冷却（秒）")),
+                col(12, 12, section("延迟、冷却与上限")),
                 col(6, 3, number("item_delay_seconds", "项目间延迟",
                                  "批量扫描每条目间隔，默认 0.5")),
                 col(6, 3, number("ai_batch_delay_seconds", "AI 批次间隔",
@@ -1111,9 +1122,9 @@ class EmbyMetaTranslate(_PluginBase):
                                  "默认 1")),
                 col(6, 3, number("max_actors", "每条目演员上限",
                                  "先删无头像（开启时）再截上限全翻，其余演员与 crew 删除；默认 50")),
-                col(6, 3, number("manual_cap", "手动扫描上限")),
-                col(6, 3, number("daily_cap", "每日增量上限")),
-                col(6, 3, number("daily_days", "增量回溯天数")),
+                col(6, 3, number("manual_cap", "手动扫描上限", "默认 20")),
+                col(6, 3, number("daily_cap", "每日增量上限", "默认 50")),
+                col(6, 3, number("daily_days", "增量回溯天数", "默认 7")),
                 col(12, 6, text("daily_cron", "每日增量 Cron", "默认 30 3 * * *（03:30）")),
                 col(12, 6, number("delay_seconds", "整理后延迟秒数",
                                   "等 Emby 入库后核对库归属再翻译，默认 120；override 不存在时插件自建")),

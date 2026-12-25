@@ -947,13 +947,13 @@ def build_data_page(status: dict) -> List[dict]:
             r.get("engine"), r.get("engine") or "—"),
         str(r.get("hit_count", 0)),
         _fmt_ts(r.get("updated_at")),
-    ] for r in (cache.get("recent") or [])[:20]]
+    ] for r in (cache.get("recent") or [])[:10]]
     cache_section = _section("翻译缓存", [
         {"component": "div", "props": {"class": "text-body-2 mb-2"},
          "text": (f"共 {cache.get('total', 0)} 条（{engine_text}），"
                   f"命中 {cache.get('hits_total', 0)} 次，"
                   f"命中率 {hit_rate:.1%}"
-                  "（命中次数/(命中次数+缓存条数)）。最近更新 20 条：")},
+                  "（命中次数/(命中次数+缓存条数)）。最近更新 10 条：")},
         _table(["原文", "译文", "来源", "命中", "更新"], cache_rows,
                nowrap_cols=(2, 3, 4)),
     ])
@@ -978,8 +978,10 @@ def build_data_page(status: dict) -> List[dict]:
         str(r.get("changed", 0)),
         _skip_text(r),
         str(r.get("people_residual", 0)),
-    ] for r in history[:20]]
+    ] for r in history[:10]]
     history_section = _section("最近处理记录", [
+        {"component": "div", "props": {"class": "text-body-2 mb-2"},
+         "text": "最近 10 条（按处理时间倒序）："},
         _table(["时间", "片名", "类型", "改动", "跳过", "英文残留"],
                history_rows, nowrap_cols=(0, 2, 3, 4, 5)),
     ])
@@ -1005,20 +1007,24 @@ def build_data_page(status: dict) -> List[dict]:
         f"最近一次处理：{last_text}",
         "手动扫描：POST /api/v1/plugin/EmbyMetaTranslate/scan（带上限）",
     ]
-    health_section = _section("健康状态", [
-        {"component": "div", "props": {"class": "text-body-2"},
-         "text": line} for line in health_lines])
+    # 健康状态折叠显示，默认收起（不设 modelValue），点击标题展开
+    health_section = {"component": "VExpansionPanels",
+                      "props": {"class": "mb-4"},
+                      "content": [{
+                          "component": "VExpansionPanel",
+                          "content": [
+                              {"component": "VExpansionPanelTitle",
+                               "text": "健康状态"},
+                              {"component": "VExpansionPanelText",
+                               "content": [
+                                   {"component": "div",
+                                    "props": {"class": "text-body-2"},
+                                    "text": line}
+                                   for line in health_lines]},
+                          ]}]}
 
     return [{"component": "VCard", "content": [
         {"component": "VCardTitle", "text": "Emby元数据翻译"},
-        {"component": "VAlert", "props": {
-            "type": "success" if status.get("cachepro_writable") else "warning",
-            "variant": "tonal", "class": "ma-4",
-            "title": "⚠️ 注意事项：需挂载神医元数据缓存根目录",
-            "text": (status.get("cachepro_message")
-                     if status.get("cachepro_writable") else
-                     CACHEPRO_MOUNT_HINT + "当前自检："
-                     + str(status.get("cachepro_message") or ""))}},
         {"component": "VCardText", "content": [
             overview, cache_section, history_section, health_section]},
     ]}]
