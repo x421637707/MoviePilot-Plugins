@@ -306,6 +306,115 @@ def apply_episode_translations(
     return data, changed, people
 
 
+def _aggregate_cast(data: dict) -> List[dict]:
+    return [c for c in (data.get("aggregate_credits") or {}).get("cast") or []
+            if isinstance(c, dict)]
+
+
+def collect_series_texts(data: dict, layer: str = "series",
+                         max_actors: int = 50,
+                         remove_no_avatar: bool = True,
+                         translate_actors: bool = True,
+                         translate_title: bool = False,
+                         translate_overview: bool = True
+                         ) -> Dict[str, List[str]]:
+    """整剧/季层待译文本：series.json / season-*.json（1.0.9）。
+
+    结构与样本一致：顶层 name/overview/genres，credits.cast/crew，
+    series 可能另有 aggregate_credits.cast（roles[].character）。
+    季名（如 Season 1）不翻，只翻整剧名（片名开关开时）。
+    """
+    out: Dict[str, List[str]] = {"person": [], "character": [],
+                                 "overview": [], "title": []}
+    if layer == "series" and translate_title \
+            and needs_translation(data.get("name")):
+        out["title"].append(data["name"])
+    if translate_overview and needs_translation(data.get("overview")):
+        out["overview"].append(data["overview"])
+    if translate_actors:
+        _collect_cast_texts(
+            out, list((data.get("credits") or {}).get("cast") or []),
+            max_actors, remove_no_avatar)
+        for c in select_cast(_aggregate_cast(data), max_actors,
+                             remove_no_avatar):
+            if needs_translation(c.get("name")):
+                out["person"].append(c["name"])
+            for role in c.get("roles") or []:
+                if isinstance(role, dict):
+                    ch = clean_character(role.get("character"))
+                    if needs_translation(ch):
+                        out["character"].append(ch)
+    for k in out:
+        out[k] = list(dict.fromkeys(out[k]))
+    return out
+
+
+def apply_series_translations(
+    data: dict, translations: Dict[str, str], layer: str = "series",
+    add_role_prefix: bool = True, max_actors: int = 50,
+    remove_no_avatar: bool = True, translate_actors: bool = True,
+    translate_title: bool = False, translate_overview: bool = True,
+    is_animation: bool = False,
+) -> Tuple[dict, int, List[Tuple[str, str]]]:
+    """整剧/季层译文写回 + 现行口径：删无头像、截上限、删 crew。
+
+    credits 与 aggregate_credits 两处 cast/crew 同口径维护，避免
+    神医消费任一处时整剧页仍露英文/crew。演员开关关时 cast/crew
+    原样不动。返回 (新dict, 改动数含删除, People 改名映射)。
+    """
+    changed = 0
+    people: List[Tuple[str, str]] = []
+    if layer == "series" and translate_title:
+        t = data.get("name")
+        if t and translations.get(t) and translations[t] != t:
+            data["name"] = translations[t]
+            changed += 1
+    if translate_overview:
+        ov = data.get("overview")
+        if ov and translations.get(ov) and translations[ov] != ov:
+            data["overview"] = translations[ov]
+            changed += 1
+    if translate_actors:
+        for key in ("credits", "aggregate_credits"):
+            section = data.get(key)
+            if not isinstance(section, dict):
+                continue
+            cast = list(section.get("cast") or [])
+            kept = select_cast(cast, max_actors, remove_no_avatar)
+            changed += len(cast) - len(kept)
+            if key == "credits":
+                changed += _apply_cast(kept, translations, add_role_prefix,
+                                       is_animation, people)
+            else:
+                for c in kept:
+                    name = c.get("name")
+                    if name and translations.get(name) \
+                            and translations[name] != name:
+                        people.append((name, translations[name]))
+                        c["name"] = translations[name]
+                        changed += 1
+                    orig = c.get("original_name")
+                    if orig and c.get("name") and orig != c["name"] \
+                            and has_chinese(c["name"]):
+                        people.append((orig, c["name"]))
+                    for role in c.get("roles") or []:
+                        if not isinstance(role, dict):
+                            continue
+                        ch = clean_character(role.get("character"))
+                        final = role_with_prefix(
+                            translations.get(ch, ch), add_role_prefix,
+                            is_animation)
+                        if final != role.get("character"):
+                            role["character"] = final
+                            changed += 1
+            section["cast"] = kept
+            crew = section.get("crew") or []
+            if crew:
+                changed += len(crew)
+            section["crew"] = []
+    return data, changed, list(dict.fromkeys(people))
+
+
 def override_path(cachepro: str, media_type: str, tmdb_id: Any,
                   season: Optional[int] = None, episode: Optional[int] = None) -> Path:
     base = Path(cachepro) / "override"
@@ -482,6 +591,70 @@ def build_episode_override(tv_details: dict, episode: dict,
         "still_path": ep.get("still_path"),
         "videos": ep.get("videos") or {"results": []},
         "vote_average": ep.get("vote_average") or 0,
+    }
+
+
+def series_override_path(cachepro: str, tmdb_id: Any) -> Path:
+    return (Path(cachepro) / "override" / "tmdb-tv" / str(tmdb_id)
+            / "series.json")
+
+
+def season_override_path(cachepro: str, tmdb_id: Any, season: int) -> Path:
+    return (Path(cachepro) / "override" / "tmdb-tv" / str(tmdb_id)
+            / f"season-{int(season)}.json")
+
+
+def build_series_override(tv_details: dict) -> dict:
+    """TMDB tv details -> override series.json（与神医 cache 样本同构）。
+
+    实测 cache/override series.json 顶层即 tv.details 原生字段 +
+    credits{cast,crew}（override 样本另有 aggregate_credits 与
+    certification/mpaa 等神医补字段，缺失不影响消费）。
+    """
+    import copy as _copy
+    if not isinstance(tv_details, dict) or not tv_details.get("id"):
+        raise ValueError("TMDB 剧集详情为空或缺 id")
+    credits = tv_details.get("credits") or {}
+    aggregate = tv_details.get("aggregate_credits") or {}
+    if not (credits.get("cast") or credits.get("crew")
+            or aggregate.get("cast")):
+        raise ValueError("TMDB 剧集详情缺 credits，无法自建 series override")
+    return _copy.deepcopy(tv_details)
+
+
+def build_season_override(tv_details: dict, season: int) -> dict:
+    """TMDB tv details -> override season-<s>.json（样本同构）。
+
+    样本键：air_date/credits{cast,crew}/external_ids{id}/id/name/
+    overview/poster_path/season_number/videos/vote_average。
+    季 meta 取 tv.details.seasons[] 对应季，credits 用整剧 credits
+    （与神医 cache season 样本 cast 与 series 一致的形态相同）。
+    """
+    import copy as _copy
+    if not isinstance(tv_details, dict) or not tv_details.get("id"):
+        raise ValueError("TMDB 剧集详情为空或缺 id")
+    credits = tv_details.get("credits") or {}
+    if not (credits.get("cast") or credits.get("crew")):
+        raise ValueError("TMDB 剧集详情缺 credits，无法自建 season override")
+    meta = {}
+    for row in tv_details.get("seasons") or []:
+        if isinstance(row, dict) \
+                and int(row.get("season_number") or -1) == int(season):
+            meta = row
+            break
+    external = tv_details.get("external_ids") or {}
+    return {
+        "air_date": meta.get("air_date") or "",
+        "credits": {"cast": _copy.deepcopy(credits.get("cast") or []),
+                    "crew": _copy.deepcopy(credits.get("crew") or [])},
+        "external_ids": {"tvdb_id": external.get("tvdb_id")},
+        "id": meta.get("id") or 0,
+        "name": meta.get("name") or f"Season {int(season)}",
+        "overview": meta.get("overview") or "",
+        "poster_path": meta.get("poster_path"),
+        "season_number": int(season),
+        "videos": {"results": []},
+        "vote_average": meta.get("vote_average") or 0,
     }
 
 
@@ -794,23 +967,25 @@ def extract_series_cast(data: Optional[dict]) -> List[dict]:
     return out
 
 
-def merge_series_cast(data: dict, series_cast: List[dict]) -> Tuple[int, int]:
-    """series 名单按 person id 并入分集 credits.cast，只补不删。
+def merge_cast_list(cast: List[dict],
+                    incoming: List[dict]) -> Tuple[int, int]:
+    """名单按 person id 并入 cast（原地），只补不删不降级。
 
-    已有顺序保留、新增按 series 顺序追加（深拷贝防串改）；已有者
-    仅在角色通用且 series 为具体角色时升级角色、缺头像/原名时补齐，
-    具体对具体不覆盖。返回 (新增人数, 角色升级数)。
+    已有顺序保留、新增按 incoming 顺序追加（深拷贝防串改）；已有者
+    角色通用且 incoming 具体时升级、姓名未译且 incoming 已中文时
+    换中文名、缺头像/原名时补齐；具体对具体、中文对中文不覆盖。
+    返回 (新增人数, 升级数)。
     """
     import copy as _copy
-    credits = data.setdefault("credits", {})
-    cast = credits.setdefault("cast", [])
     by_id = {}
     for c in cast:
         pid = normalize_person_id(c.get("id"))
         if pid:
             by_id.setdefault(pid, c)
     added = upgraded = 0
-    for src in series_cast or []:
+    for src in incoming or []:
+        if not isinstance(src, dict):
+            continue
         pid = normalize_person_id(src.get("id"))
         if not pid:
             continue
@@ -825,10 +1000,96 @@ def merge_series_cast(data: dict, series_cast: List[dict]) -> Tuple[int, int]:
                 and is_specific_character(src.get("character"))):
             existing["character"] = strip_role_prefix(src.get("character"))
             upgraded += 1
+        if needs_translation(existing.get("name")) \
+                and has_chinese(src.get("name")):
+            existing["name"] = src["name"]
+            upgraded += 1
         for field in ("profile_path", "original_name"):
             if not existing.get(field) and src.get(field):
                 existing[field] = src[field]
     return added, upgraded
+
+
+def merge_series_cast(data: dict, series_cast: List[dict]) -> Tuple[int, int]:
+    """series 名单并入分集 credits.cast（1.0.8 口径不变）。"""
+    credits = data.setdefault("credits", {})
+    cast = credits.setdefault("cast", [])
+    return merge_cast_list(cast, series_cast)
+
+
+def union_casts(*lists: List[dict]) -> List[dict]:
+    """多份名单按 id 并集，先到者优先、后到者只补不降级（深拷贝）。"""
+    import copy as _copy
+    out: List[dict] = []
+    for rows in lists:
+        merge_cast_list(out, _copy.deepcopy(list(rows or [])))
+    return out
+
+
+def backfill_cast_from_translated(cast: List[dict],
+                                  translated: List[dict]) -> int:
+    """已译名单反哺：按 id 把中文姓名/具体角色填回未译层。
+
+    分集已译结果反哺 series/season，避免重复翻译调用；只升不降、
+    不新增人物（新增走 merge_cast_list）。返回回哺处数。
+    """
+    by_id = {}
+    for c in translated or []:
+        pid = normalize_person_id(c.get("id")) if isinstance(c, dict) else ""
+        if pid:
+            by_id.setdefault(pid, c)
+    changed = 0
+    for c in cast or []:
+        src = by_id.get(normalize_person_id(c.get("id")))
+        if not src:
+            continue
+        if needs_translation(c.get("name")) and has_chinese(src.get("name")):
+            c["name"] = src["name"]
+            changed += 1
+        if is_generic_character(c.get("character")) \
+                and is_specific_character(src.get("character")):
+            c["character"] = strip_role_prefix(src.get("character"))
+            changed += 1
+        for field in ("profile_path", "original_name"):
+            if not c.get(field) and src.get(field):
+                c[field] = src[field]
+    return changed
+
+
+def layer_cast_stats(data: Optional[dict], max_actors: int = 50,
+                     remove_no_avatar: bool = True) -> dict:
+    """整剧/季层完整度（1.0.9）：缺失/英文/通用/crew/超口径判定。
+
+    incomplete（入复查队列）：文件缺失、保留口径下有英文姓名或
+    英文具体角色、通用角色达阈值（≥3 或占比 ≥30%）。
+    needs_work（本次处理必须修）：缺失、英文、crew 未删、名单含
+    无头像/超上限等未走口径的残留。通用角色本身不触发 needs_work
+    （源头没补时重跑无用，靠复查队列等源头变化）。
+    """
+    if not isinstance(data, dict):
+        return {"present": False, "cast": 0, "generic": 0,
+                "english_name": 0, "english_role": 0, "crew": 0,
+                "excess": 0, "incomplete": True, "needs_work": True}
+    cast = list((data.get("credits") or {}).get("cast") or [])
+    kept = select_cast(cast, max_actors, remove_no_avatar)
+    generic = sum(1 for c in kept if is_generic_character(c.get("character")))
+    ratio = generic / len(kept) if kept else 0.0
+    english_name = sum(1 for c in kept if needs_translation(c.get("name")))
+    english_role = sum(
+        1 for c in kept
+        if is_specific_character(c.get("character"))
+        and needs_translation(strip_role_prefix(c.get("character"))))
+    crew = len((data.get("credits") or {}).get("crew") or []) \
+        + len((data.get("aggregate_credits") or {}).get("crew") or [])
+    excess = len(cast) - len(kept)
+    incomplete = bool(
+        english_name or english_role
+        or (kept and (generic >= 3 or ratio >= 0.3)))
+    return {"present": True, "cast": len(kept), "generic": generic,
+            "english_name": english_name, "english_role": english_role,
+            "crew": crew, "excess": excess, "incomplete": incomplete,
+            "needs_work": bool(english_name or english_role or crew
+                               or excess)}
 
 
 def merge_douban_characters(cast: List[dict],
@@ -920,8 +1181,14 @@ def douban_id_from_path(path: Optional[Path]) -> str:
 
 def source_cast_fingerprint(series_cast: List[dict],
                             douban_actors: Optional[List[dict]],
-                            douban_present: bool) -> str:
-    """源头指纹只哈希演职相关字段，评分/热度变化不触发合并。"""
+                            douban_present: bool,
+                            extra_casts: Optional[Dict[str, List[dict]]] = None
+                            ) -> str:
+    """源头指纹只哈希演职相关字段，评分/热度变化不触发合并。
+
+    1.0.9 extra_casts 纳入 cache series/season 与 override
+    series/season 名单：神医补拉或外部写入者改整剧层都能感知。
+    """
     def rows(cast, fields):
         return [[str(c.get(f) or "") for f in fields]
                 for c in cast or [] if isinstance(c, dict)]
@@ -930,6 +1197,8 @@ def source_cast_fingerprint(series_cast: List[dict],
                        ("id", "name", "character", "profile_path")),
         "douban_present": bool(douban_present),
         "douban": rows(douban_actors, ("name", "latin_name", "character")),
+        "extra": {k: rows(v, ("id", "name", "character", "profile_path"))
+                  for k, v in sorted((extra_casts or {}).items())},
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -950,6 +1219,9 @@ class SourceRecheckStore:
     def __init__(self, data: Optional[dict] = None, max_entries: int = 2000):
         data = data if isinstance(data, dict) else {}
         self.seeded_at = int(data.get("seeded_at") or 0)
+        # 播种版本：1=1.0.8 分集口径；2=1.0.9 纳入整剧层后重播种
+        self.seeded_version = int(data.get("seeded_version") or
+                                  (1 if self.seeded_at else 0))
         self.items: Dict[str, dict] = {
             k: dict(v) for k, v in (data.get("items") or {}).items()
             if isinstance(v, dict)}
@@ -996,8 +1268,9 @@ class SourceRecheckStore:
         del self.recent[10:]
 
     def dump(self) -> dict:
-        return {"seeded_at": self.seeded_at, "items": self.items,
-                "recent": self.recent}
+        return {"seeded_at": self.seeded_at,
+                "seeded_version": self.seeded_version,
+                "items": self.items, "recent": self.recent}
 
 
 def recheck_decision(row: dict, now: float, source_fp: str,

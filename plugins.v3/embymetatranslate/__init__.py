@@ -25,11 +25,14 @@ from app.schemas.types import EventType
 from .core import (
     CACHEPRO_MOUNT_HINT, DEFAULT_AI_PROMPTS, EventMerger, HistoryStore,
     MemoCache, SourceRecheckStore, RECHECK_UNCHANGED_LIMIT,
-    ai_batch_size, build_ai_messages, build_douban_index,
-    cast_incomplete_stats, douban_id_from_path, extract_imdb_id,
-    extract_series_cast, extract_year, file_hash, file_hashes,
-    find_douban_cache_file, is_animation_genres, item_casts,
-    match_douban_persons, merge_douban_characters, merge_series_cast,
+    ai_batch_size, apply_series_translations, backfill_cast_from_translated,
+    build_ai_messages, build_douban_index, build_season_override,
+    build_series_override, cast_incomplete_stats, collect_series_texts,
+    douban_id_from_path, extract_imdb_id, extract_series_cast, extract_year,
+    file_hash, file_hashes, find_douban_cache_file, is_animation_genres,
+    item_casts, layer_cast_stats, match_douban_persons, merge_cast_list,
+    merge_douban_characters, merge_series_cast, season_override_path,
+    series_override_path, union_casts,
     pace_delay, parse_ai_response, pick_chinese_title_alias,
     ProcessedStore, RetryState, StatsStore, TranslationCache,
     apply_episode_translations, build_data_page, build_episode_override,
@@ -88,9 +91,9 @@ _DEFAULTS = {
 
 class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
-    plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；支持快速/顾问翻译模式与自定义提示词，增量触发、带上限；演职不完整条目自动排队，源头补齐后混合补全（series 补人、豆瓣缓存补角色）。"
+    plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；支持快速/顾问翻译模式与自定义提示词，增量触发、带上限；剧集同步维护整剧/季层演职，演职不完整条目自动排队，源头补齐后混合补全（series 补人、豆瓣缓存补角色）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.8"
+    plugin_version = "1.0.9"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -607,60 +610,100 @@ class EmbyMetaTranslate(_PluginBase):
     def _load_source(self, media_type: str, tmdb_id: Any,
                      imdb_id: str = "", douban_id: str = "",
                      douban_index: Optional[dict] = None) -> dict:
-        """只读加载补全源：剧集 series/season cast + 神医豆瓣 cache actors。
+        """只读加载补全源：override/cache 的 series/season cast + 豆瓣 cache。
 
-        不调任何 API；源头指纹只哈希演职字段，评分变化不触发合并。
+        不调任何 API。1.0.9 起 cache series/season 也作源头：override
+        整剧层缺失时用它自建（与神医样本同构、零调用），已有时只
+        并入新增人物/具体角色，绝不覆盖已有译文。源头指纹纳入
+        override 与 cache 两层名单，任一层被外部更新都能感知。
         """
         cachepro = (self._cfg.get("cachepro_path") or "/emby-cachepro").strip()
         root = Path(cachepro)
         series_cast: List[dict] = []
         series_data: dict = {}
+        cache_series_data: dict = {}
+        season_casts: Dict[str, List[dict]] = {}
+        cache_season_data: Dict[str, dict] = {}
+        extra_casts: Dict[str, List[dict]] = {}
+
+        def _read(path: Path) -> dict:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except Exception as err:
+                logger.warn(f"[Emby元数据翻译] 读源头文件失败 {path.name}：{err}")
+                return {}
+
         if media_type == "tv":
-            tv_dir = root / "override" / "tmdb-tv" / str(tmdb_id)
-            series_path = tv_dir / "series.json"
-            if series_path.is_file():
-                try:
-                    series_data = json.loads(
-                        series_path.read_text(encoding="utf-8"))
-                    series_cast = extract_series_cast(series_data)
-                except Exception as err:
-                    logger.warn(f"[Emby元数据翻译] 读 series override 失败：{err}")
-            if not series_cast and tv_dir.is_dir():
-                seen = set()
-                for path in sorted(tv_dir.glob("season-*.json")):
+            override_dir = root / "override" / "tmdb-tv" / str(tmdb_id)
+            cache_dir = root / "cache" / "tmdb-tv" / str(tmdb_id)
+            override_series: List[dict] = []
+            cache_series: List[dict] = []
+            if (override_dir / "series.json").is_file():
+                series_data = _read(override_dir / "series.json")
+                override_series = extract_series_cast(series_data)
+                extra_casts["override_series"] = override_series
+            if (cache_dir / "series.json").is_file():
+                cache_series_data = _read(cache_dir / "series.json")
+                cache_series = extract_series_cast(cache_series_data)
+                extra_casts["cache_series"] = cache_series
+            override_seasons: Dict[str, List[dict]] = {}
+            cache_seasons: Dict[str, List[dict]] = {}
+            for label, directory, store in (
+                    ("override", override_dir, override_seasons),
+                    ("cache", cache_dir, cache_seasons)):
+                if not directory.is_dir():
+                    continue
+                for path in sorted(directory.glob("season-*.json")):
                     if "-episode-" in path.name:
                         continue
                     try:
-                        data = json.loads(path.read_text(encoding="utf-8"))
+                        season_no = str(int(path.name.split("-")[1]
+                                            .split(".")[0]))
                     except Exception:
                         continue
-                    if not series_data:
-                        series_data = data
-                    for row in extract_series_cast(data):
-                        pid = str(row.get("id") or "")
-                        if pid and pid not in seen:
-                            seen.add(pid)
-                            series_cast.append(row)
+                    data = _read(path)
+                    if label == "cache" and data:
+                        cache_season_data[season_no] = data
+                    cast = extract_series_cast(data)
+                    if cast:
+                        store[season_no] = cast
+                        extra_casts[f"{label}_season_{season_no}"] = cast
+            series_cast = union_casts(
+                override_series,
+                *[override_seasons[k] for k in sorted(override_seasons)],
+                cache_series,
+                *[cache_seasons[k] for k in sorted(cache_seasons)])
+            for season_no in sorted(set(override_seasons)
+                                    | set(cache_seasons)):
+                season_casts[season_no] = union_casts(
+                    override_seasons.get(season_no) or [],
+                    cache_seasons.get(season_no) or [],
+                    override_series, cache_series)
+            if not series_data:
+                series_data = cache_series_data
             if not imdb_id:
-                imdb_id = extract_imdb_id(series_data)
+                imdb_id = extract_imdb_id(series_data) \
+                    or extract_imdb_id(cache_series_data)
         douban_actors: List[dict] = []
         douban_path = find_douban_cache_file(
             cachepro, media_type, imdb_id, douban_id, douban_index)
         douban_present = douban_path is not None
         if douban_path is not None:
             douban_id = douban_id or douban_id_from_path(douban_path)
-            try:
-                data = json.loads(douban_path.read_text(encoding="utf-8"))
-                douban_actors = [a for a in data.get("actors") or []
-                                 if isinstance(a, dict)]
-            except Exception as err:
-                logger.warn(f"[Emby元数据翻译] 读豆瓣 cache 失败：{err}")
+            data = _read(douban_path)
+            douban_actors = [a for a in data.get("actors") or []
+                             if isinstance(a, dict)]
         return {"series_cast": series_cast, "series_data": series_data,
+                "cache_series_data": cache_series_data,
+                "cache_season_data": cache_season_data,
+                "season_casts": season_casts,
                 "douban_actors": douban_actors,
                 "douban_present": douban_present,
                 "douban_id": str(douban_id or ""), "imdb_id": imdb_id or "",
                 "source_fp": source_cast_fingerprint(
-                    series_cast, douban_actors, douban_present)}
+                    series_cast, douban_actors, douban_present,
+                    extra_casts=extra_casts)}
 
     def _merge_source_into(self, data: dict, media_type: str,
                            source: dict) -> Tuple[int, int]:
@@ -689,12 +732,15 @@ class EmbyMetaTranslate(_PluginBase):
                         douban_id: str = "",
                         source_fp: Optional[str] = None,
                         douban_present: Optional[bool] = None,
-                        added: int = 0, upgraded: int = 0) -> dict:
+                        added: int = 0, upgraded: int = 0,
+                        extra_incomplete: bool = False) -> dict:
         """处理后评估不完整并入队/出队；source_fp 仅在本次已实际
         合并源头时传入作基线，未合并过的入队留空指纹待首轮复查合并。"""
         stats = cast_incomplete_stats(
             cast, int(self._cfg.get("max_actors") or 50),
             bool(self._cfg.get("remove_no_avatar", True)))
+        stats = {**stats,
+                 "incomplete": bool(stats["incomplete"] or extra_incomplete)}
         if not self._source_enabled():
             return stats
         store = self._recheck()
@@ -715,26 +761,54 @@ class EmbyMetaTranslate(_PluginBase):
         return stats
 
     def _seed_recheck(self) -> int:
-        """升级首跑播种：用 processed 存量本地评估，不扫全库不调 API。"""
+        """升级播种：用 processed 存量本地评估，不扫全库不调 API。
+
+        1.0.9 播种版本 2：剧集判定纳入整剧层——series/season
+        override 缺失、整剧层英文姓名/角色、通用角色达阈值都入队；
+        已在队列的只补标题/imdb，不重置首次入队时间。
+        """
         store = self._recheck()
-        if store.seeded_at:
+        if store.seeded_version >= 2:
             return 0
         cachepro = (self._cfg.get("cachepro_path") or "/emby-cachepro").strip()
         if not cachepro_check(cachepro)["writable"]:
             return 0
         root = Path(cachepro)
+        max_actors = int(self._cfg.get("max_actors") or 50)
+        remove_no_avatar = bool(self._cfg.get("remove_no_avatar", True))
         seeded = 0
         for key in list(self._processed().data.keys()):
             media_type, _, tmdb_id = key.partition(":")
             if media_type not in ("movie", "tv") or not tmdb_id:
                 continue
+            cast, title, imdb_id = [], "", ""
+            layer_incomplete = False
             if media_type == "movie":
                 paths = [override_path(cachepro, "movie", tmdb_id)]
             else:
                 tv_dir = root / "override" / "tmdb-tv" / tmdb_id
                 paths = sorted(tv_dir.glob("season-*-episode-*.json"))[:50] \
                     if tv_dir.is_dir() else []
-            cast, title, imdb_id = [], "", ""
+                seasons = sorted({int(p.name.split("-")[1]) for p in paths})
+                layer_paths = [series_override_path(cachepro, tmdb_id)] + [
+                    season_override_path(cachepro, tmdb_id, sn)
+                    for sn in seasons]
+                if not paths and not layer_paths[0].is_file():
+                    continue  # 无分集无整剧层，疑已删条目，不入队空转
+                for layer_path in layer_paths:
+                    data = None
+                    if layer_path.is_file():
+                        try:
+                            data = json.loads(
+                                layer_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            data = None
+                    stats = layer_cast_stats(data, max_actors,
+                                             remove_no_avatar)
+                    layer_incomplete = layer_incomplete or stats["incomplete"]
+                    if isinstance(data, dict):
+                        title = title or data.get("name") or ""
+                        imdb_id = imdb_id or extract_imdb_id(data)
             for path in paths:
                 if not path.is_file():
                     continue
@@ -744,30 +818,19 @@ class EmbyMetaTranslate(_PluginBase):
                     continue
                 cast = item_casts(data, media_type)
                 title = (data.get("title") or data.get("show_name")
-                         or data.get("name") or title)
+                         or title or data.get("name") or "")
                 imdb_id = imdb_id or extract_imdb_id(data)
                 if cast:
                     break
-            if media_type == "tv" and not imdb_id:
-                series_path = (root / "override" / "tmdb-tv" / tmdb_id
-                               / "series.json")
-                if series_path.is_file():
-                    try:
-                        series = json.loads(
-                            series_path.read_text(encoding="utf-8"))
-                        title = title or series.get("name") or ""
-                        imdb_id = extract_imdb_id(series)
-                    except Exception:
-                        pass
-            stats = cast_incomplete_stats(
-                cast, int(self._cfg.get("max_actors") or 50),
-                bool(self._cfg.get("remove_no_avatar", True)))
-            if stats["incomplete"]:
+            stats = cast_incomplete_stats(cast, max_actors, remove_no_avatar)
+            if stats["incomplete"] or layer_incomplete:
                 store.upsert(key, media_type, tmdb_id, title, imdb_id)
                 seeded += 1
         store.seeded_at = int(time.time())
+        store.seeded_version = 2
         self._save_recheck(store)
-        logger.info(f"[Emby元数据翻译] 源头补全队列播种：{seeded} 条")
+        logger.info(f"[Emby元数据翻译] 源头补全队列播种 v2：{seeded} 条，"
+                    f"队列共 {len(store.items)} 条")
         return seeded
 
     def source_recheck_job(self, cap: Optional[int] = None,
@@ -845,7 +908,14 @@ class EmbyMetaTranslate(_PluginBase):
                 row["last_check"] = int(time.time())
                 row["last_merge_at"] = int(time.time())
                 if result.get("ok", True) and not result.get("conflicts"):
-                    row["source_fp"] = source["source_fp"]
+                    # 整剧层写入后源头指纹已变，基线取合并后重读值，
+                    # 否则下轮误判源头变化重复合并
+                    post = self._load_source(
+                        media_type, row.get("tmdb_id"),
+                        row.get("imdb_id") or source["imdb_id"],
+                        row.get("douban_id") or source["douban_id"],
+                        indexes[media_type])
+                    row["source_fp"] = post["source_fp"]
                     row["unchanged_count"] = 0
                 row["douban_present"] = source["douban_present"]
                 if source["douban_id"]:
@@ -856,6 +926,148 @@ class EmbyMetaTranslate(_PluginBase):
         summary["queue"] = len(self._recheck().items)
         logger.info(f"[Emby元数据翻译] 源头补全复查完成：{summary}")
         return summary
+
+    def _maintain_series_layer(self, tmdb_id: Any, title: str,
+                               season_numbers: List[int], source: dict,
+                               episode_cast: List[dict], ctx: dict,
+                               cache: TranslationCache, queue_row: dict,
+                               switches: dict, tv_meta: dict,
+                               calls: dict) -> dict:
+        """维护整剧/季层 override（1.0.9）：series.json + 已处理季。
+
+        已有 override 在其基础上合并翻译、只补不降级；缺失时优先
+        用神医 cache series/season 自建（同构、零 API），cache 也
+        没有才用 TMDB tv.details 构造。分集已译姓名/角色反哺，
+        避免重复翻译。写前哈希比对+原子写+备份沿用。
+        """
+        cachepro = (self._cfg.get("cachepro_path") or "/emby-cachepro").strip()
+        root = Path(cachepro)
+        backup_root = root / "override" / ".embymetatranslate-backup"
+        max_actors = int(self._cfg["max_actors"])
+        remove_no_avatar = bool(self._cfg["remove_no_avatar"])
+        out = {"changed": 0, "added": 0, "upgraded": 0, "conflicts": 0,
+               "people": [], "hashes": {}, "created": [], "files": 0,
+               "incomplete": False, "needs_work": False, "stats": {}}
+        translated_cast = list(episode_cast or [])
+        specs = [("series", series_override_path(cachepro, tmdb_id), None)]
+        specs += [("season", season_override_path(cachepro, tmdb_id, sn), sn)
+                  for sn in season_numbers]
+        for layer, path, season_no in specs:
+            try:
+                is_new = not path.exists()
+                read_hash = None if is_new else file_hash(path)
+                if not is_new:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                elif layer == "series" and source.get("cache_series_data"):
+                    data = copy.deepcopy(source["cache_series_data"])
+                elif layer == "season" and (source.get("cache_season_data")
+                                            or {}).get(str(season_no)):
+                    data = copy.deepcopy(
+                        source["cache_season_data"][str(season_no)])
+                else:
+                    if tv_meta:
+                        details = tv_meta
+                    else:
+                        from app.modules.themoviedb.tmdbapi import TmdbApi
+                        details = ctx["tmdb_tv"].get(
+                            int(tmdb_id),
+                            lambda: TmdbApi().tv.details(int(tmdb_id))) or {}
+                    data = build_series_override(details) \
+                        if layer == "series" else build_season_override(
+                            details, int(season_no))
+                credits = data.setdefault("credits", {})
+                cast = credits.setdefault("cast", [])
+                added = upgraded = 0
+                if self._source_enabled():
+                    incoming = source.get("series_cast") or []
+                    if layer == "season":
+                        incoming = (source.get("season_casts") or {}).get(
+                            str(season_no)) or incoming
+                    added, upgraded = merge_cast_list(cast, incoming)
+                backfilled = backfill_cast_from_translated(
+                    cast, translated_cast)
+                if self._source_enabled() and source.get("douban_actors"):
+                    upgraded += merge_douban_characters(
+                        cast, source["douban_actors"])
+                item_title = (title or data.get("name")
+                              or tv_meta.get("name") or "")
+                meta_src = {**tv_meta, **data}
+                year = extract_year(meta_src)
+                imdb_id = extract_imdb_id(meta_src) \
+                    or source.get("imdb_id") or queue_row.get("imdb_id") or ""
+                animation = is_animation_genres(
+                    data.get("genres") or tv_meta.get("genres")
+                    or (source.get("series_data") or {}).get("genres"))
+                alias = pick_chinese_title_alias(meta_src) \
+                    if switches["translate_title"] else ""
+                grouped = collect_series_texts(
+                    data, layer, max_actors, remove_no_avatar,
+                    translate_actors=switches["translate_actors"],
+                    translate_title=switches["translate_title"],
+                    translate_overview=switches["translate_overview"])
+                tr = self._translate(grouped, item_title, cache, ctx, "tv",
+                                     year, imdb_id, alias)
+                data, changed, people = apply_series_translations(
+                    data, tr, layer, bool(self._cfg["add_role_prefix"]),
+                    max_actors, remove_no_avatar,
+                    translate_actors=switches["translate_actors"],
+                    translate_title=switches["translate_title"],
+                    translate_overview=switches["translate_overview"],
+                    is_animation=animation)
+                activity = changed + added + upgraded + backfilled
+                wrote = False
+                if is_new:
+                    if remaining_untranslated(grouped, tr) and not activity:
+                        logger.warn(f"[Emby元数据翻译] tv:{tmdb_id} "
+                                    f"{path.name} 自建译文未取得，不落盘")
+                        out["incomplete"] = True
+                        out["needs_work"] = True
+                        continue
+                    try:
+                        write_new_override(path, data,
+                                           backup_root=backup_root)
+                        out["created"].append(str(path))
+                        wrote = True
+                    except FileExistsError:
+                        out["conflicts"] += 1
+                        out["incomplete"] = True
+                        logger.warn(f"[Emby元数据翻译] tv:{tmdb_id} "
+                                    f"{path.name} 自建时已被外部创建，本轮放弃")
+                        continue
+                elif activity:
+                    if not write_override_guarded(
+                            path, data, backup_root=backup_root,
+                            expected_hash=read_hash):
+                        out["conflicts"] += 1
+                        out["incomplete"] = True
+                        logger.warn(f"[Emby元数据翻译] tv:{tmdb_id} "
+                                    f"{path.name} 处理期间被外部改动，本轮放弃")
+                        continue
+                    wrote = True
+                if wrote:
+                    out["files"] += 1
+                out["changed"] += changed + added
+                out["added"] += added
+                out["upgraded"] += upgraded + backfilled
+                out["people"].extend(people)
+                digest = file_hash(path)
+                if digest:
+                    out["hashes"][path.name] = digest
+                stats = layer_cast_stats(data, max_actors, remove_no_avatar)
+                out["stats"][path.name] = stats
+                out["incomplete"] = out["incomplete"] or stats["incomplete"]
+                out["needs_work"] = out["needs_work"] or stats["needs_work"]
+                translated_cast = union_casts(
+                    translated_cast,
+                    list((data.get("credits") or {}).get("cast") or []))
+            except Exception as err:
+                out["conflicts"] += 1
+                out["incomplete"] = True
+                out["needs_work"] = True
+                logger.warn(f"[Emby元数据翻译] tv:{tmdb_id} {path.name} "
+                            f"整剧层维护失败：{err}")
+        out["people"] = list(dict.fromkeys(out["people"]))
+        return out
 
     # ---------- 处理单条目 ----------
     def process_item(self, media_type: Any, tmdb_id: Any, title: str = "",
@@ -929,6 +1141,34 @@ class EmbyMetaTranslate(_PluginBase):
             if not target_paths:
                 raise FileNotFoundError(
                     "无 override 且无法自建（剧集未指定季集、Emby 未找到分集）")
+            # 1.0.9 整剧层目标：series + 已处理季的 season 文件。
+            # 指纹仍以分集为主判定，整剧层缺失/英文/crew 未删时
+            # 强制全流程修复；整剧层完整时随跳过一并落账哈希，
+            # 避免升级后存量整批重跑刷新。
+            season_numbers: List[int] = []
+            layer_paths: List[Path] = []
+            if media_type == "tv" and self._cfg.get("translate_actors", True):
+                season_numbers = sorted({
+                    int(p.name.split("-")[1]) for p in target_paths})
+                layer_paths = [series_override_path(cachepro, tmdb_id)] + [
+                    season_override_path(cachepro, tmdb_id, sn)
+                    for sn in season_numbers]
+                fp_paths = sorted(set(fp_paths) | {
+                    p for p in layer_paths if p.is_file()})
+            layer_hashes = file_hashes(layer_paths)
+            layer_stats = []
+            for layer_path in layer_paths:
+                layer_data = None
+                if layer_path.is_file():
+                    try:
+                        layer_data = json.loads(
+                            layer_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        layer_data = None
+                layer_stats.append(layer_cast_stats(
+                    layer_data, max_actors, remove_no_avatar))
+            layer_incomplete = any(st["incomplete"] for st in layer_stats)
+            layer_needs_work = any(st["needs_work"] for st in layer_stats)
             # 1.0.8 指纹按目标文件逐个哈希落账：新集事件只处理新集时
             # 旧集外部改动不被误记已处理。旧版整组指纹记录兼容判定，
             # 命中后迁移为逐文件记录（整组哈希一致证明文件未变）。
@@ -947,6 +1187,9 @@ class EmbyMetaTranslate(_PluginBase):
                 action = processed.lookup(
                     key, legacy_fp, cfg_sig,
                     refresh_enabled=bool(self._cfg.get("refresh_after", True)))
+            if action in ("skip", "people_only", "refresh_only") \
+                    and layer_needs_work:
+                action = "run"  # 整剧层缺失/英文/crew 未删，必须修复
             if action in ("skip", "people_only", "refresh_only"):
                 # 评估不完整入队（源头尚未合并，留空指纹待首轮复查）
                 for path in target_paths:
@@ -964,11 +1207,13 @@ class EmbyMetaTranslate(_PluginBase):
                         if assess_cast:
                             break
                 self._assess_recheck(key, media_type, tmdb_id, assess_title,
-                                     assess_cast, assess_imdb)
+                                     assess_cast, assess_imdb,
+                                     extra_incomplete=layer_incomplete)
             if action == "skip":
-                if not row.get("files"):
-                    processed.record(key, file_hashes(fp_paths), cfg_sig, 0,
-                                     refreshed=row.get("refreshed", True))
+                # 迁移落账：分集+整剧层哈希一并记，后续外部改动可感知
+                processed.record(
+                    key, {**file_hashes(fp_paths), **layer_hashes},
+                    cfg_sig, 0, refreshed=row.get("refreshed", True))
                 result = {"ok": True, "changed": 0, "files": 0, "created": [],
                           "people_updated": 0, "people_residual": 0,
                           "refreshed": False, "skipped": True, "title": title}
@@ -980,7 +1225,7 @@ class EmbyMetaTranslate(_PluginBase):
                 people_done, residual, refreshed = 0, 0, True
                 if action == "people_only":
                     mappings: List[Tuple[str, str]] = []
-                    for path in target_paths:
+                    for path in target_paths + layer_paths:
                         if not path.is_file():
                             continue
                         data = json.loads(path.read_text(encoding="utf-8"))
@@ -992,8 +1237,8 @@ class EmbyMetaTranslate(_PluginBase):
                 if (self._cfg.get("refresh_after", True)
                         and prev_refreshed is False):
                     refreshed = self._emby_refresh(media_type, tmdb_id)
-                processed.record(key, target_hashes, cfg_sig, residual,
-                                 refreshed=refreshed)
+                processed.record(key, {**target_hashes, **layer_hashes},
+                                 cfg_sig, residual, refreshed=refreshed)
                 result = {"ok": True, "changed": 0, "files": 0, "created": [],
                           "people_updated": people_done,
                           "people_residual": residual,
@@ -1042,6 +1287,8 @@ class EmbyMetaTranslate(_PluginBase):
                     logger.warn(f"[Emby元数据翻译] 取剧集 meta 失败，"
                                 f"动画判定按非动画：{err}")
             queue_row = self._recheck().items.get(key) or {}
+            final_episode_cast: List[dict] = []
+            layer_result: dict = {}
             for path, fresh in targets:
                 is_new = fresh is not None
                 read_hash = None if is_new else file_hash(path)
@@ -1143,6 +1390,30 @@ class EmbyMetaTranslate(_PluginBase):
                     assess_cast = item_casts(data, media_type)
                     assess_title = item_title
                     assess_imdb = imdb_id
+                if media_type == "tv":
+                    final_episode_cast = union_casts(
+                        final_episode_cast, item_casts(data, media_type))
+            if media_type == "tv" and layer_paths:
+                # 1.0.9 整剧层：分集处理后同步 series/season，
+                # 已译姓名/角色反哺，整剧页与分集页同口径
+                if self._source_enabled() and not source:
+                    source = self._load_source(
+                        media_type, tmdb_id,
+                        assess_imdb or queue_row.get("imdb_id") or "",
+                        queue_row.get("douban_id") or "")
+                layer_result = self._maintain_series_layer(
+                    tmdb_id, assess_title or title, season_numbers, source,
+                    final_episode_cast, ctx, cache, queue_row, switches,
+                    tv_meta, calls)
+                total_changed += layer_result["changed"]
+                source_added += layer_result["added"]
+                source_upgraded += layer_result["upgraded"]
+                conflicts += layer_result["conflicts"]
+                files += layer_result["files"]
+                created.extend(layer_result["created"])
+                people_all.extend(layer_result["people"])
+                processed_hashes.update(layer_result["hashes"])
+                layer_incomplete = bool(layer_result["incomplete"])
             if skipped_new and not files:
                 raise RuntimeError("自建 override 译文未取得，未落盘")
             calls["douban"] = sum(ctx["douban"].calls.values())
@@ -1169,21 +1440,35 @@ class EmbyMetaTranslate(_PluginBase):
                     key, processed_hashes, cfg_sig, residual,
                     refreshed=refreshed or not do_refresh
                     or not self._cfg.get("refresh_after", True))
+            post_source = source
+            if self._source_enabled() and media_type == "tv" and not conflicts:
+                # 整剧层写入后源头指纹已变，基线取合并后重读值；
+                # 有冲突/未落盘时不落基线，下轮复查继续合并
+                post_source = self._load_source(
+                    media_type, tmdb_id, assess_imdb,
+                    ctx.get("douban_id") or source.get("douban_id") or "")
             self._assess_recheck(
                 key, media_type, tmdb_id, assess_title or title,
                 assess_cast, assess_imdb,
                 ctx.get("douban_id") or source.get("douban_id") or "",
-                source_fp=source.get("source_fp")
-                if self._source_enabled() and source else None,
-                douban_present=source.get("douban_present")
-                if source else None,
-                added=source_added, upgraded=source_upgraded)
+                source_fp=post_source.get("source_fp")
+                if self._source_enabled() and post_source
+                and not conflicts else None,
+                douban_present=post_source.get("douban_present")
+                if post_source else None,
+                added=source_added, upgraded=source_upgraded,
+                extra_incomplete=layer_incomplete
+                if media_type == "tv" else False)
             result = {"ok": True, "changed": total_changed, "files": files,
                       "created": created, "people_updated": people_done,
                       "people_residual": residual,
                       "source_added": source_added,
                       "source_upgraded": source_upgraded,
                       "conflicts": conflicts,
+                      "layer_files": layer_result.get("files", 0),
+                      "layer_created": layer_result.get("created", []),
+                      "layer_incomplete": bool(
+                          layer_result.get("incomplete")),
                       "refreshed": refreshed, "calls": calls,
                       "title": title}
         except Exception as err:
