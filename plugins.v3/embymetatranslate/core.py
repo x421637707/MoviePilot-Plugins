@@ -572,6 +572,37 @@ def files_fingerprint(paths: List[Path]) -> Optional[str]:
     return h.hexdigest()
 
 
+def file_hash(path: Path) -> Optional[str]:
+    """单文件内容 sha256；不存在返回 None。"""
+    if not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def file_hashes(paths: List[Path]) -> Dict[str, str]:
+    """{文件名: 内容哈希}，缺失文件不入表（指纹判定据此不可跳过）。"""
+    out = {}
+    for p in paths:
+        digest = file_hash(p)
+        if digest:
+            out[p.name] = digest
+    return out
+
+
+def write_override_guarded(path: Path, data: dict,
+                           backup_root: Optional[Path] = None,
+                           expected_hash: Optional[str] = None) -> bool:
+    """写前哈希比对的原子写：文件在读取后被外部写入者改过则放弃。
+
+    expected_hash 为读取时哈希；当前哈希不一致返回 False 不写，
+    调用方本轮放弃该文件、下轮再并，避免与神医/其他工具互覆。
+    """
+    if expected_hash is not None and file_hash(path) != expected_hash:
+        return False
+    write_override(path, data, backup_root=backup_root)
+    return True
+
+
 def config_signature(cfg: dict) -> str:
     """影响翻译结果的关键配置签名；变化则旧指纹失效重跑。"""
     keys = ("max_actors", "add_role_prefix", "remove_no_avatar",
@@ -597,18 +628,29 @@ class ProcessedStore:
         self.data: Dict[str, dict] = dict(data or {})
         self.max_entries = max(1, int(max_entries or 2000))
 
-    def lookup(self, key: str, fp: Optional[str], cfg_sig: str,
+    def lookup(self, key: str, fp: Any, cfg_sig: str,
                refresh_enabled: bool = True) -> str:
         """返回 skip / people_only / refresh_only / run。
 
+        fp 可为旧版整组指纹字符串，或 1.0.8 起的 {文件名: 内容哈希}
+        （只覆盖本次目标文件）。dict 形态要求目标文件全部在记录中
+        且哈希一致才可跳过：新集事件只处理新集时，旧集被外部改动
+        不会被误记已处理，下次目标包含旧集时哈希对不上即重跑。
         people_residual>0 只补 People（不重翻）；上次刷新失败
         （refreshed=False）只补刷新；两者皆清才整条跳过。
         """
         row = self.data.get(key)
         if not row or not fp:
             return "run"
-        if (row.get("fp") != fp or row.get("cfg") != cfg_sig
+        if (row.get("cfg") != cfg_sig
                 or int(row.get("v") or 0) != FINGERPRINT_VERSION):
+            return "run"
+        if isinstance(fp, dict):
+            files = row.get("files") or {}
+            if not fp or any(files.get(name) != digest
+                             for name, digest in fp.items()):
+                return "run"
+        elif row.get("fp") != fp:
             return "run"
         if int(row.get("people_residual") or 0) > 0:
             return "people_only"
@@ -616,14 +658,24 @@ class ProcessedStore:
             return "refresh_only"
         return "skip"
 
-    def record(self, key: str, fp: Optional[str], cfg_sig: str,
+    def record(self, key: str, fp: Any, cfg_sig: str,
                people_residual: int, refreshed: bool = True):
         if not fp:
             return
-        self.data[key] = {"fp": fp, "cfg": cfg_sig, "v": FINGERPRINT_VERSION,
-                          "people_residual": max(0, int(people_residual or 0)),
-                          "refreshed": bool(refreshed),
-                          "at": int(time.time())}
+        row = dict(self.data.get(key) or {})
+        if isinstance(fp, dict):
+            # 只按实际处理过的文件落账，未处理文件的旧记录保留
+            files = dict(row.get("files") or {})
+            files.update(fp)
+            row["files"] = files
+            row.pop("fp", None)
+        else:
+            row["fp"] = fp
+        row.update({"cfg": cfg_sig, "v": FINGERPRINT_VERSION,
+                    "people_residual": max(0, int(people_residual or 0)),
+                    "refreshed": bool(refreshed),
+                    "at": int(time.time())})
+        self.data[key] = row
         if len(self.data) > self.max_entries:
             oldest = sorted(self.data.items(),
                             key=lambda kv: int(kv[1].get("at") or 0))
@@ -666,6 +718,298 @@ def plan_post_actions(changed: int, created: bool,
     if changed > 0 or created:
         return people_count > 0, True
     return False, False
+
+
+# ---------- 1.0.8 混合补全：series 补人 + 豆瓣 cache 补角色 + 复查队列 ----------
+
+def strip_role_prefix(character: Any) -> str:
+    """剥掉角色名前缀饰/配，返回裸角色名（通用角色原样）。"""
+    c = clean_character(character)
+    if c in GENERIC_ROLES:
+        return c
+    for p in ("饰", "配"):
+        if c.startswith(p):
+            rest = c[1:].strip()
+            if rest and rest not in GENERIC_ROLES:
+                return rest
+    return c
+
+
+def is_generic_character(character: Any) -> bool:
+    """空/演员/配音（含带前缀形态）视为未补全的通用角色。"""
+    return strip_role_prefix(character) in ("",) + tuple(GENERIC_ROLES)
+
+
+def is_specific_character(character: Any) -> bool:
+    return not is_generic_character(character)
+
+
+def cast_incomplete_stats(cast: List[dict], max_actors: int = 50,
+                          remove_no_avatar: bool = True) -> dict:
+    """不完整判定：保留口径下通用/空角色 ≥3 或占比 ≥30% 入队。
+
+    人数本身不单独判（小阵容合法）；cast 为空不判（无名单可补）。
+    """
+    kept = select_cast(cast, max_actors, remove_no_avatar)
+    generic = sum(1 for c in kept if is_generic_character(c.get("character")))
+    ratio = generic / len(kept) if kept else 0.0
+    return {"cast": len(kept), "generic": generic,
+            "specific": len(kept) - generic, "ratio": round(ratio, 4),
+            "incomplete": bool(kept) and (generic >= 3 or ratio >= 0.3)}
+
+
+def item_casts(data: dict, media_type: str) -> List[dict]:
+    """条目 override 的演员表（电影 casts.cast / 分集 credits.cast+guest）。"""
+    if media_type == "movie":
+        return list((data.get("casts") or {}).get("cast") or [])
+    return _episode_casts(data)
+
+
+def normalize_person_id(value: Any) -> str:
+    """TMDB person id 归一：series 层额外人物 id 为字符串、分集为整数。"""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return text[:-2] if text.endswith(".0") else text
+
+
+def extract_series_cast(data: Optional[dict]) -> List[dict]:
+    """series/season override 的 cast：优先 credits.cast，
+    缺失时 aggregate_credits.cast（roles[0].character 归一到 character）。"""
+    if not isinstance(data, dict):
+        return []
+    cast = (data.get("credits") or {}).get("cast")
+    if cast:
+        return [c for c in cast if isinstance(c, dict)]
+    out = []
+    for c in (data.get("aggregate_credits") or {}).get("cast") or []:
+        if not isinstance(c, dict):
+            continue
+        row = dict(c)
+        if not row.get("character"):
+            roles = row.get("roles") or []
+            if roles and isinstance(roles[0], dict):
+                row["character"] = roles[0].get("character") or ""
+        out.append(row)
+    return out
+
+
+def merge_series_cast(data: dict, series_cast: List[dict]) -> Tuple[int, int]:
+    """series 名单按 person id 并入分集 credits.cast，只补不删。
+
+    已有顺序保留、新增按 series 顺序追加（深拷贝防串改）；已有者
+    仅在角色通用且 series 为具体角色时升级角色、缺头像/原名时补齐，
+    具体对具体不覆盖。返回 (新增人数, 角色升级数)。
+    """
+    import copy as _copy
+    credits = data.setdefault("credits", {})
+    cast = credits.setdefault("cast", [])
+    by_id = {}
+    for c in cast:
+        pid = normalize_person_id(c.get("id"))
+        if pid:
+            by_id.setdefault(pid, c)
+    added = upgraded = 0
+    for src in series_cast or []:
+        pid = normalize_person_id(src.get("id"))
+        if not pid:
+            continue
+        existing = by_id.get(pid)
+        if existing is None:
+            row = _copy.deepcopy(src)
+            cast.append(row)
+            by_id[pid] = row
+            added += 1
+            continue
+        if (is_generic_character(existing.get("character"))
+                and is_specific_character(src.get("character"))):
+            existing["character"] = strip_role_prefix(src.get("character"))
+            upgraded += 1
+        for field in ("profile_path", "original_name"):
+            if not existing.get(field) and src.get(field):
+                existing[field] = src[field]
+    return added, upgraded
+
+
+def merge_douban_characters(cast: List[dict],
+                            actors: List[dict]) -> int:
+    """豆瓣 cache 角色回填：按中文名/latin_name 匹配，只升不降。
+
+    仅当前角色通用/空且豆瓣为具体角色时覆盖（剥前缀存裸角色名，
+    英文角色随后走翻译链加前缀）；具体对具体不覆盖；同名对应
+    多个不同具体角色时整键放弃防误配。不凭豆瓣新增人物。
+    返回升级数。
+    """
+    index: Dict[str, set] = {}
+    for actor in actors or []:
+        if not isinstance(actor, dict):
+            continue
+        character = strip_role_prefix(actor.get("character"))
+        if not is_specific_character(character):
+            continue
+        for key in (actor.get("name"), actor.get("latin_name")):
+            key = str(key or "").strip()
+            if key:
+                index.setdefault(key, set()).add(character)
+    upgraded = 0
+    for c in cast or []:
+        if not is_generic_character(c.get("character")):
+            continue
+        candidates = set()
+        for key in (c.get("name"), c.get("original_name")):
+            candidates |= index.get(str(key or "").strip(), set())
+        if len(candidates) == 1:
+            c["character"] = next(iter(candidates))
+            upgraded += 1
+    return upgraded
+
+
+def douban_cache_candidates(cachepro: str, media_type: str) -> Path:
+    kind = "douban-movies" if media_type == "movie" else "douban-tv"
+    return Path(cachepro) / "cache" / kind
+
+
+def build_douban_index(cachepro: str, media_type: str) -> Dict[str, Path]:
+    """豆瓣 cache 索引：imdbid 与豆瓣 id 两种键都指向条目文件。
+
+    目录名「豆瓣id_imdbid」或纯「豆瓣id」（含 0_imdbid 形态）；
+    文件名剧集 series.json、电影 all.json。只列目录名不读内容。
+    """
+    root = douban_cache_candidates(cachepro, media_type)
+    filename = "all.json" if media_type == "movie" else "series.json"
+    index: Dict[str, Path] = {}
+    if not root.is_dir():
+        return index
+    for entry in root.iterdir():
+        if not entry.is_dir():
+            continue
+        path = entry / filename
+        if not path.is_file():
+            continue
+        name = entry.name
+        if "_" in name:
+            douban_id, _, imdb_id = name.partition("_")
+            if imdb_id:
+                index.setdefault(imdb_id, path)
+        else:
+            douban_id = name
+        if douban_id and douban_id != "0":
+            index.setdefault(douban_id, path)
+    return index
+
+
+def find_douban_cache_file(cachepro: str, media_type: str,
+                           imdb_id: str = "", douban_id: str = "",
+                           index: Optional[Dict[str, Path]] = None
+                           ) -> Optional[Path]:
+    if index is None:
+        index = build_douban_index(cachepro, media_type)
+    for key in (str(douban_id or "").strip(), str(imdb_id or "").strip()):
+        if key and key in index:
+            return index[key]
+    return None
+
+
+def douban_id_from_path(path: Optional[Path]) -> str:
+    if not path:
+        return ""
+    name = path.parent.name
+    douban_id = name.partition("_")[0]
+    return douban_id if douban_id and douban_id != "0" else ""
+
+
+def source_cast_fingerprint(series_cast: List[dict],
+                            douban_actors: Optional[List[dict]],
+                            douban_present: bool) -> str:
+    """源头指纹只哈希演职相关字段，评分/热度变化不触发合并。"""
+    def rows(cast, fields):
+        return [[str(c.get(f) or "") for f in fields]
+                for c in cast or [] if isinstance(c, dict)]
+    payload = {
+        "series": rows(series_cast,
+                       ("id", "name", "character", "profile_path")),
+        "douban_present": bool(douban_present),
+        "douban": rows(douban_actors, ("name", "latin_name", "character")),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+RECHECK_MAX_AGE_DAYS = 90
+RECHECK_UNCHANGED_LIMIT = 3
+
+
+class SourceRecheckStore:
+    """源头补全复查队列，存插件数据 source_recheck，上限 2000 条。
+
+    结构 {seeded_at, items:{key:row}, recent:[最近补全记录]}；
+    row 含类型/tmdb/标题/imdb/豆瓣 id/首次入队/最近检查/源头
+    指纹/尝试/连续无变化/豆瓣是否已到。
+    """
+
+    def __init__(self, data: Optional[dict] = None, max_entries: int = 2000):
+        data = data if isinstance(data, dict) else {}
+        self.seeded_at = int(data.get("seeded_at") or 0)
+        self.items: Dict[str, dict] = {
+            k: dict(v) for k, v in (data.get("items") or {}).items()
+            if isinstance(v, dict)}
+        self.recent: List[dict] = [dict(r) for r in data.get("recent") or []
+                                   if isinstance(r, dict)][:10]
+        self.max_entries = max(1, int(max_entries or 2000))
+
+    def upsert(self, key: str, media_type: str, tmdb_id: Any,
+               title: str = "", imdb_id: str = "", douban_id: str = "",
+               now: Optional[float] = None) -> dict:
+        now = int(now or time.time())
+        row = self.items.get(key) or {
+            "key": key, "media_type": media_type, "tmdb_id": str(tmdb_id),
+            "title": "", "imdb_id": "", "douban_id": "",
+            "first_at": now, "last_check": 0, "attempts": 0,
+            "unchanged_count": 0, "source_fp": "", "douban_present": False,
+        }
+        if title:
+            row["title"] = title
+        if imdb_id:
+            row["imdb_id"] = imdb_id
+        if douban_id:
+            row["douban_id"] = str(douban_id)
+        self.items[key] = row
+        if len(self.items) > self.max_entries:
+            oldest = sorted(self.items.items(),
+                            key=lambda kv: int(kv[1].get("first_at") or 0))
+            for old_key, _ in oldest[:len(self.items) - self.max_entries]:
+                if old_key != key:
+                    self.items.pop(old_key, None)
+        return row
+
+    def remove(self, key: str):
+        self.items.pop(key, None)
+
+    def record_recent(self, entry: dict):
+        self.recent.insert(0, {
+            "at": int(entry.get("at") or time.time()),
+            "key": str(entry.get("key") or ""),
+            "title": str(entry.get("title") or ""),
+            "added": max(0, int(entry.get("added") or 0)),
+            "upgraded": max(0, int(entry.get("upgraded") or 0)),
+        })
+        del self.recent[10:]
+
+    def dump(self) -> dict:
+        return {"seeded_at": self.seeded_at, "items": self.items,
+                "recent": self.recent}
+
+
+def recheck_decision(row: dict, now: float, source_fp: str,
+                     douban_present: bool) -> str:
+    """复查判定：expire（满 90 天）/ unchanged（源头没变）/
+    merge（源头变化待合并）。连续无变化退出由调用方计数判定。"""
+    first_at = float(row.get("first_at") or now)
+    if now - first_at >= RECHECK_MAX_AGE_DAYS * 86400:
+        return "expire"
+    if row.get("source_fp") and row.get("source_fp") == source_fp:
+        return "unchanged"
+    return "merge"
 
 
 class MemoCache:
@@ -996,6 +1340,23 @@ def build_data_page(status: dict) -> List[dict]:
         f"英文残留 {last.get('people_residual', 0)}"
         + (f"｜错误 {truncate_text(last.get('error'), 40)}"
            if last.get("error") else ""))
+    recheck = status.get("source_recheck") or {}
+    recheck_rows = [[
+        _fmt_ts(r.get("at")),
+        truncate_text(r.get("title") or r.get("key"), 18),
+        str(r.get("added", 0)),
+        str(r.get("upgraded", 0)),
+    ] for r in (recheck.get("recent") or [])[:10]]
+    recheck_section = _section("源头补全", [
+        {"component": "div", "props": {"class": "text-body-2 mb-2"},
+         "text": (f"复查队列 {recheck.get('queue_count', 0)} 条"
+                  f"（{'开' if recheck.get('enabled', True) else '关'}，"
+                  f"每日上限 {recheck.get('daily_cap', 20)} 条）。"
+                  "最近补全：")},
+        _table(["时间", "片名", "补人", "补角色"], recheck_rows,
+               nowrap_cols=(0, 2, 3)),
+    ])
+
     health_lines = [
         f"启用：{'是' if status.get('enabled') else '否'}｜"
         f"自动触发：{'开' if status.get('auto_trigger') else '关'}",
@@ -1026,7 +1387,8 @@ def build_data_page(status: dict) -> List[dict]:
     return [{"component": "VCard", "content": [
         {"component": "VCardTitle", "text": "Emby元数据翻译"},
         {"component": "VCardText", "content": [
-            overview, cache_section, history_section, health_section]},
+            overview, cache_section, history_section, recheck_section,
+            health_section]},
     ]}]
 
 
