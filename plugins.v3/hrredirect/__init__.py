@@ -29,11 +29,11 @@ class HRRedirect(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/redirect.png"
     # 插件版本
-    plugin_version = "1.1.10"
+    plugin_version = "1.1.11"
     # 插件作者
     plugin_author = "x421637707"
     # 作者主页
-    author_url = "https://github.com/jxxghp/MoviePilot-Plugins"
+    author_url = "https://github.com/x421637707"
     # 插件配置项ID前缀
     plugin_config_prefix = "hrredirect_"
     # 加载顺序（须早于 downloadsitetag=2，保证先覆盖后追加站点标签）

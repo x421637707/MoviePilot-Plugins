@@ -18,15 +18,15 @@ class SubscribeGroupMod(_PluginBase):
     # 插件名称
     plugin_name = "订阅规则自动填充（X魔改版）"
     # 插件描述
-    plugin_desc = "电视剧下载后自动添加官组等信息到订阅；添加订阅后根据二级分类名称自定义订阅规则。"
+    plugin_desc = "电视剧下载后自动添加官组等信息到订阅；添加订阅后根据二级分类名称自定义订阅规则（基于 thsrite、Seed680 上游魔改）。"
     # 插件图标
     plugin_icon = "teamwork.png"
     # 插件版本
-    plugin_version = "3.0.4"
+    plugin_version = "3.0.5"
     # 插件作者
-    plugin_author = "thsrite,Seed680"
+    plugin_author = "x421637707"
     # 作者主页
-    author_url = "https://github.com/thsrite"
+    author_url = "https://github.com/x421637707"
     # 插件配置项ID前缀
     plugin_config_prefix = "subscribegroupmod_"
     # 加载顺序

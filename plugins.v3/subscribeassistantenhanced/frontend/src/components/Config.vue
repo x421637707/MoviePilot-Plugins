@@ -38,7 +38,7 @@ const emit = defineEmits<{
 emit('layout', { maxWidth: '68rem' })
 
 const README_URL =
-  'https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/subscribeassistantenhanced/README.md'
+  'https://github.com/x421637707/MoviePilot-Plugins/blob/main/plugins.v3/subscribeassistantenhanced/README.md'
 const { draft, changedCount, changedKeys, buildSavePayload } = useConfigDraft(props.initialConfig)
 const instance = getCurrentInstance()
 const locale = computed(() => normalizeLocale(instance?.appContext.config.globalProperties.$i18n?.locale))

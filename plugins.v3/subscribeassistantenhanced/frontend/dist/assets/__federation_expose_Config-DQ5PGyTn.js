@@ -1977,7 +1977,7 @@ const _hoisted_47 = {
 const {computed,getCurrentInstance,onBeforeUnmount,onMounted,ref} = await importShared('vue');
 
 const {useTheme} = await importShared('vuetify');
-const README_URL = "https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/subscribeassistantenhanced/README.md";
+const README_URL = "https://github.com/x421637707/MoviePilot-Plugins/blob/main/plugins.v3/subscribeassistantenhanced/README.md";
 const _sfc_main = /* @__PURE__ */ _defineComponent({
   __name: "Config",
   props: {

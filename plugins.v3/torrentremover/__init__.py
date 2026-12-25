@@ -23,15 +23,15 @@ class TorrentRemover(_PluginBase):
     # 插件名称
     plugin_name = "自动删种（X魔改版）"
     # 插件描述
-    plugin_desc = "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删；H&R 任务做种达标后删除种子及文件；H&R 做种任务上传限速）。"
+    plugin_desc = "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删；H&R 任务做种达标后删除种子及文件；H&R 做种任务上传限速）（基于 jxxghp 官方版魔改）。"
     # 插件图标
     plugin_icon = "delete.jpg"
     # 插件版本
-    plugin_version = "2.6"
+    plugin_version = "2.7"
     # 插件作者
-    plugin_author = "jxxghp"
+    plugin_author = "x421637707"
     # 作者主页
-    author_url = "https://github.com/jxxghp"
+    author_url = "https://github.com/x421637707"
     # 插件配置项ID前缀
     plugin_config_prefix = "torrentremover_"
     # 加载顺序

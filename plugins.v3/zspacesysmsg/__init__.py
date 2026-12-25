@@ -20,15 +20,15 @@ class ZspaceSysMsg(_PluginBase):
     # 插件名称
     plugin_name = "极空间系统通知（X魔改版）"
     # 插件描述
-    plugin_desc = "将极空间系统消息推送到MP的消息渠道"
+    plugin_desc = "将极空间系统消息推送到MP的消息渠道（基于 gxterry 上游魔改）"
     # 插件图标
     plugin_icon = "Zspace_A.png"
     # 插件版本
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     # 插件作者
-    plugin_author = "gxterry"
+    plugin_author = "x421637707"
     # 作者主页
-    author_url = "https://github.com/gxterry"
+    author_url = "https://github.com/x421637707"
     # 插件配置项ID前缀
     plugin_config_prefix = "zspacesysmsg_"
     # 加载顺序

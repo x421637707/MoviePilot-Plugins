@@ -3,7 +3,7 @@
     "name": "H&R助手",
     "description": "命中 H&R（Hit & Run）规则的资源自动改走所选下载目录，标签覆盖为 H&R 标签 + MP 识别标签组合、可选通知",
     "labels": "下载,H&R,标签,目录,通知",
-    "version": "1.1.10",
+    "version": "1.1.11",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/redirect.png",
     "author": "x421637707",
     "level": 1,
@@ -19,16 +19,17 @@
       "v1.1.7": "标签覆盖保留 MoviePilot 识别标签：最终标签 = H&R 标签 + 系统设置 TORRENT_TAG 拆分的识别标签（去空去重），修复覆盖标签后下载完成不触发自动整理的问题",
       "v1.1.8": "回退 v1.1.7 标签保留行为，恢复整体覆盖（仅 H&R 标签）：与 Signal 媒体融合自动删种的 mponly 筛选冲突，保留 moviepilot 标签会导致 H&R 做种任务被自动删除；整理触发问题待后续另行方案解决",
       "v1.1.9": "恢复 v1.1.7 双标签行为（H&R 标签 + MP 识别标签，去空去重保序）：冲突根源已消除——Signal 删种模块已关闭，TorrentRemover 已支持排除标签（H&R 已预填），且自动整理只扫描带识别标签的任务，保留该标签可同时修复下载完成不触发整理的问题",
-      "v1.1.10": "插件更名为「H&R助手」，去掉（X魔改版）后缀，功能不变"
+      "v1.1.10": "插件更名为「H&R助手」，去掉（X魔改版）后缀，功能不变",
+      "v1.1.11": "作者署名统一为 x421637707（显示作者与头像），功能无改动"
     }
   },
   "FollowUp": {
     "name": "续作跟进（X魔改版）",
-    "description": "根据媒体库或订阅历史检查系列续作并通知订阅",
+    "description": "根据媒体库或订阅历史检查系列续作并通知订阅（基于 Attente 上游魔改）",
     "labels": "订阅",
-    "version": "3.1.3",
+    "version": "3.1.4",
     "icon": "",
-    "author": "Attente",
+    "author": "x421637707",
     "level": 2,
     "history": {
       "v3.1.2": "恢复本地版两处健壮性修复：未配置媒体服务器时 get_media_server_items 返回空集合（此前返回 None，跟进任务在 union 时崩溃）；媒体库条目与订阅历史统一用 resolve_media_identity / normalize_media_source 解析 TMDB 身份，避免字段形态差异漏判",
@@ -38,41 +39,44 @@
       "v1.6.0": "本地维护版：同步本地仓源码版本号至 1.6.0",
       "v1.2.4": "订阅开始集数优化：优先使用 next_episode_to_air 中的 episode_number 作为 start_episode，确保订阅从即将播出的集数开始，而不是从订阅历史计算",
       "v1.2.3": "修复 v3 下 _filter_media 仍用 tmdbid 调用 recognize_media 导致的定时任务崩溃：改为成对传 media_source=MediaSource.TMDB + media_id=str(tmdbid)",
-      "v1.2.2": "本地维护版：适配 MoviePilot v3 统一媒体身份（media_source + media_id），修复 Subscribe/SubscribeHistory 表已删除 tmdbid 列导致的定时任务崩溃；订阅历史改用 SubscribeHistoryOper 分页查询；媒体库条目改用 resolve_media_identity 取 TMDB ID；订阅写入改用统一身份字段"
+      "v1.2.2": "本地维护版：适配 MoviePilot v3 统一媒体身份（media_source + media_id），修复 Subscribe/SubscribeHistory 表已删除 tmdbid 列导致的定时任务崩溃；订阅历史改用 SubscribeHistoryOper 分页查询；媒体库条目改用 resolve_media_identity 取 TMDB ID；订阅写入改用统一身份字段",
+      "v3.1.4": "作者署名统一为 x421637707（显示作者与头像），原作者（Attente）保留在说明中；功能无改动"
     }
   },
   "ZspaceSysMsg": {
     "name": "极空间系统通知（X魔改版）",
-    "description": "将极空间系统消息推送到MP的消息渠道",
+    "description": "将极空间系统消息推送到MP的消息渠道（基于 gxterry 上游魔改）",
     "labels": "通知",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "icon": "Zspace_A.png",
-    "author": "gxterry",
+    "author": "x421637707",
     "level": 1,
     "history": {
-      "v1.1.0": "本地维护版：修复 v3 下 RequestUtils.cookie_parse 不存在（改用 app.adapters.network.http.cookie_parse）；修复 cookie['token'] 键不存在（极空间新固件使用 zenithtoken）；将 cookie 解析移入 try/except 避免异常被 APScheduler 静默吞掉；增加未配置/无 token 的明确日志"
+      "v1.1.0": "本地维护版：修复 v3 下 RequestUtils.cookie_parse 不存在（改用 app.adapters.network.http.cookie_parse）；修复 cookie['token'] 键不存在（极空间新固件使用 zenithtoken）；将 cookie 解析移入 try/except 避免异常被 APScheduler 静默吞掉；增加未配置/无 token 的明确日志",
+      "v1.1.1": "作者署名统一为 x421637707（显示作者与头像），原作者（gxterry）保留在说明中；功能无改动"
     }
   },
   "SubscribeGroupMod": {
     "name": "订阅规则自动填充（X魔改版）",
-    "description": "电视剧下载后自动添加官组等信息到订阅；添加订阅后根据二级分类名称自定义订阅规则。",
+    "description": "电视剧下载后自动添加官组等信息到订阅；添加订阅后根据二级分类名称自定义订阅规则（基于 thsrite、Seed680 上游魔改）。",
     "labels": "订阅",
-    "version": "3.0.4",
+    "version": "3.0.5",
     "icon": "teamwork.png",
-    "author": "thsrite,Seed680",
+    "author": "x421637707",
     "level": 2,
     "history": {
       "v3.0.4": "插件更名为「订阅规则自动填充（X魔改版）」，与 H&R助手（X魔改版）命名风格统一",
       "v3.0.3": "特效填充重构：resource_effect 归一化为 MP 规范特效值（杜比视界/全景声/HDR/SDR），识别失败不再透传原值；HQ 高码率指纹并入进阶-包含关键词；制作组/流媒体平台合并为多重前瞻 include 并转义特殊字符；落库前校验填充值正则合法性；手动配置特效识别失败保留原值",
       "v3.0.2": "本地维护版：从 GitHub 版 v3.0.1 接管为本地维护，升级时不会被覆盖",
-      "v3.0.1": "作者原版"
+      "v3.0.1": "作者原版",
+      "v3.0.5": "作者署名统一为 x421637707（显示作者与头像），原作者（thsrite、Seed680）保留在说明中；功能无改动"
     }
   },
   "TorrentRemover": {
     "name": "自动删种（X魔改版）",
-    "description": "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删；H&R 任务做种达标后删除种子及文件；H&R 做种任务上传限速）。",
+    "description": "自动删除下载器中的下载任务（本地魔改：新增排除标签，命中则跳过不删；H&R 任务做种达标后删除种子及文件；H&R 做种任务上传限速）（基于 jxxghp 官方版魔改）。",
     "labels": "下载器,删种,排除标签",
-    "version": "2.6",
+    "version": "2.7",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/delete.jpg",
     "author": "x421637707",
     "level": 2,
@@ -80,7 +84,8 @@
       "v2.6": "本地魔改：新增「H&R 做种限速」——带 H&R 标签且已是做种状态的任务，上传限速到配置值（KB/s，自定义输入，默认 100，留空不限速）；已限到目标值的不重复设置；每轮扫描时执行，与删种动作无关",
       "v2.5": "本地魔改：新增「H&R 达标删种及文件」——带 H&R 标签的任务做种满配置时长（小时，自定义输入，留空不启用）后直接删除种子及文件；只看做种时长与是否完成，不看分享率；未达标继续受排除标签保护",
       "v2.4": "本地魔改（基于 jxxghp 官方 v2.3）：新增「排除标签」——任务带任一排除标签时跳过不删（qB 读 tags 逗号分隔字符串、TR 读 labels 列表，逐任务匹配阶段判断，解析异常按跳过处理，宁可漏删不误删）；设置页新增排除标签输入框；典型场景：H&R 做种任务不被自动删种",
-      "v2.3": "作者原版（jxxghp）"
+      "v2.3": "作者原版（jxxghp）",
+      "v2.7": "作者署名统一为 x421637707（显示作者与头像），原作者（jxxghp）保留在说明中；功能无改动"
     }
   },
   "P115StrmHelper": {
@@ -117,11 +122,11 @@
   },
   "SubscribeAssistantEnhanced": {
     "name": "订阅助手（X魔改版）",
-    "description": "多场景管理订阅，实现订阅全生命周期管理（本地维护版：上映/播出暂停规则的 0 改为生效值，关闭改用 -1；电影可选数字发行日判断，并可设置无数字日时的推算间隔）。",
+    "description": "多场景管理订阅，实现订阅全生命周期管理（本地维护版：上映/播出暂停规则的 0 改为生效值，关闭改用 -1；电影可选数字发行日判断，并可设置无数字日时的推算间隔）（基于 InfinityPacer 上游魔改）。",
     "labels": "订阅,暂停,洗版",
-    "version": "0.8.3",
+    "version": "0.8.4",
     "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png",
-    "author": "InfinityPacer",
+    "author": "x421637707",
     "level": 1,
     "system_version": ">=3.3.6",
     "release": false,
@@ -136,7 +141,8 @@
       "v0.7.18": "本地维护版：新增「无数字发行日推算间隔（天）」（默认 0 表示不推算）。开启数字发行日判断后，若 TMDB 没有数字发行日期，则按院线上映日期加该间隔天数推算数字发行日，提示文案显示「推算数字发行日期」；间隔为 0 时仍直接使用院线上映日期。前后端与 README 同步更新",
       "v0.7.17": "本地维护版：新增「电影使用数字发行日判断」（默认开启），电影上映前暂停与无下载处理改用上映锚点——开启时取 TMDB 数字发行日期（type=4，优先 CN、US 最早一条），取不到时回退院线上映日期；关闭时只用院线上映日期。暂停与无下载提示文案随锚点显示「数字发行日期」或「上映日期」，前后端与 README 同步更新",
       "v0.7.16": "本地维护版：即将播出暂停天数、电影上映暂停天数、剧集上映暂停天数的 0 改为生效值——窗口收敛到上映/开播/下一集播出当日，当日即恢复搜索；关闭规则改用负数（-1）。播出间隔暂停延迟天数保持 0 表示不延迟，仅同步提示文案。前后端与 README 同步更新",
-      "v0.7.15": "修复「跳过近期删除资源」在 TTG 等站点跨 RSS 与搜索链接格式不一致时删除指纹失效且同哈希重复删除覆盖旧记录的问题（#487），选源阶段改为优先按主程序规范化资源身份匹配，并在提交下载器前通过 ResourceSubmit 事件按真实 info_hash 二次校验；最低主程序版本调整为 v3.2.14"
+      "v0.7.15": "修复「跳过近期删除资源」在 TTG 等站点跨 RSS 与搜索链接格式不一致时删除指纹失效且同哈希重复删除覆盖旧记录的问题（#487），选源阶段改为优先按主程序规范化资源身份匹配，并在提交下载器前通过 ResourceSubmit 事件按真实 info_hash 二次校验；最低主程序版本调整为 v3.2.14",
+      "v0.8.4": "作者署名统一为 x421637707（显示作者与头像），原作者（InfinityPacer）保留在说明中；功能无改动"
     }
   },
   "MediaServerNotifyPlus": {
