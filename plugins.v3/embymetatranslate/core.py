@@ -337,6 +337,14 @@ class RetryState:
     def record_success(self, key: str):
         self.data.pop(key, None)
 
+    def cooling_count(self, now: Optional[float] = None) -> int:
+        """当前处于重试冷却（尝试达上限且未过冷却期）的条目数。"""
+        now = time.time() if now is None else now
+        return sum(
+            1 for row in self.data.values()
+            if int(row.get("attempts") or 0) >= self.max_attempts
+            and now - float(row.get("last_at") or 0) < self.cooldown)
+
     def dump(self) -> dict:
         return self.data
 
@@ -654,3 +662,292 @@ class EventMerger:
         st["scheduled"] = False
         st["done"] |= pairs
         return pairs
+
+
+# ---------- 1.0.5 数据页：累计统计 / 处理记录 / 缓存统计 ----------
+
+class StatsStore:
+    """累计计数器，存插件数据；1.0.5 上线后开始计，不编造历史累计。
+
+    changed_total=累计更新词条（process 结果 changed 总和，含删除计数，
+    与结果口径一致）；people_renamed_total=People 累计改名；
+    skipped_total=指纹跳过次数（仅 skipped is True，people_only/
+    refresh_only 不算整条跳过）。同一 process 结果只 record 一次，
+    调用方在每个返回路径走统一收尾，避免 scan/事件重复累加。
+    """
+
+    def __init__(self, data: Optional[dict] = None):
+        self.data: Dict[str, Any] = dict(data or {})
+        if not self.data.get("since"):
+            self.data["since"] = int(time.time())
+        for k in ("changed_total", "people_renamed_total", "skipped_total"):
+            self.data[k] = max(0, int(self.data.get(k) or 0))
+
+    def record_result(self, result: dict):
+        if not isinstance(result, dict):
+            return
+        self.data["changed_total"] += max(0, int(result.get("changed") or 0))
+        self.data["people_renamed_total"] += max(
+            0, int(result.get("people_updated") or 0))
+        if result.get("skipped") is True:
+            self.data["skipped_total"] += 1
+
+    def dump(self) -> dict:
+        return dict(self.data)
+
+
+class HistoryStore:
+    """最近处理记录，存插件数据，上限 50 条滚动（新在前）。"""
+
+    def __init__(self, data: Optional[list] = None, max_entries: int = 50):
+        self.max_entries = max(1, int(max_entries or 50))
+        rows = [r for r in (data or []) if isinstance(r, dict)]
+        self.data: List[dict] = rows[:self.max_entries]
+
+    def record(self, entry: dict):
+        row = {
+            "at": int(entry.get("at") or time.time()),
+            "key": str(entry.get("key") or ""),
+            "media_type": str(entry.get("media_type") or ""),
+            "tmdb_id": str(entry.get("tmdb_id") or ""),
+            "title": str(entry.get("title") or ""),
+            "changed": max(0, int(entry.get("changed") or 0)),
+            "skipped": entry.get("skipped") or False,
+            "people_updated": max(0, int(entry.get("people_updated") or 0)),
+            "people_residual": max(0, int(entry.get("people_residual") or 0)),
+            "ok": bool(entry.get("ok", True)),
+            "error": str(entry.get("error") or "")[:200],
+        }
+        self.data.insert(0, row)
+        del self.data[self.max_entries:]
+
+    def dump(self) -> list:
+        return list(self.data)
+
+
+def truncate_text(text: Any, limit: int = 40) -> str:
+    t = str(text or "").replace("\n", " ").strip()
+    limit = max(4, int(limit or 40))
+    return t if len(t) <= limit else t[:limit - 1] + "…"
+
+
+def cache_stats(cache_data: Optional[dict], recent_limit: int = 20) -> dict:
+    """翻译缓存统计：总量/来源分布/命中总数/命中率/最近更新词条。
+
+    命中率口径 = 命中总次数 / (命中总次数 + 缓存条数)，即每次
+    「查缓存」里命中既有词条的占比近似（新增条数以现存条数计，
+    历史删除不追溯）；无数据时为 0。
+    """
+    data = cache_data or {}
+    by_engine: Dict[str, int] = {}
+    hits_total = 0
+    rows = []
+    for original, row in data.items():
+        if not isinstance(row, dict):
+            continue
+        engine = str(row.get("engine") or "unknown")
+        by_engine[engine] = by_engine.get(engine, 0) + 1
+        hits = max(0, int(row.get("hit_count") or 0))
+        hits_total += hits
+        rows.append({
+            "original": truncate_text(original, 60),
+            "translated": truncate_text(row.get("translated"), 60),
+            "engine": engine,
+            "hit_count": hits,
+            "updated_at": int(row.get("updated_at") or 0),
+        })
+    total = len(rows)
+    denom = hits_total + total
+    rows.sort(key=lambda r: (r["updated_at"], r["hit_count"]), reverse=True)
+    return {
+        "total": total,
+        "hits_total": hits_total,
+        "hit_rate": round(hits_total / denom, 4) if denom else 0.0,
+        "by_engine": by_engine,
+        "recent": rows[:max(0, int(recent_limit or 20))],
+    }
+
+
+def _fmt_ts(ts: Any, with_year: bool = False) -> str:
+    try:
+        ts = int(ts or 0)
+    except (TypeError, ValueError):
+        ts = 0
+    if not ts:
+        return "—"
+    return time.strftime("%Y-%m-%d %H:%M" if with_year else "%m-%d %H:%M",
+                         time.localtime(ts))
+
+
+def _fmt_date(ts: Any) -> str:
+    try:
+        ts = int(ts or 0)
+    except (TypeError, ValueError):
+        ts = 0
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "—"
+
+
+def _stat_card(label: str, value: Any, sub: str = "") -> dict:
+    content = [
+        {"component": "div", "props": {"class": "text-caption text-medium-emphasis"},
+         "text": label},
+        {"component": "div", "props": {"class": "text-h6 font-weight-bold"},
+         "text": str(value)},
+    ]
+    if sub:
+        content.append({"component": "div",
+                        "props": {"class": "text-caption text-medium-emphasis"},
+                        "text": sub})
+    return {"component": "VCol", "props": {"cols": 6, "sm": 4, "md": 2},
+            "content": [{"component": "VCard",
+                         "props": {"variant": "tonal", "class": "h-100"},
+                         "content": [{"component": "VCardText",
+                                      "content": content}]}]}
+
+
+def _section(title: str, content: List[dict]) -> dict:
+    return {"component": "VCard", "props": {"class": "mb-4"},
+            "content": [
+                {"component": "VCardTitle", "text": title},
+                {"component": "VCardText", "content": content},
+            ]}
+
+
+def _table(headers: List[str], rows: List[List[str]],
+           nowrap_cols: Tuple[int, ...] = ()) -> dict:
+    if not rows:
+        return {"component": "div",
+                "props": {"class": "text-body-2 text-medium-emphasis"},
+                "text": "暂无数据"}
+
+    def cell(tag: str, idx: int, text: str) -> dict:
+        # 小列不换行防手机端表头竖排，表格整体横向滚动
+        wrap = "text-no-wrap" if idx in nowrap_cols else "text-wrap"
+        return {"component": tag,
+                "props": {"class": f"text-start text-caption {wrap}"},
+                "text": str(text)}
+
+    return {"component": "VTable",
+            "props": {"hover": True, "density": "compact"},
+            "content": [
+                {"component": "thead", "content": [
+                    {"component": "tr", "content": [
+                        cell("th", i, h) for i, h in enumerate(headers)]}]},
+                {"component": "tbody", "content": [
+                    {"component": "tr", "content": [
+                        cell("td", i, c) for i, c in enumerate(row)]}
+                    for row in rows]},
+            ]}
+
+
+def build_data_page(status: dict) -> List[dict]:
+    """数据页组件 JSON（纯函数可单测）：概览/缓存/记录/健康四部分。"""
+    stats = status.get("stats") or {}
+    cache = status.get("cache") or {}
+    history = status.get("history") or []
+    health = status.get("health") or {}
+    last = (status.get("status") or {}).get("last_result") or {}
+    last_item = (status.get("status") or {}).get("last_item") or "无"
+    by_engine = cache.get("by_engine") or {}
+    engine_text = "｜".join(
+        f"{label} {by_engine.get(name, 0)}"
+        for name, label in (("ai", "AI"), ("douban", "豆瓣")))
+    if by_engine.get("unknown"):
+        engine_text += f"｜未知 {by_engine['unknown']}"
+    hit_rate = float(cache.get("hit_rate") or 0)
+    since = _fmt_date(stats.get("since"))
+
+    overview = {"component": "VRow", "content": [
+        _stat_card("已处理条目", status.get("processed_count", 0), "指纹记录数"),
+        _stat_card("累计更新词条", stats.get("changed_total", 0),
+                   f"统计自 {since}"),
+        _stat_card("翻译缓存", cache.get("total", 0), engine_text),
+        _stat_card("缓存命中", cache.get("hits_total", 0),
+                   f"命中率 {hit_rate:.1%}"),
+        _stat_card("People 累计改名", stats.get("people_renamed_total", 0),
+                   f"统计自 {since}"),
+        _stat_card("指纹跳过", stats.get("skipped_total", 0),
+                   f"统计自 {since}"),
+    ]}
+
+    cache_rows = [[
+        truncate_text(r.get("original"), 28),
+        truncate_text(r.get("translated"), 28),
+        {"ai": "AI", "douban": "豆瓣"}.get(r.get("engine"), r.get("engine") or "—"),
+        str(r.get("hit_count", 0)),
+        _fmt_ts(r.get("updated_at")),
+    ] for r in (cache.get("recent") or [])[:20]]
+    cache_section = _section("翻译缓存", [
+        {"component": "div", "props": {"class": "text-body-2 mb-2"},
+         "text": (f"共 {cache.get('total', 0)} 条（{engine_text}），"
+                  f"命中 {cache.get('hits_total', 0)} 次，"
+                  f"命中率 {hit_rate:.1%}"
+                  "（命中次数/(命中次数+缓存条数)）。最近更新 20 条：")},
+        _table(["原文", "译文", "来源", "命中", "更新"], cache_rows,
+               nowrap_cols=(2, 3, 4)),
+    ])
+
+    def _skip_text(row: dict) -> str:
+        if not row.get("ok", True):
+            return "失败"
+        skipped = row.get("skipped")
+        if skipped is True:
+            return "是"
+        if skipped == "people_only":
+            return "补改名"
+        if skipped == "refresh_only":
+            return "补刷新"
+        return "否"
+
+    history_rows = [[
+        _fmt_ts(r.get("at")),
+        truncate_text(r.get("title") or r.get("key"), 18),
+        {"movie": "电影", "tv": "剧集"}.get(r.get("media_type"),
+                                            r.get("media_type") or "—"),
+        str(r.get("changed", 0)),
+        _skip_text(r),
+        str(r.get("people_residual", 0)),
+    ] for r in history[:20]]
+    history_section = _section("最近处理记录", [
+        _table(["时间", "片名", "类型", "改动", "跳过", "英文残留"],
+               history_rows, nowrap_cols=(0, 2, 3, 4, 5)),
+    ])
+
+    libraries = health.get("libraries") or status.get("libraries") or []
+    library_names = health.get("library_names") or []
+    library_text = ("、".join(str(x) for x in library_names)
+                    if library_names else f"{len(libraries)} 个")
+    last_text = (
+        f"{last_item}｜改动 {last.get('changed', 0)}｜"
+        f"跳过 {_skip_text({'ok': last.get('ok', True), 'skipped': last.get('skipped')})}｜"
+        f"英文残留 {last.get('people_residual', 0)}"
+        + (f"｜错误 {truncate_text(last.get('error'), 40)}"
+           if last.get("error") else ""))
+    health_lines = [
+        f"启用：{'是' if status.get('enabled') else '否'}｜"
+        f"自动触发：{'开' if status.get('auto_trigger') else '关'}",
+        f"cachepro 自检：{status.get('cachepro_message') or '—'}",
+        f"已选媒体库：{library_text}",
+        f"每日增量 Cron：{health.get('daily_cron') or '—'}",
+        f"重试冷却中：{health.get('retry_cooling', 0)} 条"
+        f"（重试记录共 {health.get('retry_total', 0)} 条）",
+        f"最近一次处理：{last_text}",
+        "手动扫描：POST /api/v1/plugin/EmbyMetaTranslate/scan（带上限）",
+    ]
+    health_section = _section("健康状态", [
+        {"component": "div", "props": {"class": "text-body-2"},
+         "text": line} for line in health_lines])
+
+    return [{"component": "VCard", "content": [
+        {"component": "VCardTitle", "text": "Emby元数据翻译"},
+        {"component": "VAlert", "props": {
+            "type": "success" if status.get("cachepro_writable") else "warning",
+            "variant": "tonal", "class": "ma-4",
+            "title": "⚠️ 注意事项：需挂载神医元数据缓存根目录",
+            "text": (status.get("cachepro_message")
+                     if status.get("cachepro_writable") else
+                     CACHEPRO_MOUNT_HINT + "当前自检："
+                     + str(status.get("cachepro_message") or ""))}},
+        {"component": "VCardText", "content": [
+            overview, cache_section, history_section, health_section]},
+    ]}]

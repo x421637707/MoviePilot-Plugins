@@ -23,10 +23,10 @@ from app.schemas import NotificationType
 from app.schemas.types import EventType
 
 from .core import (
-    CACHEPRO_MOUNT_HINT, EventMerger, MemoCache, ProcessedStore,
-    RetryState, TranslationCache,
-    apply_episode_translations, build_episode_override,
-    build_movie_override, cachepro_check,
+    CACHEPRO_MOUNT_HINT, EventMerger, HistoryStore, MemoCache,
+    ProcessedStore, RetryState, StatsStore, TranslationCache,
+    apply_episode_translations, build_data_page, build_episode_override,
+    build_movie_override, cache_stats, cachepro_check,
     apply_movie_translations, build_person_payload, cap_items, chunked,
     collect_episode_texts,
     collect_movie_texts, config_signature, files_fingerprint,
@@ -66,7 +66,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介，写入神医 cachepro override 并回写 Emby 演职人员；增量触发、带上限，与老 ETK 双跑对照。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.4"
+    plugin_version = "1.0.5"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -89,6 +89,9 @@ class EmbyMetaTranslate(_PluginBase):
             cfg.update({k: v for k, v in config.items() if k in _DEFAULTS})
         self._cfg = cfg
         self._status = self.get_data("status") or {}
+        # 1.0.5 累计统计自上线后开始计：首次初始化落盘统计起始时间
+        if not self.get_data("stats"):
+            self.save_data("stats", StatsStore().dump())
 
     def get_state(self) -> bool:
         return bool(self._cfg.get("enabled"))
@@ -102,13 +105,55 @@ class EmbyMetaTranslate(_PluginBase):
     def _processed(self) -> ProcessedStore:
         return ProcessedStore(self.get_data("processed") or {})
 
-    def _save_state(self, cache: TranslationCache, retry: RetryState,
-                    processed: Optional[ProcessedStore] = None):
-        self.save_data("translation_cache", cache.dump())
-        self.save_data("retry_state", retry.dump())
+    def _stats(self) -> StatsStore:
+        return StatsStore(self.get_data("stats") or {})
+
+    def _history(self) -> HistoryStore:
+        return HistoryStore(self.get_data("history") or [])
+
+    def _save_state(self, cache: Optional[TranslationCache] = None,
+                    retry: Optional[RetryState] = None,
+                    processed: Optional[ProcessedStore] = None,
+                    stats: Optional[StatsStore] = None,
+                    history: Optional[HistoryStore] = None):
+        if cache is not None:
+            self.save_data("translation_cache", cache.dump())
+        if retry is not None:
+            self.save_data("retry_state", retry.dump())
         if processed is not None:
             self.save_data("processed", processed.dump())
+        if stats is not None:
+            self.save_data("stats", stats.dump())
+        if history is not None:
+            self.save_data("history", history.dump())
         self.save_data("status", self._status)
+
+    def _finish_process(self, result: dict, key: str, media_type: Any,
+                        tmdb_id: Any, title: str,
+                        cache: Optional[TranslationCache] = None,
+                        retry: Optional[RetryState] = None,
+                        processed: Optional[ProcessedStore] = None) -> dict:
+        """process_item 统一收尾：累计统计 + 最近记录 + 状态落盘。
+
+        每个返回路径只走一次，scan/事件/手动都经 process_item，
+        计数不重复累加。
+        """
+        stats, history = self._stats(), self._history()
+        stats.record_result(result)
+        history.record({
+            "key": key, "media_type": media_type, "tmdb_id": tmdb_id,
+            "title": title or result.get("title") or "",
+            "changed": result.get("changed") or 0,
+            "skipped": result.get("skipped") or False,
+            "people_updated": result.get("people_updated") or 0,
+            "people_residual": result.get("people_residual") or 0,
+            "ok": result.get("ok", True),
+            "error": result.get("error") or "",
+        })
+        self._status = {"last_run": int(time.time()), "last_item": key,
+                        "last_result": result}
+        self._save_state(cache, retry, processed, stats, history)
+        return result
 
     # ---------- Emby ----------
     def _emby(self) -> Tuple[str, str, str]:
@@ -465,17 +510,22 @@ class EmbyMetaTranslate(_PluginBase):
         changed=0 且非新建不刷新（无指纹时先走一轮 People 确认残留
         并建指纹，之后零调用）；剧集 TMDB/豆瓣一次处理内去重。
         """
+        raw_type = media_type
         media_type = normalize_media_type(media_type)
         if not media_type or not tmdb_id:
-            return {"ok": False, "changed": 0,
-                    "error": f"媒体类型无法判定或缺 tmdb_id：{media_type}/{tmdb_id}"}
+            return self._finish_process(
+                {"ok": False, "changed": 0,
+                 "error": f"媒体类型无法判定或缺 tmdb_id：{raw_type}/{tmdb_id}"},
+                f"{raw_type}:{tmdb_id}", raw_type, tmdb_id, title)
         cachepro = (self._cfg.get("cachepro_path") or "/emby-cachepro").strip()
         root = Path(cachepro)
         check = cachepro_check(cachepro)
         if not check["writable"]:
             msg = check["message"]
             logger.error(f"[Emby元数据翻译] {msg}")
-            return {"ok": False, "error": msg, "changed": 0}
+            return self._finish_process(
+                {"ok": False, "error": msg, "changed": 0},
+                f"{media_type}:{tmdb_id}", media_type, tmdb_id, title)
         cache, retry, processed = self._cache(), self._retry(), self._processed()
         key = f"{media_type}:{tmdb_id}"
         cfg_sig = config_signature(self._cfg)
@@ -486,6 +536,7 @@ class EmbyMetaTranslate(_PluginBase):
         calls = {"douban": 0, "tmdb": 0}
         backup_root = root / "override" / ".embymetatranslate-backup"
         total_changed, people_all, files, created, skipped_new = 0, [], 0, [], 0
+        people_done = 0
         result: Dict[str, Any] = {}
         try:
             # 目标路径清单先定（不触发 TMDB/豆瓣），供指纹判定
@@ -525,10 +576,9 @@ class EmbyMetaTranslate(_PluginBase):
                           "people_updated": 0, "people_residual": 0,
                           "refreshed": False, "skipped": True, "title": title}
                 logger.debug(f"[Emby元数据翻译] 已处理跳过 {key} {title}")
-                self._status = {"last_run": int(time.time()), "last_item": key,
-                                "last_result": result}
-                self._save_state(cache, retry, processed)
-                return result
+                return self._finish_process(
+                    result, key, media_type, tmdb_id, title,
+                    cache, retry, processed)
             if action in ("people_only", "refresh_only"):
                 people_done, residual, refreshed = 0, 0, True
                 if action == "people_only":
@@ -551,12 +601,13 @@ class EmbyMetaTranslate(_PluginBase):
                           "people_residual": residual,
                           "refreshed": refreshed, "skipped": action,
                           "title": title}
-                self._status = {"last_run": int(time.time()), "last_item": key,
-                                "last_result": result}
-                self._save_state(cache, retry, processed)
-                return result
+                return self._finish_process(
+                    result, key, media_type, tmdb_id, title,
+                    cache, retry, processed)
             if not retry.should_try(key):
-                return {"ok": False, "error": "重试冷却中", "changed": 0}
+                return self._finish_process(
+                    {"ok": False, "error": "重试冷却中", "changed": 0},
+                    key, media_type, tmdb_id, title, cache, retry, processed)
             # 全流程：缺文件才自建（TMDB/豆瓣经 ctx 去重）
             targets: List[Tuple[Path, Optional[dict]]] = []
             for path in target_paths:
@@ -640,12 +691,10 @@ class EmbyMetaTranslate(_PluginBase):
         except Exception as err:
             retry.record_failure(key, str(err))
             result = {"ok": False, "error": str(err), "changed": total_changed,
-                      "created": created}
+                      "people_updated": people_done, "created": created}
             logger.error(f"[Emby元数据翻译] 处理 {key} 失败：{err}")
-        self._status = {"last_run": int(time.time()), "last_item": key,
-                        "last_result": result}
-        self._save_state(cache, retry, processed)
-        return result
+        return self._finish_process(result, key, media_type, tmdb_id, title,
+                                    cache, retry, processed)
 
     # ---------- 扫描 ----------
     def scan_recent(self, cap: int, days: int) -> dict:
@@ -786,6 +835,7 @@ class EmbyMetaTranslate(_PluginBase):
     def api_status(self):
         cachepro = (self._cfg.get("cachepro_path") or "/emby-cachepro").strip()
         check = cachepro_check(cachepro)
+        retry = self._retry()
         return {"enabled": self.get_state(),
                 "auto_trigger": bool(self._cfg.get("auto_trigger")),
                 "cachepro": cachepro,
@@ -796,6 +846,15 @@ class EmbyMetaTranslate(_PluginBase):
                 "libraries": self._cfg.get("libraries") or [],
                 "max_actors": int(self._cfg.get("max_actors") or 50),
                 "processed_count": len(self._processed().data),
+                "stats": self._stats().dump(),
+                "cache": cache_stats(self._cache().data),
+                "history": self._history().dump()[:20],
+                "health": {
+                    "daily_cron": self._cfg.get("daily_cron") or "",
+                    "retry_cooling": retry.cooling_count(),
+                    "retry_total": len(retry.data),
+                    "libraries": self._cfg.get("libraries") or [],
+                },
                 "status": self._status}
 
     def api_process(self, payload: dict = None):
@@ -886,31 +945,17 @@ class EmbyMetaTranslate(_PluginBase):
 
     def get_page(self) -> Optional[List[dict]]:
         status = self.api_status()
-        last = status.get("status") or {}
-        lines = [
-            f"启用：{'是' if status['enabled'] else '否'}｜自动触发："
-            f"{'开' if status['auto_trigger'] else '关'}",
-            f"cachepro 自检：{status['cachepro_message']}",
-            f"已选媒体库：{len(status['libraries'])} 个",
-            f"最近处理：{last.get('last_item') or '无'} "
-            f"{json.dumps(last.get('last_result') or {}, ensure_ascii=False)}",
-            "手动扫描：POST /api/v1/plugin/EmbyMetaTranslate/scan（带上限）",
-        ]
-        return [{"component": "VCard", "content": [
-            {"component": "VCardTitle", "content": [{"component": "VCardTitle",
-                                                     "text": "Emby元数据翻译"}]},
-            {"component": "VAlert", "props": {
-                "type": "success" if status["cachepro_writable"] else "warning",
-                "variant": "tonal", "class": "ma-4",
-                "title": "⚠️ 注意事项：需挂载神医元数据缓存根目录",
-                "text": (status["cachepro_message"]
-                         if status["cachepro_writable"] else
-                         CACHEPRO_MOUNT_HINT + "当前自检："
-                         + status["cachepro_message"])}},
-            {"component": "VCardText", "content": [
-                {"component": "div", "props": {"class": "text-body-2"},
-                 "text": line} for line in lines]},
-        ]}]
+        # 已选库 ID 映射为库名展示（查不到回退显示个数）
+        selected = [str(x) for x in status.get("libraries") or []]
+        if selected:
+            try:
+                names = {str(i.get("value")): i.get("title")
+                         for i in self._emby_libraries()}
+                status["health"]["library_names"] = [
+                    names.get(lib, lib) for lib in selected]
+            except Exception as err:
+                logger.warn(f"[Emby元数据翻译] 数据页查库名失败：{err}")
+        return build_data_page(status)
 
     def stop_service(self, ret: Any = None):
         pass
