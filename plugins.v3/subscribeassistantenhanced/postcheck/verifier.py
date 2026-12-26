@@ -246,6 +246,9 @@ class CompletionVerifier:
         if self._notify:
             raw_name = config.get("name")
             name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f"TMDB {tmdbid}"
+            raw_year = config.get("year")
+            year = str(raw_year).strip() if raw_year not in (None, "") else ""
+            title_text = f"{name} ({year})" if year else name
             season = config.get("season", season)
             season_text = f" S{season}" if season is not None else ""
             action_text = "已移除旧洗版订阅并重建订阅" if removed_full_best_version else "已自动重建订阅"
@@ -259,7 +262,7 @@ class CompletionVerifier:
                 media_type=media_type,
             )
             self._notify(
-                f"{name}{season_text} 检测到新增集数（{old_total}→{current_total}），{action_text}",
+                f"{title_text}{season_text} 检测到新增集数（{old_total}→{current_total}），{action_text}",
                 action=action_text,
                 episodes=f"共 {current_total} 集" if current_total else None,
                 extra_fields=[("集数变化", f"{old_total} → {current_total}", False)],
@@ -270,6 +273,7 @@ class CompletionVerifier:
                 season=season,
                 template_vars={
                     "subscribe_name": str(name),
+                    "subscribe_title": str(title_text),
                     "old_total": int(old_total),
                     "current_total": int(current_total),
                     "removed_full_best_version": bool(removed_full_best_version),

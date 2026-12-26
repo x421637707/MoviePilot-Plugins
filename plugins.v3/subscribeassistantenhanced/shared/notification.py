@@ -702,6 +702,7 @@ def build_notification_types() -> List[PluginNotificationType]:
             links=sample_links,
             variables={
                 "subscribe_name": "示例剧集",
+                "subscribe_title": "示例剧集 (2026)",
                 "media_type": "电视剧",
                 "season": 1,
                 "old_total": 12,
