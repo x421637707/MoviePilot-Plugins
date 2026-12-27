@@ -37,7 +37,8 @@ from .core import (
     ProcessedStore, RetryState, StatsStore, TranslationCache,
     apply_episode_translations, build_data_page, build_episode_override,
     build_movie_override, cache_stats, cachepro_check,
-    apply_movie_translations, build_person_payload, cap_items, chunked,
+    apply_movie_translations, build_person_payload, chunked,
+    parse_created_ts, prepare_candidates, run_capped_scan,
     collect_episode_texts,
     collect_movie_texts, config_signature, files_fingerprint,
     library_allowed, needs_translation,
@@ -93,7 +94,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；支持快速/顾问翻译模式与自定义提示词，增量触发、带上限；剧集同步维护整剧/季层演职，演职不完整条目自动排队，源头补齐后混合补全（series 补人、豆瓣缓存补角色）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.9"
+    plugin_version = "1.0.10"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -1488,47 +1489,67 @@ class EmbyMetaTranslate(_PluginBase):
         if not libraries:
             return {"ok": False, "error": "未选择媒体库（默认不处理任何库）"}
         since = time.time() - max(1, days) * 86400
-        candidates = []
+        # 1.0.10：每库取数上限放大到覆盖整个回溯窗口（旧 cap*3 在
+        # 批量入库时截断窗口尾部）；候选全局最旧优先+跨库去重，
+        # 上限只计真正处理的条目，指纹跳过不占名额。
+        fetch_limit = min(2000, max(int(cap or 1) * 10, 500))
+        raw_items = []
+        truncated_libs = 0
         for lib in libraries:
             url = (f"{host}emby/Users/{user}/Items?ParentId={lib}&Recursive=true"
                    f"&IncludeItemTypes=Movie,Series&SortBy=DateCreated&SortOrder=Descending"
-                   f"&Fields=ProviderIds,DateCreated&Limit={cap * 3}&api_key={apikey}")
+                   f"&Fields=ProviderIds,DateCreated&Limit={fetch_limit}&api_key={apikey}")
             try:
                 with RequestUtils().get_res(url) as res:
                     items = (res.json() or {}).get("Items") or [] if res else []
             except Exception as err:
                 logger.warn(f"[Emby元数据翻译] 扫描库 {lib} 失败：{err}")
                 continue
+            if len(items) >= fetch_limit:
+                oldest_ts = parse_created_ts(
+                    (items[-1] or {}).get("DateCreated"))
+                if oldest_ts is None or oldest_ts >= since:
+                    truncated_libs += 1
+                    logger.warn(
+                        f"[Emby元数据翻译] 扫描库 {lib} 取数达上限 "
+                        f"{fetch_limit} 且最旧一条仍在窗口内，"
+                        "窗口尾部可能截断")
             for item in items:
+                created = item.get("DateCreated") or ""
+                ts = parse_created_ts(created)
+                if ts is not None and ts < since:
+                    break  # 库内新到旧，后面只会更旧
                 tmdb = (item.get("ProviderIds") or {}).get("Tmdb")
                 if not tmdb:
                     continue
-                created = item.get("DateCreated") or ""
-                try:
-                    ts = time.mktime(time.strptime(created[:19], "%Y-%m-%dT%H:%M:%S"))
-                except Exception:
-                    ts = time.time()
-                if ts >= since:
-                    candidates.append((
-                        "movie" if item.get("Type") == "Movie" else "tv",
-                        tmdb, item.get("Name") or ""))
-        picked, dropped = cap_items(candidates, cap)
+                raw_items.append({
+                    "media_type": "movie" if item.get("Type") == "Movie"
+                    else "tv",
+                    "tmdb_id": tmdb,
+                    "title": item.get("Name") or "",
+                    "created": created,
+                })
+        candidates = prepare_candidates(raw_items, since)
         item_delay = float(self._cfg.get("item_delay_seconds") or 0)
-        results = []
-        for idx, (t, i, title) in enumerate(picked):
-            if idx and item_delay > 0:
-                time.sleep(item_delay)  # 项目间延迟（对齐 ETK 0.5 秒）
-            results.append(self.process_item(t, i, title))
-        summary = {"ok": True, "candidates": len(candidates), "processed": len(picked),
-                   "skipped": sum(1 for r in results if r.get("skipped")),
+        scan = run_capped_scan(candidates, cap, self.process_item,
+                               item_delay=item_delay)
+        dropped = scan["dropped_by_cap"]
+        summary = {"ok": True, "candidates": scan["candidates"],
+                   "processed": scan["processed"],
+                   "counted": scan["counted"],
+                   "skipped": scan["skipped"],
+                   "skipped_not_counted": scan["skipped_not_counted"],
                    "dropped_by_cap": dropped,
-                   "changed": sum(r.get("changed") or 0 for r in results),
-                   "failed": sum(1 for r in results if not r.get("ok"))}
+                   "changed": scan["changed"],
+                   "failed": scan["failed"],
+                   "fetch_truncated_libs": truncated_libs}
         logger.info(f"[Emby元数据翻译] 增量扫描完成：{summary}")
         if self._cfg.get("notify"):
             self.post_message(mtype=NotificationType.Plugin, title="🎬 Emby元数据翻译",
-                              text=f"处理 {summary['processed']} 条，改动 {summary['changed']} 处，"
+                              text=f"处理 {summary['counted']} 条，改动 {summary['changed']} 处，"
                                    f"失败 {summary['failed']} 条"
+                                   + (f"，已处理跳过 {summary['skipped_not_counted']} 条"
+                                      if summary["skipped_not_counted"] else "")
                                    + (f"，超上限跳过 {dropped} 条" if dropped else ""))
         return summary
 

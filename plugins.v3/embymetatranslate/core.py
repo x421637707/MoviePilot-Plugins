@@ -482,6 +482,115 @@ def cap_items(items: List[Any], cap: int) -> Tuple[List[Any], int]:
     return items[:cap], max(0, len(items) - cap)
 
 
+def parse_created_ts(value: Any) -> Optional[float]:
+    """Emby DateCreated -> epoch 秒（1.0.10 时区修正）。
+
+    Emby 返回 UTC 时间（带 Z 或偏移，如 2026-12-21T03:35:00.0000000Z）。
+    旧版截前 19 位按本地时间 mktime 解析，在 UTC+8 把入库时间算晚
+    8 小时、有效回溯窗口缩水约 8 小时。无时区后缀时按 UTC 解释
+    （Emby 存储口径），解析失败返回 None。
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    from datetime import datetime, timezone
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    # Emby 小数秒可达 7 位，fromisoformat 只认 3/6 位，截到 6 位
+    iso = re.sub(r"\.(\d{6})\d+", r".\1", iso)
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def prepare_candidates(raw_items: List[dict], since_ts: float,
+                       now: Optional[float] = None) -> List[Tuple[str, Any, str]]:
+    """扫描候选归一（1.0.10）：窗口过滤 + 跨库去重 + 最旧优先。
+
+    raw_items 每项 {media_type, tmdb_id, title, created}，created 为
+    Emby DateCreated 原文或 epoch。旧版按库配置顺序拼接、库内新到旧，
+    批量入库时尾部旧条目永远排不到上限内被饿死；现全局按入库时间
+    升序（最旧先处理，先掉出窗口的先救），同 (media_type, tmdb_id)
+    跨库重复只留最早一条。created 解析失败按 now 计（排最后、不丢弃，
+    与旧版行为一致）。
+    """
+    now = time.time() if now is None else now
+    best: Dict[Tuple[str, str], Tuple[float, str, Any, str]] = {}
+    for item in raw_items or []:
+        media_type = item.get("media_type")
+        tmdb_id = item.get("tmdb_id")
+        if not media_type or not tmdb_id:
+            continue
+        ts = parse_created_ts(item.get("created"))
+        if ts is None:
+            ts = now
+        if ts < since_ts:
+            continue
+        key = (str(media_type), str(tmdb_id))
+        title = item.get("title") or ""
+        prev = best.get(key)
+        if prev is None or ts < prev[0]:
+            best[key] = (ts, str(media_type), tmdb_id, title)
+        elif not prev[3] and title:
+            best[key] = (prev[0], prev[1], prev[2], title)
+    ordered = sorted(best.values(),
+                       key=lambda r: (r[0], r[1], str(r[2])))
+    return [(media_type, tmdb_id, title)
+            for _, media_type, tmdb_id, title in ordered]
+
+
+def run_capped_scan(candidates: List[Tuple[str, Any, str]], cap: int,
+                    process_fn: Callable[[str, Any, str], dict],
+                    item_delay: float = 0,
+                    sleep_fn: Callable[[float], None] = time.sleep) -> dict:
+    """按上限逐条处理候选（1.0.10 计数根治）。
+
+    上限只计真正需要处理的条目：指纹跳过（result skipped is True）
+    不占名额、继续往后扫，批量积压尾部的未处理条目不会被已处理
+    存量饿死。失败（含重试冷却拒绝）与 people_only/refresh_only
+    补修都计数——失败计数防一轮内无限重试占满，冷却条目下轮
+    （冷却 1 天）再试；补修有真实 People/刷新调用，计数防负担失控。
+    item_delay 只加在计数条目之间，跳过条目零延迟快速过。
+    返回汇总 dict（含 results 明细），字段与旧版兼容并新增
+    counted / skipped_not_counted。
+    """
+    cap = max(1, int(cap or 1))
+    results: List[dict] = []
+    counted = 0
+    skipped_not_counted = 0
+    examined = 0
+    for media_type, tmdb_id, title in candidates:
+        if counted >= cap:
+            break
+        if counted and item_delay > 0:
+            sleep_fn(item_delay)
+        result = process_fn(media_type, tmdb_id, title) or {}
+        results.append(result)
+        examined += 1
+        if result.get("skipped") is True:
+            skipped_not_counted += 1
+        else:
+            counted += 1
+    return {
+        "candidates": len(candidates),
+        "processed": examined,
+        "counted": counted,
+        "skipped": sum(1 for r in results if r.get("skipped")),
+        "skipped_not_counted": skipped_not_counted,
+        "dropped_by_cap": len(candidates) - examined,
+        "changed": sum(r.get("changed") or 0 for r in results),
+        "failed": sum(1 for r in results if not r.get("ok")),
+        "results": results,
+    }
+
+
 class RetryState:
     """有界重试：失败不永久跳过，超过上限进冷却，状态可持久化。"""
 
