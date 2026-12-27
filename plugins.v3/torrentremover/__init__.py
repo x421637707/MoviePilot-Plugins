@@ -1,4 +1,4 @@
-# 本地魔改版 v2.6：新增「H&R 做种限速」——带 H&R 标签且已是做种状态的任务，上传限速到配置值
+# 本地魔改版 v2.8：修复 H&R 限速读取 TR 当前限速报错，H&R 限速不再受「仅 MoviePilot 任务」限制
 import re
 import threading
 import time
@@ -27,7 +27,7 @@ class TorrentRemover(_PluginBase):
     # 插件图标
     plugin_icon = "delete.jpg"
     # 插件版本
-    plugin_version = "2.7"
+    plugin_version = "2.8"
     # 插件作者
     plugin_author = "x421637707"
     # 作者主页
@@ -940,17 +940,26 @@ class TorrentRemover(_PluginBase):
             if up_limit > 0:
                 return int(up_limit) // 1024
             return None
-        limited = getattr(torrent, "uploadLimited", None)
-        if limited is None:
-            limited = getattr(torrent, "upload_limited", None)
-        if not limited:
-            return None
-        limit = getattr(torrent, "uploadLimit", None)
+        # Transmission：MoviePilot 查询字段里只有 uploadLimit（KB/s，0 表示不限速），
+        # 没有 uploadLimited，直接读 upload_limited 属性会抛 KeyError，这里只认 uploadLimit
+        limit = None
+        if hasattr(torrent, "get"):
+            limit = torrent.get("uploadLimit")
         if limit is None:
-            limit = getattr(torrent, "upload_limit", None)
+            for attr in ("uploadLimit", "upload_limit"):
+                try:
+                    limit = getattr(torrent, attr, None)
+                except Exception:
+                    limit = None
+                if limit is not None:
+                    break
         if limit is None:
             return None
-        return int(limit)
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            return None
+        return limit if limit > 0 else None
 
     @staticmethod
     def __set_upload_limit(downloader_obj: Any, downloader_type: str, torrent_id: str, limit_kbps: int):
@@ -968,6 +977,7 @@ class TorrentRemover(_PluginBase):
     def limit_hr_upload_speed(self, downloader: str, skip_ids: Optional[set] = None) -> int:
         """
         给带 H&R 标签且已是做种状态的任务设置上传限速；已限到目标值的不重复设置。
+        H&R 限速不受「仅处理 MoviePilot 任务」（mponly）限制：手动加入但带 H&R 标签的任务同样限速。
         返回本次新限速的任务数。
         """
         limit = self.__hr_upload_limit_kbps()
@@ -979,8 +989,6 @@ class TorrentRemover(_PluginBase):
             tags = self._labels.split(',')
         else:
             tags = []
-        if self._mponly:
-            tags.append(settings.TORRENT_TAG)
         torrents, error_flag = downloader_obj.get_torrents(tags=tags or None)
         if error_flag or not torrents:
             return 0
