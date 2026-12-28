@@ -318,6 +318,15 @@ WASH_PAGE_SIZE = 1000
 WASH_OVERLAP_SECONDS = 300
 WASH_CANDIDATE_LOG_LIMIT = 200
 WASH_FIRST_DELAY_SECONDS = 60
+# 3.1.18：strm 洗版是删旧 strm+建新文件名 strm，Emby 生成新条目 Id，
+# 只按 Id 对账时洗版全计 new、candidate 天然为 0（2026-12-28 实锤：
+# 整季洗版 11 集全计 new）。快照加第二键（剧 SeriesId/剧名+季+集、
+# 电影 TMDB Id），new 条目集键已存在且文件不同判 candidate；被替换的
+# 旧条目标记 superseded 保留 48 小时宽限（期内同文件重加不误判），
+# 期满从快照剪除。同名大小清零不立即更新快照，保留上次非零待定，
+# 恢复后不同判 candidate、相同归 noise 抖动。
+WASH_STATE_VERSION = 2
+WASH_SUPERSEDED_GRACE_SECONDS = 48 * 3600
 
 # 跨类型残留去重：删掉唯一一季后 Series 父条目成空壳，全库校验数小时
 # 后移除空壳再发 library.deleted，渲染成第二次「已删除整剧」（2026-12-22
@@ -368,7 +377,94 @@ def wash_snapshot_entry(item: Mapping[str, Any]) -> Dict[str, Any]:
         "d": str(item.get("DateModified") or ""),
         "t": str(item.get("Type") or ""),
         "label": label,
+        "k": wash_second_key(item),
     }
+
+
+def wash_second_key(item: Mapping[str, Any]) -> str:
+    """第二键：剧集 SeriesId（缺失退剧名哈希）+季+集；电影 TMDB Id
+    （缺失退片名+年份哈希）。拿不到稳定标识返回空串，不参与匹配。"""
+    item_type = str(item.get("Type") or "")
+    if item_type == "Episode":
+        season, episode = item.get("ParentIndexNumber"), item.get("IndexNumber")
+        if season is None or episode is None:
+            return ""
+        series_id = str(item.get("SeriesId") or "").strip()
+        series_name = str(item.get("SeriesName") or "").strip()
+        anchor = series_id or (_wash_hash(series_name) if series_name else "")
+        if not anchor:
+            return ""
+        try:
+            return f"ep:{anchor}:S{int(season):02d}E{int(episode):02d}"
+        except (TypeError, ValueError):
+            return ""
+    if item_type == "Movie":
+        providers = item.get("ProviderIds")
+        providers = providers if isinstance(providers, Mapping) else {}
+        tmdb = str(providers.get("Tmdb") or providers.get("TMDB") or "").strip()
+        if tmdb:
+            return f"movie:tmdb:{tmdb}"
+        name = str(item.get("Name") or "").strip()
+        if name:
+            return f"movie:name:{_wash_hash(name + '|' + str(item.get('ProductionYear') or ''))}"
+    return ""
+
+
+def wash_key_index(snapshot: Mapping[str, Mapping[str, Any]]) -> Dict[str, List[str]]:
+    """第二键 -> 快照条目 Id 列表（含 superseded，调用方按标记区分）。"""
+    index: Dict[str, List[str]] = {}
+    for item_id, entry in snapshot.items():
+        key = str(entry.get("k") or "")
+        if key:
+            index.setdefault(key, []).append(item_id)
+    return index
+
+
+def _wash_file_differs(old: Mapping[str, Any],
+                       new: Mapping[str, Any]) -> List[str]:
+    changes = []
+    old_name, new_name = str(old.get("f") or ""), str(new.get("f") or "")
+    if old_name and new_name and old_name != new_name:
+        changes.append("file")
+    old_size, new_size = int(old.get("s") or 0), int(new.get("s") or 0)
+    if old_size > 0 and new_size > 0 and old_size != new_size:
+        changes.append("size")
+    return changes
+
+
+def wash_classify_by_key(snapshot: Mapping[str, Mapping[str, Any]],
+                         index: Mapping[str, List[str]],
+                         new_id: str,
+                         new: Mapping[str, Any]) -> Tuple[str, List[str], Optional[str]]:
+    """new Id 条目按第二键判定。返回 (kind, changes, replaced_id)。
+
+    集键不存在 -> new；与任一现存条目同名同大小 -> new（删后重加
+    同文件/多版本同文件不误判）；现存活跃条目 >=2（多版本并存）
+    再加一个 -> new；恰 1 个活跃条目且文件不同 -> candidate 并
+    指出被替换旧条目；仅 superseded 宽限内条目且文件不同 -> new
+    （旧文件删后重加的反向操作不重复报洗版）。
+    """
+    key = str(new.get("k") or "")
+    if not key:
+        return "new", [], None
+    others = [item_id for item_id in index.get(key, []) if item_id != new_id]
+    if not others:
+        return "new", [], None
+    for item_id in others:
+        old = snapshot[item_id]
+        if (str(old.get("f") or "") == str(new.get("f") or "")
+                and int(old.get("s") or 0) == int(new.get("s") or 0)
+                and str(new.get("f") or "")):
+            return "new", [], None
+    active = [item_id for item_id in others
+              if not snapshot[item_id].get("x")]
+    if len(active) != 1:
+        return "new", [], None
+    old = snapshot[active[0]]
+    changes = _wash_file_differs(old, new)
+    if changes:
+        return "candidate", changes, active[0]
+    return "new", [], None
 
 
 def wash_classify(old: Optional[Mapping[str, Any]],
@@ -1685,7 +1781,11 @@ class MediaServerNotifyCore:
         if not isinstance(state, dict) or not isinstance(state.get("servers"), dict):
             if state is not None:
                 self._log_info(f"{WASH_LOG_PREFIX} 快照损坏或格式不符，重建基线")
-            state = {"version": 1, "servers": {}}
+            state = {"version": WASH_STATE_VERSION, "servers": {}}
+        elif int(state.get("version") or 1) < WASH_STATE_VERSION:
+            # 旧快照无第二键，增量无法匹配洗版新 Id，重建基线补齐。
+            self._log_info(f"{WASH_LOG_PREFIX} 快照版本升级，重建基线补第二键")
+            state = {"version": WASH_STATE_VERSION, "servers": {}}
         changed = False
         for server_name in servers:
             if not self._wash_alive(generation):
@@ -1791,30 +1891,65 @@ class MediaServerNotifyCore:
         candidate_lines: List[str] = []
         noise_lines: List[str] = []
         max_modified = watermark
+        # superseded 宽限期满剪除，防快照无限增长与远期重加误判。
+        grace_cutoff = run_start - timedelta(
+            seconds=WASH_SUPERSEDED_GRACE_SECONDS)
+        for stale_id in [item_id for item_id, entry in snapshot.items()
+                         if entry.get("x")]:
+            try:
+                marked = datetime.fromisoformat(
+                    str(snapshot[stale_id]["x"]).replace("Z", "+00:00"))
+            except ValueError:
+                marked = None
+            if marked is None or marked < grace_cutoff:
+                del snapshot[stale_id]
+        index = wash_key_index(snapshot)
         for item in items:
             item_id = str(item.get("Id") or "")
             if not item_id:
                 continue
             entry = wash_snapshot_entry(item)
             old = snapshot.get(item_id)
-            kind, changes = wash_classify(old, entry)
+            replaced_id = None
+            if old is None:
+                kind, changes, replaced_id = wash_classify_by_key(
+                    snapshot, index, item_id, entry)
+                old = snapshot.get(replaced_id) if replaced_id else None
+            else:
+                kind, changes = wash_classify(old, entry)
+                # 同名大小清零：保留上次非零大小待定，不立即更新，
+                # 恢复后与保留值比对（不同 candidate/相同 noise）。
+                if (entry["s"] == 0 and int(old.get("s") or 0) > 0
+                        and entry["f"] == str(old.get("f") or "")):
+                    entry = dict(entry)
+                    entry["s"] = int(old["s"])
+                    entry["pz"] = 1
             counts[kind] += 1
             if kind == "candidate" and len(candidate_lines) < WASH_CANDIDATE_LOG_LIMIT:
                 candidate_lines.append(
                     f"{WASH_LOG_PREFIX} candidate server={server_name} "
                     f"label={entry['label']} changes={','.join(changes)} "
-                    f"size={int(old.get('s') or 0)}->{entry['s']} "
-                    f"file={old.get('f') or ''}->{entry['f']}")
+                    f"size={int((old or {}).get('s') or 0)}->{entry['s']} "
+                    f"file={(old or {}).get('f') or ''}->{entry['f']}"
+                    + (" via=key" if replaced_id else ""))
             if kind == "noise" and len(noise_lines) < WASH_CANDIDATE_LOG_LIMIT:
                 noise_lines.append(
                     f"{WASH_LOG_PREFIX} noise server={server_name} "
                     f"label={entry['label']} "
-                    f"size={int(old.get('s') or 0)}->{entry['s']} "
-                    f"file={old.get('f') or ''}->{entry['f']}")
+                    f"size={int((old or {}).get('s') or 0)}->{entry['s']} "
+                    f"file={(old or {}).get('f') or ''}->{entry['f']}")
+            if replaced_id and replaced_id in snapshot:
+                snapshot[replaced_id] = dict(snapshot[replaced_id])
+                snapshot[replaced_id]["x"] = run_start.isoformat()
             snapshot[item_id] = entry
+            if entry.get("k"):
+                bucket = index.setdefault(entry["k"], [])
+                if item_id not in bucket:
+                    bucket.append(item_id)
             max_modified = max(max_modified, entry["d"])
         # 增量模式不判删除：快照中未再出现的条目保留，靠现有删除事件；
-        # 条目若日后以新 Id 重现只会计为新增，不会误报洗版候选。
+        # 洗版新 Id 靠第二键匹配旧集键判 candidate，旧条目 superseded
+        # 保留 48 小时宽限后剪除。
         new_watermark = max(
             max_modified, run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")) \
             if items else run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")

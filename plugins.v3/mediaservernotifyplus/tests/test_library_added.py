@@ -785,10 +785,12 @@ class RouteTypeTest(unittest.TestCase):
 
 
 def wash_item(item_id="ep-1", path="/media/剧/S01E01.mkv", size=1000,
-              modified="2026-12-22T01:00:00.000Z", source_id="src-1"):
+              modified="2026-12-22T01:00:00.000Z", source_id="src-1",
+              episode=1, series_id="series-1"):
     return {
-        "Id": item_id, "Name": "第 1 集", "Type": "Episode",
-        "SeriesName": "某剧", "ParentIndexNumber": 1, "IndexNumber": 1,
+        "Id": item_id, "Name": f"第 {episode} 集", "Type": "Episode",
+        "SeriesName": "某剧", "SeriesId": series_id,
+        "ParentIndexNumber": 1, "IndexNumber": episode,
         "Path": path, "DateCreated": "2026-12-01T00:00:00.000Z",
         "DateModified": modified,
         "MediaSources": [{"Id": source_id, "Path": path, "Size": size}],
@@ -880,7 +882,7 @@ class WashReconcileTest(unittest.TestCase):
 
     def test_zero_size_round_silent_and_noise_detail_logged(self):
         plugin = self.make_plugin([
-            [wash_item(size=0), wash_item("ep-2")],
+            [wash_item(size=0), wash_item("ep-2", episode=2, path="/media/剧/S01E02.mkv")],
             [wash_item(size=1000, modified="2026-12-22T05:00:00.000Z")],
         ])
         plugin.run_round()
@@ -909,11 +911,11 @@ class WashReconcileTest(unittest.TestCase):
 
     def test_incremental_counts_and_watermark_advance(self):
         plugin = self.make_plugin([
-            [wash_item(), wash_item("ep-2"), wash_item("ep-3")],
+            [wash_item(), wash_item("ep-2", episode=2, path="/media/剧/S01E02.mkv"), wash_item("ep-3", episode=3, path="/media/剧/S01E03.mkv")],
             [wash_item(path="/media/剧/S01E01.2160p.mkv", size=2000,
                        modified="2026-12-22T05:00:00.000Z", source_id="src-9"),
-             wash_item("ep-2", modified="2026-12-22T05:01:00.000Z"),
-             wash_item("ep-4", modified="2026-12-22T05:02:00.000Z")],
+             wash_item("ep-2", episode=2, path="/media/剧/S01E02.mkv", modified="2026-12-22T05:01:00.000Z"),
+             wash_item("ep-4", episode=4, path="/media/剧/S01E04.mkv", modified="2026-12-22T05:02:00.000Z")],
         ])
         plugin.run_round()
         first_watermark = plugin.saved_state["servers"]["家庭媒体库"]["watermark"]
@@ -947,6 +949,143 @@ class WashReconcileTest(unittest.TestCase):
         plugin.run_round()
         self.assertTrue(any("字段覆盖不足" in line for line in plugin.infos))
         self.assertIsNone(plugin.saved_state)
+
+    def test_second_key_whole_season_wash_new_ids_candidate(self):
+        # 3.1.18：删旧建新整季洗版，新 Id 靠第二键判 candidate。
+        baseline = [wash_item(f"old-{n}", episode=n,
+                              path=f"/media/剧/S01E{n:02d}.1080p.mkv")
+                    for n in (1, 2, 3)]
+        washed = [wash_item(f"new-{n}", episode=n, size=2000,
+                            path=f"/media/剧/S01E{n:02d}.2160p.mkv",
+                            modified="2026-12-28T06:05:00.000Z")
+                  for n in (1, 2, 3)]
+        plugin = self.make_plugin([baseline, washed])
+        plugin.run_round()
+        plugin.run_round()
+        summary = [line for line in plugin.infos if "汇总" in line]
+        self.assertIn("candidate=3 noise=0 new=0", summary[0])
+        candidate = [line for line in plugin.infos if "candidate server=" in line]
+        self.assertEqual(len(candidate), 3)
+        self.assertIn("via=key", candidate[0])
+        self.assertIn("S01E01.1080p.mkv->S01E01.2160p.mkv", candidate[0])
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        self.assertTrue(state["items"]["old-1"].get("x"))  # superseded 宽限
+        self.assertEqual(plugin.saved_state["version"], 2)
+
+    def test_second_key_true_new_and_same_file_readd_not_candidate(self):
+        plugin = self.make_plugin([
+            [wash_item()],
+            # 真新增集（集键不存在）计 new；同集同名同大小新 Id
+            # （删后重加同文件）不误判。
+            [wash_item("ep-2", episode=2, path="/media/剧/S01E02.mkv",
+                       modified="2026-12-28T06:05:00.000Z"),
+             wash_item("ep-1b", modified="2026-12-28T06:06:00.000Z")],
+        ])
+        plugin.run_round()
+        plugin.run_round()
+        summary = [line for line in plugin.infos if "汇总" in line]
+        self.assertIn("candidate=0 noise=0 new=2", summary[0])
+
+    def test_second_key_multi_version_coexist_not_candidate(self):
+        # 多版本并存（基线已有 2 个活跃同集条目）再加版本不误判。
+        plugin = self.make_plugin([
+            [wash_item("v1", path="/media/剧/S01E01.1080p.mkv"),
+             wash_item("v2", path="/media/剧/S01E01.2160p.mkv", size=2000)],
+            [wash_item("v3", path="/media/剧/S01E01.720p.mkv", size=500,
+                       modified="2026-12-28T06:05:00.000Z")],
+        ])
+        plugin.run_round()
+        plugin.run_round()
+        summary = [line for line in plugin.infos if "汇总" in line]
+        self.assertIn("candidate=0 noise=0 new=1", summary[0])
+
+    def test_superseded_grace_readd_old_file_not_candidate(self):
+        # 洗版后 48h 内旧文件以新 Id 重加（反向操作）不重复报；
+        # 宽限期满 superseded 条目被剪除。
+        plugin = self.make_plugin([
+            [wash_item("old-1", path="/media/剧/S01E01.1080p.mkv")],
+            [wash_item("new-1", path="/media/剧/S01E01.2160p.mkv", size=2000,
+                       modified="2026-12-28T06:05:00.000Z")],
+            [wash_item("old-1b", path="/media/剧/S01E01.1080p.mkv",
+                       modified="2026-12-28T07:05:00.000Z")],
+        ])
+        plugin.run_round()
+        plugin.run_round()
+        plugin.run_round()
+        summaries = [line for line in plugin.infos if "汇总" in line]
+        self.assertIn("candidate=1", summaries[0])
+        self.assertIn("candidate=0", summaries[1])
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        # 手工把 superseded 标记拨到 49 小时前，下一轮应剪除。
+        from datetime import datetime, timedelta, timezone
+        state["items"]["old-1"]["x"] = (
+            datetime.now(timezone.utc) - timedelta(hours=49)).isoformat()
+        plugin.pages.append([wash_item(
+            "ep-9", episode=9, path="/media/剧/S01E09.mkv",
+            modified="2026-12-30T08:00:00.000Z")])
+        plugin.run_round()
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        self.assertNotIn("old-1", state["items"])
+
+    def test_zero_size_pending_restore_differs_candidate_same_noise(self):
+        # 同名清零保留非零待定：恢复不同判 candidate、相同归 noise。
+        plugin = self.make_plugin([
+            [wash_item(size=1000)],
+            [wash_item(size=0, modified="2026-12-28T06:05:00.000Z")],
+            [wash_item(size=2000, modified="2026-12-28T06:35:00.000Z")],
+        ])
+        plugin.run_round()
+        plugin.run_round()
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        self.assertEqual(state["items"]["ep-1"]["s"], 1000)  # 待定保留
+        self.assertEqual(state["items"]["ep-1"].get("pz"), 1)
+        plugin.run_round()
+        summaries = [line for line in plugin.infos if "汇总" in line]
+        self.assertIn("candidate=0 noise=1", summaries[0])
+        self.assertIn("candidate=1", summaries[1])
+        candidate = [line for line in plugin.infos if "candidate server=" in line]
+        self.assertIn("size=1000->2000", candidate[0])
+
+        plugin2 = self.make_plugin([
+            [wash_item(size=1000)],
+            [wash_item(size=0, modified="2026-12-28T06:05:00.000Z")],
+            [wash_item(size=1000, modified="2026-12-28T06:35:00.000Z")],
+        ])
+        plugin2.run_round()
+        plugin2.run_round()
+        plugin2.run_round()
+        summaries2 = [line for line in plugin2.infos if "汇总" in line]
+        self.assertIn("candidate=0 noise=1", summaries2[1])
+
+    def test_movie_second_key_tmdb(self):
+        movie = {"Id": "m1", "Name": "某电影", "Type": "Movie",
+                 "ProductionYear": 2026, "ProviderIds": {"Tmdb": "12345"},
+                 "Path": "/media/某电影.1080p.mkv",
+                 "DateCreated": "2026-12-01T00:00:00.000Z",
+                 "DateModified": "2026-12-22T01:00:00.000Z",
+                 "MediaSources": [{"Id": "s1", "Size": 1000,
+                                   "Path": "/media/某电影.1080p.mkv"}]}
+        washed = dict(movie, Id="m2", Path="/media/某电影.2160p.mkv",
+                      DateModified="2026-12-28T06:05:00.000Z",
+                      MediaSources=[{"Id": "s2", "Size": 3000,
+                                     "Path": "/media/某电影.2160p.mkv"}])
+        plugin = self.make_plugin([[movie], [washed]])
+        plugin.run_round()
+        plugin.run_round()
+        summary = [line for line in plugin.infos if "汇总" in line]
+        self.assertIn("candidate=1 noise=0 new=0", summary[0])
+
+    def test_old_snapshot_version_rebuilds_baseline(self):
+        plugin = self.make_plugin([[wash_item()]])
+        plugin.saved_state = {"version": 1, "servers": {"家庭媒体库": {
+            "items": {"ep-1": {"f": "S01E01.mkv", "s": 1000}},
+            "watermark": "2026-12-22T01:00:00.000Z"}}}
+        plugin.run_round()
+        self.assertTrue(any("补第二键" in line for line in plugin.infos))
+        self.assertTrue(any("基线建立" in line for line in plugin.infos))
+        self.assertEqual(plugin.saved_state["version"], 2)
+        entry = plugin.saved_state["servers"]["家庭媒体库"]["items"]["ep-1"]
+        self.assertTrue(entry["k"].startswith("ep:series-1:"))
 
     def test_config_defaults_floor_and_roundtrip(self):
         plugin = WashStubPlugin([])
