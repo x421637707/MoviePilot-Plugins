@@ -1,21 +1,33 @@
 <template>
   <div class="mgf-config">
     <v-card variant="flat" class="mgf-config-card">
-      <v-card-title class="d-flex align-center mgf-config-title">
-        Emby查漏补缺配置
+      <div class="mgf-config-toolbar">
+        <span class="mgf-config-heading">Emby查漏补缺</span>
         <v-spacer />
-        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-view-list-outline"
-          @click="emit('switch')">返回列表页</v-btn>
-        <v-btn icon variant="text" @click="emit('close')"><v-icon>mdi-close</v-icon></v-btn>
-      </v-card-title>
+        <v-switch v-model="config.enabled" label="启用插件" color="primary" inset
+          hide-details density="compact" class="mgf-master-switch" />
+        <v-btn icon variant="text" title="返回列表页" @click="emit('switch')">
+          <v-icon>mdi-view-list-outline</v-icon></v-btn>
+        <v-btn icon variant="text" title="关闭" @click="emit('close')">
+          <v-icon>mdi-close</v-icon></v-btn>
+      </div>
       <v-card-text class="mgf-config-body">
         <v-alert v-if="error" type="error" variant="tonal" class="mb-4">{{ error }}</v-alert>
+        <div class="mgf-layout">
+          <div class="mgf-nav">
+            <div class="mgf-nav-group">设置</div>
+            <button v-for="item in sections" :key="item.key" class="mgf-nav-item"
+              :class="{ 'mgf-nav-on': section === item.key }"
+              @click="section = item.key">
+              {{ item.label }}<span v-if="item.dot" class="mgf-dot" :class="item.dot"></span>
+            </button>
+          </div>
+          <div class="mgf-main">
 
-        <v-card variant="tonal" class="mgf-section">
+        <v-card v-show="section === 'basic'" variant="flat" class="mgf-section">
           <v-card-text>
             <div class="mgf-section-title">基本设置</div>
-            <div class="mgf-switch-grid mgf-switch-grid-3">
-              <v-switch v-model="config.enabled" label="启用插件" color="primary" inset hide-details />
+            <div class="mgf-switch-rows">
               <v-switch v-model="config.notify" label="扫描通知" color="primary" inset hide-details />
               <v-switch v-model="config.onlyonce" label="保存后立即扫描" color="primary" inset hide-details />
             </div>
@@ -43,10 +55,10 @@
           </v-card-text>
         </v-card>
 
-        <v-card variant="tonal" class="mgf-section">
+        <v-card v-show="section === 'scope'" variant="flat" class="mgf-section">
           <v-card-text>
             <div class="mgf-section-title">检查范围</div>
-            <div class="mgf-switch-grid mgf-switch-grid-4">
+            <div class="mgf-switch-rows">
               <v-switch v-model="config.check_tv" label="剧集缺季/缺集" color="primary" inset hide-details />
               <v-switch v-model="config.check_collection" label="电影合集缺片" color="primary" inset hide-details />
               <v-switch v-model="config.include_specials" label="包含特别篇（第0季）" color="primary" inset hide-details />
@@ -63,12 +75,7 @@
               <v-btn value="existing" size="small">仅库中已有季</v-btn>
               <v-btn value="subscribed" size="small">仅订阅中的季</v-btn>
             </v-btn-toggle>
-            <div class="mgf-mode-desc">
-              <div><b>全部缺失</b>：整季全缺和已有季的缺集都报。</div>
-              <div><b>仅库中已有季</b>：只查库里至少已有一集的季内部断层，整季全缺不报（缺集扫描口径）。</div>
-              <div><b>仅订阅中的季</b>：只查 MP 正在订阅的季、从订阅起始集起查，读不到订阅扫描直接失败。</div>
-            </div>
-            <div class="mgf-field-hint">合集缺片不受此选项影响。</div>
+            <div class="mgf-field-hint mgf-mode-desc">{{ modeDesc }}合集缺片不受此选项影响。</div>
             <div class="mgf-field-grid mgf-numeric-grid">
               <v-text-field v-model.number="config.concurrency" label="并发数" type="number" min="1" max="16"
                 variant="outlined" density="compact" hint="网络不稳定时调低" persistent-hint />
@@ -80,7 +87,7 @@
           </v-card-text>
         </v-card>
 
-        <v-card variant="tonal" class="mgf-section">
+        <v-card v-show="section === 'libraries'" variant="flat" class="mgf-section">
           <v-card-text>
             <div class="d-flex align-center flex-wrap ga-2 mb-1">
               <div class="mgf-section-title mgf-section-title-inline">扫描媒体库</div>
@@ -113,7 +120,7 @@
           </v-card-text>
         </v-card>
 
-        <v-card variant="tonal" class="mgf-section">
+        <v-card v-show="section === 'download'" variant="flat" class="mgf-section">
           <v-card-text>
             <div class="mgf-section-title">下载提交</div>
             <div class="mgf-field-grid mgf-download-grid">
@@ -129,10 +136,14 @@
           查漏只对比媒体库与 TMDB 资料；补齐靠搜索下载或订阅，插件本身不删除任何媒体文件。
           永久忽略整剧/整季/从第 N 集起查、合集单片/整个合集在列表页设置，保存后立即生效。
         </v-alert>
+          </div>
+        </div>
       </v-card-text>
       <v-card-actions class="mgf-config-actions">
         <v-btn variant="text" rounded="pill" :loading="loading" @click="loadOptions">刷新媒体库</v-btn>
+        <span v-if="dirty" class="mgf-dirty">● 有未保存修改</span>
         <v-spacer />
+        <v-btn variant="tonal" rounded="pill" :disabled="!dirty" @click="resetConfig">取消</v-btn>
         <v-btn color="primary" rounded="pill" :loading="saving" @click="saveConfig">保存配置</v-btn>
       </v-card-actions>
     </v-card>
@@ -150,6 +161,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['save', 'close', 'switch'])
 
+const section = ref('basic')
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
@@ -185,6 +197,28 @@ function unwrap(response) {
   return response
 }
 
+const sections = computed(() => [
+  { key: 'basic', label: '基本设置', dot: config.enabled ? 'mgf-dot-ok' : '' },
+  { key: 'scope', label: '检查范围' },
+  { key: 'libraries', label: '扫描媒体库',
+    dot: (config.libraries || []).length ? 'mgf-dot-ok' : 'mgf-dot-warn' },
+  { key: 'download', label: '下载提交' },
+])
+const modeDesc = computed(() => ({
+  all: '全部缺失：整季全缺和已有季的缺集都报。',
+  existing: '仅库中已有季：只查库里至少已有一集的季内部断层，整季全缺不报。',
+  subscribed: '仅订阅中的季：只查 MP 正在订阅的季、从订阅起始集起查，读不到订阅扫描直接失败。',
+}[config.tv_check_mode] || ''))
+const snapshot = ref('')
+const dirty = computed(() =>
+  !!snapshot.value && JSON.stringify(config) !== snapshot.value)
+function takeSnapshot() { snapshot.value = JSON.stringify(config) }
+function resetConfig() {
+  if (!snapshot.value) return
+  Object.assign(config, JSON.parse(snapshot.value))
+  error.value = ''
+}
+
 const unknownLibraries = computed(() => {
   const known = new Set(libraries.value.map(lib => lib.name))
   return (config.libraries || []).filter(name => libraries.value.length && !known.has(name))
@@ -218,6 +252,7 @@ async function loadOptions() {
     error.value = err?.message || String(err)
   } finally {
     loading.value = false
+    if (!dirty.value) takeSnapshot()
   }
 }
 
@@ -256,6 +291,7 @@ function saveConfig() {
     downloader: String(config.downloader || '').trim(),
     save_path: String(config.save_path || '').trim(),
   })
+  takeSnapshot()
   setTimeout(() => { saving.value = false }, 800)
 }
 
@@ -278,14 +314,55 @@ onMounted(loadOptions)
   container-type: inline-size;
 }
 .mgf-config *, .mgf-config *::before, .mgf-config *::after { box-sizing: border-box; }
-.mgf-config-card { border-radius: 18px; }
-.mgf-config-title { padding: 16px 20px 8px; font-weight: 800; }
-.mgf-config-body { padding: 12px 20px 20px; }
-.mgf-config-actions { padding: 4px 20px 16px; }
-.mgf-section { border-radius: 18px; margin-bottom: 16px; }
+.mgf-config-card { border-radius: 12px; }
+.mgf-config-toolbar {
+  display: flex; align-items: center; gap: 8px; min-height: 56px;
+  padding: 6px 8px 6px 16px; flex-wrap: wrap;
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+}
+.mgf-config-heading { font-size: 18px; font-weight: 600; white-space: nowrap; }
+.mgf-master-switch { flex: none; }
+.mgf-config-body { padding: 0; }
+.mgf-layout { display: flex; align-items: stretch; }
+.mgf-nav {
+  width: 160px; flex: 0 0 160px; padding: 6px 0;
+  border-right: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+  background: rgba(var(--v-theme-on-surface), 0.02);
+}
+.mgf-nav-group {
+  padding: 8px 16px 3px; font-size: 10px; letter-spacing: 0.06em;
+  color: rgba(var(--v-theme-on-surface), 0.45);
+}
+.mgf-nav-item {
+  min-height: 40px; margin: 2px 8px; padding: 0 10px; width: calc(100% - 16px);
+  display: flex; align-items: center; gap: 8px; border-radius: 8px;
+  font-size: 13px; color: rgba(var(--v-theme-on-surface), 0.75);
+  cursor: pointer; white-space: nowrap; border: 0; background: transparent;
+  text-align: left;
+}
+.mgf-nav-on {
+  background: rgba(var(--v-theme-primary), 0.10);
+  color: rgba(var(--v-theme-on-surface), 0.92); font-weight: 600;
+}
+.mgf-dot {
+  width: 6px; height: 6px; border-radius: 50%; margin-left: auto; flex: none;
+  background: rgba(var(--v-theme-on-surface), 0.35);
+}
+.mgf-dot-ok { background: rgba(var(--v-theme-success), 0.8); }
+.mgf-dot-warn { background: rgba(var(--v-theme-warning), 0.85); }
+.mgf-main { flex: 1; min-width: 0; padding: 18px 20px; }
+.mgf-dirty { font-size: 12px; color: rgb(var(--v-theme-warning)); }
+.mgf-config-actions {
+  padding: 12px 16px; border-top: 1px solid rgba(var(--v-theme-on-surface), 0.09);
+}
+.mgf-section {
+  border-radius: 12px; margin-bottom: 12px;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+  background: rgba(var(--v-theme-on-surface), 0.02);
+}
 .mgf-section :deep([class~="v-card-text"]) { padding: 18px 20px; }
 .mgf-section-title {
-  font-size: 16px; font-weight: 800; line-height: 1.3; margin-bottom: 14px;
+  font-size: 14px; font-weight: 600; line-height: 1.3; margin-bottom: 10px;
   text-align: left;
 }
 .mgf-section-title-inline { margin-bottom: 0; }
@@ -302,6 +379,11 @@ onMounted(loadOptions)
 /* 开关行：标签横排靠左、开关靠右，标签不许被挤成竖排。
    宿主会改 selection-control 方向/收缩，全部显式钉死。 */
 .mgf-switch-grid { display: grid; gap: 8px 20px; align-items: center; }
+.mgf-switch-rows { display: flex; flex-direction: column; }
+.mgf-switch-rows > * { padding: 2px 14px; }
+.mgf-switch-rows > * + * {
+  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+}
 .mgf-switch-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mgf-switch-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .mgf-config :deep([class~="v-switch"]) { width: 100%; min-width: 0; }
@@ -345,21 +427,22 @@ onMounted(loadOptions)
 
 /* 三选一分段控件铺满容器、三等分；高度不许被宿主压扁重叠 */
 .mgf-mode-toggle {
-  display: flex; flex-direction: row; width: 100%;
-  height: auto !important; min-height: 40px;
+  display: flex; flex-direction: row; width: fit-content; max-width: 100%;
+  height: auto !important; min-height: 40px; padding: 3px;
+  border-radius: 11px; border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+  background: rgba(var(--v-theme-on-surface), 0.02); overflow-x: auto;
 }
 .mgf-mode-toggle :deep([class~="v-btn"]) {
-  flex: 1 1 0; width: auto; min-width: 0;
-  height: auto !important; min-height: 40px;
-  white-space: normal; word-break: keep-all; line-height: 1.3;
-  padding-block: 8px;
+  flex: none; width: auto; min-width: 0;
+  height: auto !important; min-height: 32px;
+  white-space: nowrap; word-break: keep-all; line-height: 1.3;
+  padding: 6px 14px; border: 0 !important; border-radius: 8px !important;
+  font-size: 13px; letter-spacing: 0; text-transform: none;
 }
-.mgf-mode-desc {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 20px; margin: 10px 0 6px;
-  font-size: 12px; line-height: 1.6; text-align: left;
-  color: rgba(var(--v-theme-on-surface), 0.62);
+.mgf-mode-toggle :deep([class~="v-btn--active"]) {
+  background: rgba(var(--v-theme-on-surface), 0.06); font-weight: 600;
 }
+.mgf-mode-desc { margin: 10px 0 6px; }
 
 /* 媒体库两列/多列卡片铺满 */
 .mgf-lib-grid {
@@ -381,7 +464,7 @@ onMounted(loadOptions)
   flex: 1; min-width: 0; font-size: 14px; text-align: left;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.mgf-config-alert { border-radius: 14px; }
+.mgf-config-alert { border-radius: 12px; }
 
 /* 半屏降列 */
 @media (max-width: 960px) {
@@ -398,34 +481,57 @@ onMounted(loadOptions)
 }
 /* 手机/窄容器：全部单列，标签横排、开关靠右、输入满宽、
    三选一纵向三行不重叠 */
+@media (max-width: 760px) {
+  .mgf-layout { flex-direction: column; }
+  .mgf-nav {
+    width: 100%; flex: none; display: flex; overflow-x: auto;
+    scrollbar-width: none; padding: 6px 10px; gap: 5px;
+    border-right: 0;
+    border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+  }
+  .mgf-nav-group { display: none; }
+  .mgf-nav-item {
+    flex: 0 0 auto; min-width: 96px; margin: 0; width: auto;
+    justify-content: center;
+  }
+  .mgf-dot { margin-left: 2px; }
+  .mgf-main { padding: 14px; }
+  .mgf-config-heading { font-size: 16px; }
+}
 @media (max-width: 640px) {
-  .mgf-config-title { padding: 14px 14px 6px; }
-  .mgf-config-body { padding: 10px 12px 16px; }
-  .mgf-config-actions { padding: 4px 12px 14px; }
+  .mgf-config-actions { padding: 10px 12px; }
   .mgf-section :deep([class~="v-card-text"]) { padding: 14px; }
   .mgf-switch-grid-3, .mgf-switch-grid-4 { grid-template-columns: minmax(0, 1fr); }
   .mgf-switch-grid { gap: 2px; }
   .mgf-cron-grid, .mgf-download-grid,
   .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: minmax(0, 1fr); }
   .mgf-field-grid { gap: 12px; }
-  .mgf-mode-toggle { flex-direction: column; }
-  .mgf-mode-toggle :deep([class~="v-btn"]) {
-    flex: none; width: 100%; justify-content: flex-start; padding-inline: 14px;
+  .mgf-mode-toggle { width: 100%; }
+}
+@container (max-width: 760px) {
+  .mgf-layout { flex-direction: column; }
+  .mgf-nav {
+    width: 100%; flex: none; display: flex; overflow-x: auto;
+    scrollbar-width: none; padding: 6px 10px; gap: 5px;
+    border-right: 0;
+    border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
   }
+  .mgf-nav-group { display: none; }
+  .mgf-nav-item {
+    flex: 0 0 auto; min-width: 96px; margin: 0; width: auto;
+    justify-content: center;
+  }
+  .mgf-dot { margin-left: 2px; }
+  .mgf-main { padding: 14px; }
 }
 @container (max-width: 640px) {
-  .mgf-config-title { padding: 14px 14px 6px; }
-  .mgf-config-body { padding: 10px 12px 16px; }
-  .mgf-config-actions { padding: 4px 12px 14px; }
+  .mgf-config-actions { padding: 10px 12px; }
   .mgf-section :deep([class~="v-card-text"]) { padding: 14px; }
   .mgf-switch-grid-3, .mgf-switch-grid-4 { grid-template-columns: minmax(0, 1fr); }
   .mgf-switch-grid { gap: 2px; }
   .mgf-cron-grid, .mgf-download-grid,
   .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: minmax(0, 1fr); }
   .mgf-field-grid { gap: 12px; }
-  .mgf-mode-toggle { flex-direction: column; }
-  .mgf-mode-toggle :deep([class~="v-btn"]) {
-    flex: none; width: 100%; justify-content: flex-start; padding-inline: 14px;
-  }
+  .mgf-mode-toggle { width: 100%; }
 }
 </style>

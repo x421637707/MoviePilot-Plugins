@@ -2,21 +2,16 @@
   <div class="mgf-page">
     <div class="mgf-header">
       <div class="mgf-title-wrap">
-        <div class="mgf-logo"><v-icon color="white">mdi-access-point-network</v-icon></div>
-        <div>
-          <div class="mgf-main-title">Emby查漏补缺</div>
-          <div class="mgf-subtitle">缺季缺集与合集缺片 · 断层补全</div>
-        </div>
+        <div class="mgf-main-title">Emby查漏补缺</div>
+        <v-chip v-if="report" size="small" variant="tonal">
+          {{ checkModeLabel(report.tv_check_mode || (report.only_subscribed ? 'subscribed' : 'all')) }}</v-chip>
       </div>
       <div class="mgf-tools">
-        <v-text-field v-model="keyword" placeholder="搜索标题 / 合集名"
-          variant="outlined" density="compact" hide-details clearable
-          prepend-inner-icon="mdi-magnify" class="mgf-search" />
-        <v-btn icon variant="tonal" title="忽略与免检清单" @click="openRules">
+        <v-btn icon variant="text" :title="`忽略与免检清单（${ignoreRules.length}）`" @click="openRules">
           <v-icon>mdi-trash-can-outline</v-icon></v-btn>
-        <v-btn icon variant="tonal" title="订阅记录" @click="openRecords">
+        <v-btn icon variant="text" :title="`订阅记录（${subscribeRecords.length}）`" @click="openRecords">
           <v-icon>mdi-rss-box</v-icon></v-btn>
-        <v-btn icon variant="tonal" title="进入设置页" @click="emit('switch')">
+        <v-btn icon variant="text" title="进入设置页" @click="emit('switch')">
           <v-icon>mdi-cog-outline</v-icon></v-btn>
         <v-btn v-if="running" color="error" variant="tonal" prepend-icon="mdi-stop"
           @click="stopScan">停止</v-btn>
@@ -27,25 +22,26 @@
       </div>
     </div>
 
-    <div class="mgf-toolbar">
-      <div v-if="report" class="mgf-stats">
-        <v-chip size="small" color="primary" variant="tonal">
-          剧集缺失 {{ report.tv_units }} 季</v-chip>
-        <v-chip size="small" color="secondary" variant="tonal">
-          合集缺片 {{ report.collection_units }} 部</v-chip>
-        <v-chip v-if="report.total_missing_episodes" size="small" variant="tonal">
-          共缺 {{ report.total_missing_episodes }} 集</v-chip>
+    <div v-if="report" class="mgf-statcards">
+      <div class="mgf-statcard">
+        <div class="mgf-stat-label">剧集缺失</div>
+        <div class="mgf-stat-value">{{ report.tv_units }} <span class="mgf-stat-unit">季</span></div>
+        <div class="mgf-stat-foot">共缺 {{ report.total_missing_episodes || 0 }} 集</div>
       </div>
-      <div class="mgf-toolbar-actions">
-        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-refresh"
-          :loading="loading" @click="loadReport">刷新</v-btn>
-        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-shield-off-outline"
-          :loading="loading" @click="openRules">忽略规则（{{ ignoreRules.length }}）</v-btn>
-        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-rss-box"
-          :loading="loading" @click="openRecords">订阅记录（{{ subscribeRecords.length }}）</v-btn>
-        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-rss"
-          :disabled="!batchTargets.length || running" @click="openBatchConfirm">
-          批量订阅{{ selected.length ? `（已选 ${selected.length}）` : '' }}</v-btn>
+      <div class="mgf-statcard">
+        <div class="mgf-stat-label">合集缺片</div>
+        <div class="mgf-stat-value">{{ report.collection_units }} <span class="mgf-stat-unit">部</span></div>
+        <div class="mgf-stat-foot">合集 {{ report.stats?.collections || 0 }} 个</div>
+      </div>
+      <div class="mgf-statcard">
+        <div class="mgf-stat-label">当前筛选</div>
+        <div class="mgf-stat-value">{{ filteredUnits.length }} <span class="mgf-stat-unit">项</span></div>
+        <div class="mgf-stat-foot">{{ filteredCards.length }} 张卡 · 忽略规则 {{ ignoreRules.length }} 条</div>
+      </div>
+      <div class="mgf-statcard">
+        <div class="mgf-stat-label">上次扫描</div>
+        <div class="mgf-stat-value mgf-stat-time">{{ report.scanned_at || '—' }}</div>
+        <div class="mgf-stat-foot">耗时 {{ report.duration }} 秒 · 剧集 {{ report.stats?.series || 0 }} / 电影 {{ report.stats?.movies || 0 }}</div>
       </div>
     </div>
 
@@ -71,12 +67,9 @@
     </v-alert>
 
     <div v-if="report" class="text-caption text-medium-emphasis mb-2">
-      上次扫描 {{ report.scanned_at }}，耗时 {{ report.duration }} 秒；
-      剧集 {{ report.stats?.series || 0 }} 部（无 TMDB 跳过 {{ report.stats?.series_no_tmdb || 0 }}）、
-      电影 {{ report.stats?.movies || 0 }} 部、合集 {{ report.stats?.collections || 0 }} 个
-      <span>；检查范围：{{ checkModeLabel(report.tv_check_mode || (report.only_subscribed ? 'subscribed' : 'all')) }}</span>
+      无 TMDB 跳过 {{ report.stats?.series_no_tmdb || 0 }} 部
       <span v-if="report.stats?.completed_exempt_added">；完结免检新增 {{ report.stats.completed_exempt_added }} 部</span>
-      <span>；批量上限 {{ limits.batch_subscribe_limit }} 项/次</span>
+      <span>；批量上限 {{ limits.batch_subscribe_limit }} 项/次，分页按卡片、批量订阅按项（季/部）计</span>
     </div>
     <v-expansion-panels v-if="report?.errors?.length" variant="accordion" class="mb-3">
       <v-expansion-panel :title="`扫描错误 ${report.errors.length} 项（点开查看）`">
@@ -107,21 +100,28 @@
         <MgfSelect v-model="libraryFilter" aria-label="媒体库"
           :options="librarySelectOptions" />
       </div>
+      <div class="mgf-filter-field mgf-filter-search">
+        <span class="mgf-filter-label">搜索</span>
+        <v-text-field v-model="keyword" placeholder="搜索标题 / 合集名"
+          variant="outlined" density="compact" hide-details clearable
+          prepend-inner-icon="mdi-magnify" class="mgf-search" />
+      </div>
+    </div>
+    <div class="mgf-toolbar">
+      <div class="mgf-toolbar-actions">
+        <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-refresh"
+          :loading="loading" @click="loadReport">刷新</v-btn>
+        <v-btn size="small" variant="tonal" rounded="pill" color="primary" prepend-icon="mdi-rss"
+          :disabled="!batchTargets.length || running" @click="openBatchConfirm">
+          批量订阅{{ selected.length ? `（已选 ${selected.length}）` : '' }}</v-btn>
+      </div>
     </div>
 
     <div v-if="report" class="mgf-count-row">
-      <span class="mgf-count-text text-caption text-medium-emphasis">
-        当前筛选 {{ filteredCards.length }} 张卡（{{ filteredUnits.length }} 项）/
-        全部 {{ report.units?.length || 0 }} 项；分页按卡片，批量订阅按项（季/部）计</span>
       <v-btn size="x-small" variant="text" class="mgf-select-page"
         :disabled="!pagedCards.length" @click="selectPage">勾选本页</v-btn>
       <v-btn v-if="selected.length" size="x-small" variant="text"
         @click="selected = []">清空勾选（{{ selected.length }}）</v-btn>
-      <div class="mgf-page-size-wrap">
-        <span class="mgf-page-size-label">每页</span>
-        <MgfSelect v-model="pageSize" aria-label="每页卡片数量"
-          class="mgf-page-size" :options="pageSizeOptions" />
-      </div>
     </div>
 
     <v-skeleton-loader v-if="loading && !report" type="card@3" />
@@ -233,9 +233,16 @@
       </div>
     </div>
 
-    <div v-if="pageCount > 1" class="d-flex justify-center mt-3">
-      <v-pagination v-model="page" :length="pageCount" density="compact"
-        :total-visible="7" />
+    <div v-if="report && filteredCards.length" class="mgf-pager">
+      <span class="mgf-pager-range">第 {{ (page - 1) * pageSize + 1 }}–{{ Math.min(filteredCards.length, page * pageSize) }} 张卡 / 共 {{ filteredCards.length }} 张（{{ filteredUnits.length }} 项）</span>
+      <v-pagination v-if="pageCount > 1" v-model="page" :length="pageCount" density="compact"
+        :total-visible="7" class="mgf-pager-pages" />
+      <div class="mgf-page-size-wrap">
+        <span class="mgf-page-size-label">每页</span>
+        <MgfSelect v-model="pageSize" aria-label="每页卡片数量"
+          class="mgf-page-size" :options="pageSizeOptions" />
+        <span class="mgf-page-size-label">张</span>
+      </div>
     </div>
 
     <!-- 搜索站点选择：默认勾选 MP 搜索站点，可自选/全选，确认后跳原生搜索 -->
@@ -1109,27 +1116,48 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
   width: 100%; max-width: 100%; min-width: 0; overflow-x: clip;
 }
 .mgf-page *, .mgf-page *::before, .mgf-page *::after { box-sizing: border-box; }
-/* Header：桌面不换行，靠搜索框收缩保证关闭 X 与工具组同行 */
+/* Header：56px 顶栏（对齐豆瓣中心/下载中心），关闭 X 与工具组同行 */
 .mgf-header {
   display: flex; justify-content: space-between; align-items: center;
-  flex-wrap: nowrap; gap: 12px; padding: 16px 20px; border-radius: 18px;
-  background: rgba(var(--v-theme-surface), 1);
-  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.06); margin-bottom: 12px;
+  flex-wrap: nowrap; gap: 8px; min-height: 56px;
+  padding: 6px 8px 6px 16px; margin: -16px -16px 12px;
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
 }
-.mgf-title-wrap { display: flex; align-items: center; gap: 14px; min-width: 0; flex: none; }
-.mgf-logo {
-  width: 52px; height: 52px; border-radius: 14px; flex: none;
-  display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(135deg, #7c3aed, #4f46e5);
-}
-.mgf-main-title { font-size: 24px; font-weight: 800; line-height: 1.2; text-align: left; white-space: nowrap; }
-.mgf-subtitle { font-size: 13px; opacity: 0.55; text-align: left; white-space: nowrap; }
+.mgf-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; flex: none; }
+.mgf-main-title { font-size: 18px; font-weight: 600; line-height: 1.2; text-align: left; white-space: nowrap; }
 .mgf-tools {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 10px;
   margin-left: auto; justify-content: flex-end; flex: 1 1 auto; min-width: 0;
 }
 .mgf-tools > button { flex: none; }
-.mgf-search { flex: 1 1 180px; min-width: 110px; max-width: 300px; }
+.mgf-search { width: 100%; min-width: 0; }
+.mgf-statcards {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px; margin-bottom: 12px;
+}
+.mgf-statcard {
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07); border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), 0.02); padding: 14px 16px; min-width: 0;
+}
+.mgf-stat-label { font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.6); }
+.mgf-stat-value {
+  font-size: 25px; font-weight: 650; line-height: 1.2; margin-top: 8px;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.mgf-stat-unit { font-size: 13px; color: rgba(var(--v-theme-on-surface), 0.55); }
+.mgf-stat-time { font-size: 17px; padding-top: 6px; }
+.mgf-stat-foot {
+  font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.5); margin-top: 7px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mgf-pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-height: 48px; padding-top: 12px; margin-top: 12px; flex-wrap: wrap;
+  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.09);
+  font-size: 12px; color: rgba(var(--v-theme-on-surface), 0.55);
+}
+.mgf-pager-pages { flex: none; }
 /* 次级工具栏：统计徽标左、动作按钮右；手机动作区两列等宽 */
 .mgf-toolbar {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px;
@@ -1144,9 +1172,20 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 /* 筛选区：静态标签在下拉上方，不用浮动标签压边框 */
 .mgf-filters {
   display: grid; gap: 10px; margin-bottom: 10px; align-items: end;
-  grid-template-columns: auto repeat(3, minmax(150px, 1fr));
+  grid-template-columns: auto repeat(4, minmax(140px, 1fr));
 }
-.mgf-kind-toggle { flex: none; justify-self: start; }
+.mgf-kind-toggle {
+  flex: none; justify-self: start; padding: 3px; border-radius: 11px;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+  background: rgba(var(--v-theme-on-surface), 0.02); height: auto;
+}
+.mgf-kind-toggle :deep([class~="v-btn"]) {
+  border: 0 !important; border-radius: 8px !important; height: 32px;
+  font-size: 13px; letter-spacing: 0; text-transform: none;
+}
+.mgf-kind-toggle :deep([class~="v-btn--active"]) {
+  background: rgba(var(--v-theme-on-surface), 0.06); font-weight: 600;
+}
 .mgf-filter-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .mgf-filter-label {
   font-size: 12px; line-height: 1.2; white-space: nowrap;
@@ -1177,9 +1216,9 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 }
 /* 卡片统一高度：同行等高、单季不留大空白、多季在季列表区内部滚动 */
 .mgf-card {
-  display: flex; gap: 12px; padding: 12px; border-radius: 18px;
-  background: rgba(var(--v-theme-surface), 1);
-  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.06);
+  display: flex; gap: 12px; padding: 12px; border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), 0.02);
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
   min-width: 0; height: 228px; overflow: hidden;
 }
 /* 海报标准尺寸 2:3 固定框（桌面 136x204/手机 128x192，与卡内高一致），
@@ -1188,12 +1227,12 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
    .mgf-card img.mgf-poster 高于宿主全局 img 规则。 */
 .mgf-card img.mgf-poster {
   width: 136px; height: 204px; align-self: center;
-  object-fit: cover; object-position: center; border-radius: 12px;
+  object-fit: cover; object-position: center; border-radius: 9px;
   flex: none; background: rgba(var(--v-theme-on-surface), 0.06);
 }
 .mgf-poster-empty {
   width: 136px; aspect-ratio: 2 / 3; align-self: center; flex: none;
-  border-radius: 12px; background: rgba(var(--v-theme-on-surface), 0.06);
+  border-radius: 9px; background: rgba(var(--v-theme-on-surface), 0.06);
   display: flex; align-items: center; justify-content: center;
 }
 .mgf-card-body {
@@ -1207,7 +1246,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
   align-items: center; gap: 8px; flex: none;
 }
 .mgf-title {
-  justify-self: start; min-width: 0; font-size: 18px; font-weight: 800;
+  justify-self: start; min-width: 0; font-size: 16px; font-weight: 650;
   line-height: 1.25; text-align: left; word-break: break-word;
 }
 .mgf-card-icons {
@@ -1216,7 +1255,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .mgf-card-check { flex: none; margin: 0; }
 .mgf-meta { font-size: 13px; margin: 4px 0 8px; text-align: left; flex: none; }
 .mgf-count {
-  color: #dc2626; background: rgba(220, 38, 38, 0.1); border-radius: 6px;
+  color: rgb(var(--v-theme-error)); background: rgba(var(--v-theme-error), 0.1); border-radius: 6px;
   font-weight: 700; padding: 1px 6px; min-width: 24px;
   display: inline-block; text-align: center;
 }
@@ -1251,7 +1290,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 @container mgfbody (max-width: 430px) {
   .mgf-unit-actions { flex: 1 1 100%; margin-left: 0; }
 }
-.mgf-season-name { font-weight: 800; color: #2563eb; min-width: 34px; }
+.mgf-season-name { font-weight: 700; color: rgb(var(--v-theme-primary)); min-width: 34px; }
 /* 合集片名可收缩省略（title 属性看全名），保证按钮组不被长标题挤贴/挤掉行 */
 .mgf-unit-info > .mgf-unit-title { flex: 0 1 auto; }
 .mgf-unit-title {
@@ -1277,8 +1316,9 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .mgf-chips::-webkit-scrollbar-track { background: transparent; }
 .mgf-chip {
   min-width: 42px; text-align: center; font-size: 13px; font-weight: 700;
-  line-height: 1; padding: 5px 8px; border-radius: 8px; color: #dc2626;
-  border: 1px solid rgba(220, 38, 38, 0.45);
+  line-height: 1; padding: 5px 8px; border-radius: 8px;
+  color: rgb(var(--v-theme-error));
+  border: 1px solid rgba(var(--v-theme-error), 0.45);
 }
 .mgf-selected { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
 /* 半屏：header 工具组整行换到第二行，组内不换行、X 跟按钮组同行靠右 */
@@ -1289,31 +1329,23 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 @media (max-width: 860px) {
   .mgf-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mgf-kind-toggle { grid-column: 1 / -1; }
-  .mgf-filter-library { grid-column: 1 / -1; }
+  .mgf-filter-library, .mgf-filter-search { grid-column: 1 / -1; }
+  .mgf-statcards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
   /* 手机：工具栏动作每行两个等宽按钮，统计徽标整行靠左 */
-  .mgf-toolbar { flex-direction: column; align-items: stretch; }
-  .mgf-stats { justify-content: flex-start; }
-  .mgf-toolbar-actions {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-    margin-left: 0; width: 100%;
-  }
-  .mgf-toolbar-actions > button { width: 100%; min-width: 0; }
-  .mgf-count-text { flex: 1 1 100%; }
+  .mgf-toolbar-actions { margin-left: 0; width: 100%; justify-content: flex-start; }
+  .mgf-pager-range { display: none; }
 }
 @media (max-width: 600px) {
   .mgf-page { padding: 10px; }
-  .mgf-header { padding: 12px 14px; gap: 10px; }
+  .mgf-header { padding: 6px 4px 6px 12px; gap: 6px; margin: -10px -10px 12px; }
   .mgf-card { gap: 8px; padding: 12px; height: 216px; }
   /* 手机海报标准框 128x192 cover 裁切填满 */
   .mgf-card img.mgf-poster { width: 128px; height: 192px; }
   .mgf-poster-empty { width: 128px; }
-  .mgf-main-title { font-size: 20px; }
-  .mgf-subtitle { font-size: 12px; }
-  .mgf-logo { width: 44px; height: 44px; border-radius: 12px; }
-  .mgf-tools { flex-wrap: wrap; gap: 8px; }
-  .mgf-search { flex: 1 1 100%; max-width: none; min-width: 0; }
+  .mgf-main-title { font-size: 16px; }
+  .mgf-tools { flex-wrap: wrap; gap: 4px; }
   .mgf-unit-meta, .mgf-chips { margin-left: 0; }
   .mgf-unit-actions { flex-wrap: wrap; gap: 4px; }
   .mgf-unit-actions > button { padding-inline: 7px; min-width: 0; }
@@ -1321,7 +1353,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 }
 
 /* 搜索站点选择弹窗：与列表页同风格（主题变量/圆角/tonal），列表内滚动 */
-.mgf-site-card { border-radius: 18px; }
+.mgf-site-card { border-radius: 12px; }
 .mgf-site-tools {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;
 }
