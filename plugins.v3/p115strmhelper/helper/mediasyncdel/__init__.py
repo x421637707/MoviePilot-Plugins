@@ -987,6 +987,88 @@ class MediaSyncDelHelper:
             )
         return outcome
 
+    def __cleanup_dir_leftovers(
+        self,
+        storage: str,
+        storage_type: Optional[str],
+        storage_name: Optional[str],
+        media_name: str,
+        media_path: str,
+        library_root: Optional[str],
+    ) -> Optional[DeleteOutcome]:
+        """
+        目录级同步删除的残留兜底清理
+
+        整理记录只覆盖部分集数（记录被数据清理裁掉、手动上传等）时，按记录逐条
+        删完后目录里仍会留下视频。此处只读扫描该目录，确认没有残留视频则直接返回；
+        扫描通过（路径在媒体库根之下、树内只有视频与刮削/字幕文件）才执行目录级
+        递归删除并复核，未知文件等异常情形只告警跳过，交给人工处理。
+
+        :param storage (str): 存储引用（绑定实例 ID 或旧类型别名）
+        :param storage_type (str): 提供方类型，空时按 storage 本身判断
+        :param storage_name (str): 存储显示名，日志用
+        :param media_name (str): 媒体名称
+        :param media_path (str): 115 网盘目录路径
+        :param library_root (str): 115 媒体库根，空目录清理止于此（不含）
+
+        :return Optional[DeleteOutcome]: 目录清理结果；无残留或拒绝清理时返回 None
+        """
+        effective_type = storage_type or storage
+        display_name = storage_name or storage
+        try:
+            cleaner = self.__make_p115_cleaner(storage, effective_type)
+            plan = cleaner.plan_dir(storage, media_path, library_root)
+        except Exception as e:
+            logger.error(
+                f"【同步删除】{media_name} 目录残留扫描 {media_path} 失败: {e}"
+            )
+            return None
+        if plan.absent_scope == "dir":
+            logger.info(f"【同步删除】{media_name} 目录 {media_path} 已不存在，无残留")
+            return None
+        if not plan.ok:
+            if plan.present and plan.videos == 0:
+                logger.info(
+                    f"【同步删除】{media_name} 目录 {media_path} 已无视频残留，跳过兜底清理"
+                )
+            else:
+                logger.warning(
+                    f"【同步删除】{media_name} 目录残留清理跳过 {media_path}: {plan.reason}"
+                )
+            return None
+        logger.warning(
+            f"【同步删除】{media_name} 整理记录仅覆盖部分集数，"
+            f"目录 {media_path} 仍有 {plan.videos} 个视频，执行目录级兜底清理"
+        )
+        try:
+            res = cleaner.execute_dir(storage, plan)
+        except Exception as e:
+            logger.error(
+                f"【同步删除】{media_name} 目录残留清理 {media_path} 失败: {e}"
+            )
+            return DeleteOutcome(False, "failed")
+        outcome = classify_cleanup_result(res)
+        logger.info(
+            f"【同步删除】{media_name} 存储复核: 存储={display_name}({storage}) "
+            f"类型={effective_type} 目标={media_path} "
+            f"目标存在={res.target_present} 父目录存在={res.parent_present} "
+            f"不存在范围={res.absent_scope or '无'} 判定={outcome.status}"
+        )
+        if res.ok:
+            logger.info(
+                f"【同步删除】{media_name} 网盘清理已复核({res.mode}): "
+                f"{'目标已不存在' if res.video_already_absent else '已删除'} "
+                f"文件删除数={len(res.files_deleted)} 残留文件清理数={len(res.leftovers_deleted)} "
+                f"字幕删除={res.subtitles_deleted} 字幕保留={res.subtitles_kept} "
+                f"目录删除={res.dirs_deleted} 目录停止={res.dir_stop_reason}"
+            )
+        else:
+            logger.error(
+                f"【同步删除】{media_name} 目录残留清理未完成 {media_path}: "
+                f"{res.reason or ''} {res.errors} 已删目录={res.dirs_deleted}"
+            )
+        return outcome
+
     def sync_del_by_webhook(
         self,
         event_data: WebhookEventInfo,
@@ -1457,6 +1539,33 @@ class MediaSyncDelHelper:
                                 logger.error(
                                     f"【同步删除】删除种子失败：{str(e)}", exc_info=True
                                 )
+
+        # 目录级事件兜底：整理记录只覆盖部分集数时（记录被数据清理裁掉等），
+        # 记录逐条删完后仍要清理目录内剩余的视频，避免 115 残留被增量扫描重新生成 STRM
+        if (
+            allow_dir
+            and p115_force_delete_files
+            and transfer_history
+            and transfer_record_deleted
+            and not error_cnt
+        ):
+            _note_executed(primary_storage)
+            outcome = self.__cleanup_dir_leftovers(
+                storage=primary_storage.ref,
+                storage_type=primary_storage.type,
+                storage_name=primary_storage.name,
+                media_name=media_name,
+                media_path=media_path,
+                library_root=p115_root,
+            )
+            if outcome is not None:
+                delete_statuses.append(outcome.status)
+                outcomes.append(outcome)
+                if not outcome.ok:
+                    error_cnt += 1
+                elif outcome.status == "unverified_absent":
+                    warning_cnt += 1
+                    unverified_paths.append(media_path)
 
         if error_cnt:
             logger.error(f"【同步删除】同步删除 {msg} 未完整完成，失败 {error_cnt} 项")
