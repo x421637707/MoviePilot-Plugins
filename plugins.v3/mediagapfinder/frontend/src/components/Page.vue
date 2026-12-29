@@ -7,17 +7,19 @@
           {{ checkModeLabel(report.tv_check_mode || (report.only_subscribed ? 'subscribed' : 'all')) }}</v-chip>
       </div>
       <div class="mgf-tools">
-        <v-btn icon variant="text" :title="`忽略与免检清单（${ignoreRules.length}）`" @click="openRules">
+        <v-btn icon variant="text" color="primary" :title="`忽略与免检清单（${ignoreRules.length}）`"
+          :aria-label="`忽略与免检清单（${ignoreRules.length}）`" @click="openRules">
           <v-icon>mdi-trash-can-outline</v-icon></v-btn>
-        <v-btn icon variant="text" :title="`订阅记录（${subscribeRecords.length}）`" @click="openRecords">
+        <v-btn icon variant="text" color="primary" :title="`订阅记录（${subscribeRecords.length}）`"
+          :aria-label="`订阅记录（${subscribeRecords.length}）`" @click="openRecords">
           <v-icon>mdi-rss-box</v-icon></v-btn>
-        <v-btn icon variant="text" title="进入设置页" @click="emit('switch')">
+        <v-btn icon variant="text" color="primary" title="进入设置页" aria-label="进入设置页" @click="emit('switch')">
           <v-icon>mdi-cog-outline</v-icon></v-btn>
-        <v-btn v-if="running" color="error" variant="tonal" prepend-icon="mdi-stop"
-          @click="stopScan">停止</v-btn>
-        <v-btn v-else color="primary" variant="flat" prepend-icon="mdi-refresh"
-          :loading="scanning" @click="startScan">重新扫描</v-btn>
-        <v-btn icon variant="text" title="关闭" @click="emit('close')">
+        <v-btn v-if="running" icon variant="text" color="error" title="停止扫描" aria-label="停止扫描"
+          @click="stopScan"><v-icon>mdi-stop</v-icon></v-btn>
+        <v-btn v-else icon variant="text" color="primary" title="重新扫描" aria-label="重新扫描"
+          :loading="scanning" @click="startScan"><v-icon>mdi-refresh</v-icon></v-btn>
+        <v-btn icon variant="text" color="primary" title="关闭" aria-label="关闭" @click="emit('close')">
           <v-icon>mdi-close</v-icon></v-btn>
       </div>
     </div>
