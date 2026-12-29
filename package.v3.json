@@ -128,13 +128,14 @@
     "name": "115网盘储存（X魔改版）",
     "description": "更快更强的115网盘存储模块。（基于 DDSRem 原版魔改）",
     "labels": "云盘",
-    "version": "3.0.5",
+    "version": "3.0.6",
     "release": true,
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "x421637707",
     "system_version": ">=3.2.12",
     "level": 1,
     "history": {
+      "v3.0.6": "P115Api.get_item/get_item_strict/_query_item 新增 ensure_file 参数并透传给 p115client.get_id_to_path；get_parent 改为 ensure_file=False。修复宿主整理成功后清理空目录时因父目录路径不带尾斜杠被当文件解析、返回「上级目录不存在」而残留空目录的问题。上游修复 p115client 后仍可保持该显式目录提示。",
       "v3.0.5": "本地维护版（基于上游 DDSRem 3.0.4 收进本仓库魔改）：修复 p115client 0.0.9.8.7.1 的 patht bug 导致目标文件状态查询必抛 UnboundLocalError、整理被跳过的问题，_query_item 改传相对路径（cid 默认 0，语义不变）绕开，上游修复后可还原；依赖保持 p115client==0.0.9.8.7.1 与 P115StrmHelper 一致。",
       "v3.0.4": "上游 DDSRem 3.0.4：升级 p115client 并适配新版接口与请求参数，修复下载直链鉴权头丢失、目录 ID 解析异常导致列表为空、存储容量查询异常提示等问题，适配严格文件查询回执；要求 MoviePilot >=3.2.12。"
     }

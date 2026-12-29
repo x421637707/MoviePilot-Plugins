@@ -499,12 +499,15 @@ class P115Api:
             )
             return None
 
-    def get_item(self, path: Path) -> Optional[FileItem]:
+    def get_item(
+        self, path: Path, *, ensure_file: Optional[bool] = None
+    ) -> Optional[FileItem]:
         """
         获取文件或目录，不存在返回 None
         如果连续三次调用都是同一个目录且 API 都返回不存在，则接下来的 15 秒内直接返回 None
 
         :param path (Path): 文件或目录路径
+        :param ensure_file (Optional[bool]): 路径类型提示，False 表示确认为目录（目录路径不带尾斜杠时避免被 get_id_to_path 当文件解析）
 
         :return FileItem: 文件项，如果不存在则返回 None
         """
@@ -524,7 +527,7 @@ class P115Api:
         self._get_item_rate_limiter.acquire()
 
         try:
-            return self._query_item(path)
+            return self._query_item(path, ensure_file=ensure_file)
         except FileNotFoundError:
             self._record_get_item_failure(path_str, now)
             return None
@@ -535,11 +538,14 @@ class P115Api:
                 return None
             return file_item
 
-    def get_item_strict(self, path: Path) -> Optional[FileItem]:
+    def get_item_strict(
+        self, path: Path, *, ensure_file: Optional[bool] = None
+    ) -> Optional[FileItem]:
         """
         严格获取文件或目录，无法确认状态时抛出存储查询异常
 
         :param path (Path): 文件或目录路径
+        :param ensure_file (Optional[bool]): 路径类型提示，False 表示确认为目录
 
         :return FileItem: 文件项，确认不存在时返回 None
 
@@ -551,7 +557,7 @@ class P115Api:
                 return cached_item
 
             self._get_item_rate_limiter.acquire()
-            return self._query_item(path)
+            return self._query_item(path, ensure_file=ensure_file)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except Exception as e:
@@ -647,11 +653,14 @@ class P115Api:
             pickcode=item["pickcode"],
         )
 
-    def _query_item(self, path: Path) -> FileItem:
+    def _query_item(
+        self, path: Path, *, ensure_file: Optional[bool] = None
+    ) -> FileItem:
         """
         查询远端文件项并更新正缓存
 
         :param path (Path): 文件或目录路径
+        :param ensure_file (Optional[bool]): 路径类型提示，False 表示确认为目录
 
         :return FileItem: 查询到的文件项
 
@@ -662,12 +671,16 @@ class P115Api:
         query_path = path_str.lstrip("/")
         try:
             file_id = get_id_to_path(
-                client=self.client, path=query_path, **get_ios_ua_app(app=False)
+                client=self.client,
+                path=query_path,
+                ensure_file=ensure_file,
+                **get_ios_ua_app(app=False),
             )
         except KeyError:
             file_id = get_id_to_path(
                 client=self.client,
                 path=query_path,
+                ensure_file=ensure_file,
                 refresh=True,
                 **get_ios_ua_app(app=False),
             )
@@ -744,7 +757,8 @@ class P115Api:
 
         :return FileItem: 父目录文件项，如果不存在则返回 None
         """
-        return self.get_item(Path(fileitem.path).parent)
+        # 父目录一定是目录：不带尾斜杠的目录路径会被 get_id_to_path 按文件解析而误判不存在
+        return self.get_item(Path(fileitem.path).parent, ensure_file=False)
 
     def delete(self, fileitem: FileItem) -> bool:
         """

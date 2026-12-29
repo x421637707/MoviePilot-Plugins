@@ -10,7 +10,7 @@ _query_item 必须传相对路径（cid 默认 0，语义不变）绕开，
 import importlib
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -88,3 +88,33 @@ class TestQueryItemRelativePath(TestCase):
             )
             self.assertNotIn("cid", call.kwargs)
         self.assertTrue(query.call_args_list[1].kwargs["refresh"])
+
+
+class TestEnsureFileHint(TestCase):
+    """ensure_file 提示传递：目录路径需显式声明，避免被 get_id_to_path 当文件解析"""
+
+    def test_query_item_forwards_ensure_file(self):
+        module = _load_api_module()
+        api = _build_api(module)
+        with patch.object(module, "get_id_to_path", return_value=12345) as query, \
+                patch.object(module, "get_attr", return_value=dict(_FILE_ATTR)):
+            api._query_item(Path("/01已归档媒体库/喜剧之王单口季 (2024)"), ensure_file=False)
+        self.assertIs(query.call_args.kwargs["ensure_file"], False)
+
+    def test_query_item_default_hint_is_none(self):
+        module = _load_api_module()
+        api = _build_api(module)
+        with patch.object(module, "get_id_to_path", return_value=12345) as query, \
+                patch.object(module, "get_attr", return_value=dict(_FILE_ATTR)):
+            api._query_item(Path("/01已归档媒体库/喜剧之王单口季 (2024)/ep.mkv"))
+        self.assertIsNone(query.call_args.kwargs["ensure_file"])
+
+    def test_get_parent_requests_directory(self):
+        module = _load_api_module()
+        api = _build_api(module)
+        fileitem = SimpleNamespace(path="/00待归档媒体/喜剧之王单口季 (2024)/Season 3/ep.mkv")
+        with patch.object(api, "get_item", return_value=None) as get_item:
+            api.get_parent(fileitem)
+        args, kwargs = get_item.call_args
+        self.assertEqual(args[0], Path("/00待归档媒体/喜剧之王单口季 (2024)/Season 3"))
+        self.assertIs(kwargs["ensure_file"], False)
