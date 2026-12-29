@@ -108,6 +108,12 @@
       </div>
     </div>
     <div class="mgf-toolbar">
+      <div v-if="report" class="mgf-toolbar-select">
+        <v-btn size="x-small" variant="text" class="mgf-select-page"
+          :disabled="!pagedCards.length" @click="selectPage">勾选本页</v-btn>
+        <v-btn v-if="selected.length" size="x-small" variant="text"
+          @click="selected = []">清空勾选（{{ selected.length }}）</v-btn>
+      </div>
       <div class="mgf-toolbar-actions">
         <v-btn size="small" variant="tonal" rounded="pill" prepend-icon="mdi-refresh"
           :loading="loading" @click="loadReport">刷新</v-btn>
@@ -115,13 +121,6 @@
           :disabled="!batchTargets.length || running" @click="openBatchConfirm">
           批量订阅{{ selected.length ? `（已选 ${selected.length}）` : '' }}</v-btn>
       </div>
-    </div>
-
-    <div v-if="report" class="mgf-count-row">
-      <v-btn size="x-small" variant="text" class="mgf-select-page"
-        :disabled="!pagedCards.length" @click="selectPage">勾选本页</v-btn>
-      <v-btn v-if="selected.length" size="x-small" variant="text"
-        @click="selected = []">清空勾选（{{ selected.length }}）</v-btn>
     </div>
 
     <v-skeleton-loader v-if="loading && !report" type="card@3" />
@@ -166,7 +165,7 @@
                 @update:model-value="toggleCard(card, $event)" />
             </div>
           </div>
-          <div class="mgf-meta">
+          <div class="mgf-meta" :title="card.libraries.join(' / ')">
             <span v-if="card.kind === 'tv'">发现
               <span class="mgf-count">{{ card.totalMissing }}</span> 处断层 ·
               {{ card.units.length }} 季有缺失 · {{ card.libraries.join(' / ') }}</span>
@@ -1114,6 +1113,8 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .mgf-page {
   padding: 16px; text-align: left; box-sizing: border-box;
   width: 100%; max-width: 100%; min-width: 0; overflow-x: clip;
+  /* 宿主弹窗宽度与视口不一致时按容器宽响应（媒体查询保留兜底） */
+  container-type: inline-size; container-name: mgfpage;
 }
 .mgf-page *, .mgf-page *::before, .mgf-page *::after { box-sizing: border-box; }
 /* Header：56px 顶栏（对齐豆瓣中心/下载中心），关闭 X 与工具组同行 */
@@ -1133,36 +1134,41 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .mgf-search { width: 100%; min-width: 0; }
 .mgf-statcards {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px; margin-bottom: 12px;
+  gap: 8px; margin-bottom: 10px;
 }
 .mgf-statcard {
   border: 1px solid rgba(var(--v-theme-on-surface), 0.07); border-radius: 12px;
-  background: rgba(var(--v-theme-on-surface), 0.02); padding: 14px 16px; min-width: 0;
+  background: rgba(var(--v-theme-on-surface), 0.02); padding: 11px 14px; min-width: 0;
 }
 .mgf-stat-label { font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.6); }
 .mgf-stat-value {
-  font-size: 25px; font-weight: 650; line-height: 1.2; margin-top: 8px;
+  font-size: 25px; font-weight: 650; line-height: 1.2; margin-top: 5px;
   font-variant-numeric: tabular-nums; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
 .mgf-stat-unit { font-size: 13px; color: rgba(var(--v-theme-on-surface), 0.55); }
 .mgf-stat-time { font-size: 17px; padding-top: 6px; }
 .mgf-stat-foot {
-  font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.5); margin-top: 7px;
+  font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.5); margin-top: 5px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .mgf-pager {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 8px;
   min-height: 48px; padding-top: 12px; margin-top: 12px; flex-wrap: wrap;
   border-top: 1px solid rgba(var(--v-theme-on-surface), 0.09);
   font-size: 12px; color: rgba(var(--v-theme-on-surface), 0.55);
 }
-.mgf-pager-pages { flex: none; }
+.mgf-pager-pages {
+  flex: none; justify-self: center; max-width: 100%; overflow-x: auto;
+  scrollbar-width: none;
+}
+.mgf-pager-range { justify-self: start; min-width: 0; }
 /* 次级工具栏：统计徽标左、动作按钮右；手机动作区两列等宽 */
 .mgf-toolbar {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 10px;
 }
-.mgf-stats { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.mgf-toolbar-select { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .mgf-toolbar-actions {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
   margin-left: auto; justify-content: flex-end;
@@ -1171,11 +1177,12 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .mgf-toolbar-actions > button { max-width: 100%; }
 /* 筛选区：静态标签在下拉上方，不用浮动标签压边框 */
 .mgf-filters {
-  display: grid; gap: 10px; margin-bottom: 10px; align-items: end;
+  display: grid; gap: 8px; margin-bottom: 8px; align-items: end;
   grid-template-columns: auto repeat(4, minmax(140px, 1fr));
 }
 .mgf-kind-toggle {
   flex: none; justify-self: start; padding: 3px; border-radius: 11px;
+  max-width: 100%; overflow-x: auto; scrollbar-width: none;
   border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
   background: rgba(var(--v-theme-on-surface), 0.02); height: auto;
 }
@@ -1186,7 +1193,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .mgf-kind-toggle :deep([class~="v-btn--active"]) {
   background: rgba(var(--v-theme-on-surface), 0.06); font-weight: 600;
 }
-.mgf-filter-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mgf-filter-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .mgf-filter-label {
   font-size: 12px; line-height: 1.2; white-space: nowrap;
   color: rgba(var(--v-theme-on-surface), 0.6); text-align: left;
@@ -1194,14 +1201,9 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 /* 选择框统一自绘下拉 MgfSelect（触发器+展开菜单跟插件风格一致、
    主题变量深浅色成立、菜单与触发器同宽不偏左不裁切），样式在组件内 */
 /* 计数行 + 每页：内联「每页」文字 + 定宽下拉，无浮动标签不重叠不竖排 */
-.mgf-count-row {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 8px;
-  max-width: 100%; min-width: 0;
-}
-.mgf-count-text { min-width: 0; }
 .mgf-page-size-wrap {
   display: flex; align-items: center; gap: 6px; flex: none;
-  margin-left: auto; white-space: nowrap;
+  margin-left: auto; white-space: nowrap; justify-self: end;
 }
 .mgf-page-size-label { font-size: 12px; white-space: nowrap;
   color: rgba(var(--v-theme-on-surface), 0.6); }
@@ -1252,7 +1254,9 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 .mgf-card-icons {
   display: flex; align-items: center; gap: 6px; flex: none; justify-self: end;
 }
-.mgf-card-check { flex: none; margin: 0; }
+.mgf-card-check { flex: 0 0 auto; margin: 0; }
+.mgf-unit-info :deep([class~="v-checkbox-btn"]),
+.mgf-site-row :deep([class~="v-checkbox-btn"]) { flex: 0 0 auto; }
 .mgf-meta { font-size: 13px; margin: 4px 0 8px; text-align: left; flex: none; }
 .mgf-count {
   color: rgb(var(--v-theme-error)); background: rgba(var(--v-theme-error), 0.1); border-radius: 6px;
@@ -1278,7 +1282,7 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 }
 .mgf-unit-info {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 4px;
-  flex: 0 1 auto; min-width: 0; justify-content: flex-start;
+  flex: 1 1 0; min-width: 0; justify-content: flex-start;
   margin-right: auto; text-align: left;
 }
 .mgf-unit-info > * { flex: none; }
@@ -1347,9 +1351,67 @@ onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
   .mgf-main-title { font-size: 16px; }
   .mgf-tools { flex-wrap: wrap; gap: 4px; }
   .mgf-unit-meta, .mgf-chips { margin-left: 0; }
-  .mgf-unit-actions { flex-wrap: wrap; gap: 4px; }
-  .mgf-unit-actions > button { padding-inline: 7px; min-width: 0; }
-  .mgf-title { font-size: 16px; }
+  /* 季行按钮收紧：一行放下详情/搜索/订阅/标记存在/忽略，不掉行 */
+  .mgf-unit-actions { flex-wrap: nowrap; gap: 2px; max-width: 100%; }
+  .mgf-unit-actions > button {
+    padding-inline: 3px; min-width: 0; height: 24px; font-size: 12px;
+  }
+  .mgf-unit-head { gap: 4px 10px; margin-bottom: 4px; }
+  /* 长标题最多两行、meta 单行省略，给季列表保底高度 */
+  .mgf-title {
+    font-size: 16px; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .mgf-meta {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    margin: 3px 0 6px;
+  }
+  .mgf-units { min-height: 84px; }
+}
+
+/* 容器查询版断点：宿主弹窗比视口窄时同样生效（与上方媒体查询同口径） */
+@container mgfpage (min-width: 1024px) {
+  .mgf-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container mgfpage (max-width: 1023px) {
+  .mgf-grid { grid-template-columns: 1fr; }
+}
+@container mgfpage (max-width: 960px) {
+  .mgf-header { flex-wrap: wrap; }
+  .mgf-tools { flex: 1 1 100%; }
+}
+@container mgfpage (max-width: 860px) {
+  .mgf-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-kind-toggle { grid-column: 1 / -1; }
+  .mgf-filter-library, .mgf-filter-search { grid-column: 1 / -1; }
+  .mgf-statcards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container mgfpage (max-width: 640px) {
+  .mgf-toolbar-actions { margin-left: 0; width: auto; justify-content: flex-end; flex: 1 1 auto; }
+  .mgf-pager-range { display: none; }
+  .mgf-pager { grid-template-columns: minmax(0, 1fr) auto; }
+}
+@container mgfpage (max-width: 600px) {
+  .mgf-card { gap: 8px; padding: 12px; height: 216px; }
+  .mgf-card img.mgf-poster { width: 128px; height: 192px; }
+  .mgf-poster-empty { width: 128px; }
+  .mgf-main-title { font-size: 16px; }
+  .mgf-tools { flex-wrap: wrap; gap: 4px; }
+  .mgf-unit-meta, .mgf-chips { margin-left: 0; }
+  .mgf-unit-actions { flex-wrap: nowrap; gap: 2px; max-width: 100%; }
+  .mgf-unit-actions > button {
+    padding-inline: 3px; min-width: 0; height: 24px; font-size: 12px;
+  }
+  .mgf-unit-head { gap: 4px 10px; margin-bottom: 4px; }
+  .mgf-title {
+    font-size: 16px; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .mgf-meta {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    margin: 3px 0 6px;
+  }
+  .mgf-units { min-height: 84px; }
 }
 
 /* 搜索站点选择弹窗：与列表页同风格（主题变量/圆角/tonal），列表内滚动 */

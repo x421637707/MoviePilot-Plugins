@@ -6,18 +6,21 @@
         {{ data.enabled ? '运行中' : '已停用' }}
       </span>
       <div class="emt-sp"></div>
-      <label class="emt-switchwrap">启用
-        <button class="emt-sw" :class="{ on: enabled }" :disabled="toggling || !data"
-          @click="toggleEnabled"></button>
-      </label>
-      <button class="emt-tonal" :disabled="loading" @click="load">↻ 刷新</button>
-      <button class="emt-primary" :disabled="scanning || !data" @click="scan">
-        {{ scanning ? '扫描中…' : '手动扫描' }}
-      </button>
-      <button v-if="show_switch" class="emt-iconbtn" title="设置" @click="emit('switch')">
+      <div class="emt-actions">
+        <span class="emt-switchwrap">启用
+          <button type="button" class="emt-sw" role="switch" aria-label="启用插件"
+            :aria-checked="enabled" :class="{ on: enabled }" :disabled="toggling || !data"
+            @click="toggleEnabled"></button>
+        </span>
+        <button type="button" class="emt-tonal" :disabled="loading" @click="load">↻ 刷新</button>
+        <button type="button" class="emt-primary" :disabled="scanning || !data" @click="scan">
+          {{ scanning ? '扫描中…' : '手动扫描' }}
+        </button>
+      </div>
+      <button type="button" v-if="show_switch" class="emt-iconbtn" title="设置" aria-label="设置" @click="emit('switch')">
         <svg viewBox="0 0 24 24"><path d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33C5.01,5.24,4.77,5.31,4.65,5.53L2.74,8.85 C2.62,9.05,2.66,9.31,2.86,9.45l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58c-0.18,0.14-0.23,0.41-0.12,0.61 l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54c0.05,0.24,0.24,0.41,0.48,0.41h3.84 c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32 c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94zM12,15.6c-1.98,0-3.6-1.62-3.6-3.6s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"/></svg>
       </button>
-      <button class="emt-iconbtn" title="关闭" @click="emit('close')">
+      <button type="button" class="emt-iconbtn" title="关闭" aria-label="关闭" @click="emit('close')">
         <svg viewBox="0 0 24 24"><path d="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41z"/></svg>
       </button>
     </div>
@@ -53,7 +56,7 @@
         <div class="emt-sec-head">
           <div>
             <div class="emt-sec-title">需要关注</div>
-            <div class="emt-sec-sub">异常集中展示，正常项不占版面</div>
+            <div class="emt-sec-sub">只显示异常，正常项不在此列</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -63,8 +66,9 @@
       </div>
     </div>
 
-    <div class="emt-subtabs">
-      <button v-for="t in tabs" :key="t.key" class="emt-subtab" :class="{ on: tab === t.key }"
+    <div class="emt-subtabs" role="tablist" aria-label="数据页签">
+      <button type="button" v-for="t in tabs" :key="t.key" class="emt-subtab" role="tab"
+        :aria-selected="tab === t.key" :class="{ on: tab === t.key }"
         @click="tab = t.key; page = 1">{{ t.label }}</button>
     </div>
 
@@ -76,21 +80,22 @@
           </div>
           <div v-for="(row, i) in pageRows" :key="i" class="emt-row">
             <span class="time">{{ row.time }}</span>
-            <div>
+            <div class="emt-row-main">
               <div class="ttl">{{ row.title }}</div>
               <div class="meta">{{ row.meta }}</div>
             </div>
-            <span v-if="row.tag" class="emt-chip" :class="row.tagCls">{{ row.tag }}</span>
-            <span v-else></span>
-            <span class="emt-chip" :class="row.statusCls">{{ row.status }}</span>
+            <span v-if="row.tag" class="emt-chip emt-row-tag" :class="row.tagCls">{{ row.tag }}</span>
+            <span v-else class="emt-row-tag"></span>
+            <span v-if="row.status" class="emt-chip emt-row-status" :class="row.statusCls">{{ row.status }}</span>
+            <span v-else class="emt-row-status"></span>
           </div>
           <div class="emt-pager">
             <span class="range">{{ rangeText }}</span>
             <div class="pages">
-              <button class="pg" :disabled="page <= 1" @click="page--">‹</button>
-              <button v-for="p in pageNums" :key="p" class="pg" :class="{ on: p === page }"
-                @click="page = p">{{ p }}</button>
-              <button class="pg" :disabled="page >= pageCount" @click="page++">›</button>
+              <button type="button" class="pg" aria-label="上一页" :disabled="page <= 1" @click="page--">‹</button>
+              <button type="button" v-for="p in pageNums" :key="p" class="pg" :class="{ on: p === page }"
+                :aria-current="p === page ? 'page' : undefined" @click="page = p">{{ p }}</button>
+              <button type="button" class="pg" aria-label="下一页" :disabled="page >= pageCount" @click="page++">›</button>
             </div>
             <span class="psize">每页 10 条</span>
           </div>
@@ -172,23 +177,17 @@ const attention = computed(() => {
   if (!d) return []
   const chips = []
   if (!d.cachepro_writable) chips.push({ cls: 'err', text: d.cachepro_message || '神医缓存目录不可写' })
-  else chips.push({ cls: 'ok', text: '神医缓存目录可写' })
   const libs = d.library_names || []
-  chips.push(libs.length
-    ? { cls: 'ok', text: `已选 ${libs.length} 个媒体库` }
-    : { cls: 'warn', text: '未选择媒体库，不处理任何库' })
+  if (!libs.length) chips.push({ cls: 'warn', text: '未选择媒体库，不处理任何库' })
   const residual = (d.history || []).filter(h => (h.people_residual || 0) > 0).length
   if (residual) chips.push({ cls: 'warn', text: `近记录英文残留 ${residual} 条待复查` })
   const failed = (d.history || []).filter(h => h.ok === false).length
   if (failed) chips.push({ cls: 'err', text: `近记录失败 ${failed} 条` })
   if ((health.value.retry_cooling || 0) > 0)
     chips.push({ cls: 'warn', text: `重试冷却中 ${health.value.retry_cooling} 条` })
-  if ((recheck.value.queue_count || 0) > 0)
-    chips.push({ cls: '', text: `源头补全队列 ${recheck.value.queue_count} 条` })
-  if (!d.enabled) chips.push({ cls: 'warn', text: '插件已停用' })
-  else if (!d.auto_trigger) chips.push({ cls: '', text: '自动触发关闭' })
   return chips
 })
+
 
 function fmt(n) {
   return Number(n || 0).toLocaleString('zh-CN')
@@ -241,8 +240,8 @@ const rows = computed(() => {
       meta: `命中 ${r.hit_count || 0} 次`,
       tag: label[r.engine] || r.engine || '',
       tagCls: r.engine === 'douban' ? 'pri' : '',
-      status: '已缓存',
-      statusCls: 'ok',
+      status: '',
+      statusCls: '',
     }))
   }
   if (tab.value === 'recheck') {

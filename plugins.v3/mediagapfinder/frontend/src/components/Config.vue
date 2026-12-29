@@ -17,7 +17,7 @@
           <div class="mgf-nav">
             <div class="mgf-nav-group">设置</div>
             <button v-for="item in sections" :key="item.key" class="mgf-nav-item"
-              :class="{ 'mgf-nav-on': section === item.key }"
+              :class="{ 'mgf-nav-on': section === item.key }" :title="item.dotTitle || ''"
               @click="section = item.key">
               {{ item.label }}<span v-if="item.dot" class="mgf-dot" :class="item.dot"></span>
             </button>
@@ -26,31 +26,37 @@
 
         <v-card v-show="section === 'basic'" variant="flat" class="mgf-section">
           <v-card-text>
-            <div class="mgf-section-title">基本设置</div>
+            <div class="mgf-section-title">扫描与通知</div>
             <div class="mgf-switch-rows">
               <v-switch v-model="config.notify" label="扫描通知" color="primary" inset hide-details />
-              <v-switch v-model="config.onlyonce" label="保存后立即扫描" color="primary" inset hide-details />
+              <div class="mgf-switch-row-wrap">
+                <v-switch v-model="config.onlyonce" label="保存后立即扫描" color="primary" inset
+                  hide-details :disabled="!config.enabled" />
+                <div v-if="!config.enabled" class="mgf-field-hint mgf-switch-row-hint">
+                  插件未启用，保存后不会立即扫描；先打开顶栏「启用插件」再勾选。</div>
+              </div>
             </div>
             <div class="mgf-field-grid mgf-cron-grid">
               <v-text-field v-model="config.scan_cron" label="定时扫描" variant="outlined" density="compact"
-                placeholder="0 3 * * *" hint="标准五段 cron，留空不定时" persistent-hint />
+                class="mgf-cron-field" placeholder="0 3 * * *" hint="标准五段 cron，留空不定时" persistent-hint />
               <div class="mgf-switch-field">
                 <v-switch v-model="config.auto_subscribe" label="定时自动订阅" color="primary" inset
                   hide-details :disabled="!config.scan_cron" />
                 <div class="mgf-field-hint">
                   定时扫描后自动给缺失季建订阅（从首个缺集起订，已有订阅跳过）</div>
+                <v-text-field v-model.number="config.auto_subscribe_limit" label="自动订阅单轮上限"
+                  type="number" min="1" max="200" variant="outlined" density="compact"
+                  class="mgf-num-field" hint="定时自动订阅一轮最多新建几个" persistent-hint />
               </div>
             </div>
-            <div class="mgf-field-grid mgf-limit-grid">
-              <v-text-field v-model.number="config.batch_subscribe_limit" label="批量订阅单次上限"
-                type="number" min="1" max="200" variant="outlined" density="compact"
-                hint="一次最多新建几个订阅，超出留待下次" persistent-hint />
-              <v-text-field v-model.number="config.auto_subscribe_limit" label="自动订阅单轮上限"
-                type="number" min="1" max="200" variant="outlined" density="compact"
-                hint="定时自动订阅一轮最多新建几个" persistent-hint />
-              <div class="mgf-field-note">
-                护栏：批量/自动订阅都先算总量、按上限截断，已有订阅跳过不重置，
-                逐项结果在列表页回执；本插件新建的订阅可在「订阅记录」里撤销。</div>
+            <div class="mgf-sub-title">高级</div>
+            <div class="mgf-field-grid mgf-advanced-grid">
+              <v-text-field v-model.number="config.concurrency" label="并发数" type="number" min="1" max="16"
+                variant="outlined" density="compact" class="mgf-num-field"
+                hint="网络不稳定时调低" persistent-hint />
+              <v-text-field v-model.number="config.air_buffer_days" label="播出缓冲天数" type="number" min="0"
+                variant="outlined" density="compact" class="mgf-num-field"
+                hint="播出后隔几天才算缺失" persistent-hint />
             </div>
           </v-card-text>
         </v-card>
@@ -62,12 +68,8 @@
               <v-switch v-model="config.check_tv" label="剧集缺季/缺集" color="primary" inset hide-details />
               <v-switch v-model="config.check_collection" label="电影合集缺片" color="primary" inset hide-details />
               <v-switch v-model="config.include_specials" label="包含特别篇（第0季）" color="primary" inset hide-details />
-              <v-switch v-model="config.completed_exempt_enabled" label="完结剧自动免检" color="primary" inset hide-details />
             </div>
-            <div class="mgf-field-hint mgf-section-note">
-              剧集与合集至少保留一种。完结自动免检：已完结且仍有缺集的剧自动整剧忽略、不再提示
-              （可在列表页「忽略规则」删除恢复，删除后不再自动免检）；默认关。
-            </div>
+            <div class="mgf-field-hint mgf-section-note">剧集与合集至少保留一种。</div>
             <div class="mgf-sub-title">剧集检查范围（三选一）</div>
             <v-btn-toggle v-model="config.tv_check_mode" mandatory density="compact"
               variant="outlined" class="mgf-mode-toggle">
@@ -76,14 +78,16 @@
               <v-btn value="subscribed" size="small">仅订阅中的季</v-btn>
             </v-btn-toggle>
             <div class="mgf-field-hint mgf-mode-desc">{{ modeDesc }}合集缺片不受此选项影响。</div>
-            <div class="mgf-field-grid mgf-numeric-grid">
-              <v-text-field v-model.number="config.concurrency" label="并发数" type="number" min="1" max="16"
-                variant="outlined" density="compact" hint="网络不稳定时调低" persistent-hint />
-              <v-text-field v-model.number="config.air_buffer_days" label="播出缓冲天数" type="number" min="0"
-                variant="outlined" density="compact" hint="播出后隔几天才算缺失" persistent-hint />
-              <v-text-field v-model.number="config.max_candidates" label="候选显示数量" type="number" min="1" max="50"
-                variant="outlined" density="compact" hint="候选列表最多显示几条" persistent-hint />
+            <div class="mgf-sub-title">免检策略</div>
+            <div class="mgf-switch-rows">
+              <v-switch v-model="config.completed_exempt_enabled" label="完结剧自动免检" color="primary" inset hide-details />
             </div>
+            <details class="mgf-fold">
+              <summary>完结免检说明</summary>
+              <div class="mgf-field-hint">
+                开启后，已完结且仍有缺集的剧会被自动整剧忽略、不再提示；
+                可在列表页「忽略规则」删除恢复，删除后不再自动免检。默认关。</div>
+            </details>
           </v-card-text>
         </v-card>
 
@@ -94,6 +98,8 @@
               <v-chip size="x-small" variant="tonal">
                 已选 {{ (config.libraries || []).length }} / {{ libraries.length }}</v-chip>
               <v-spacer />
+              <v-btn size="x-small" variant="tonal" rounded="pill" :loading="loading"
+                prepend-icon="mdi-refresh" title="刷新媒体库列表" @click="loadOptions">刷新</v-btn>
               <v-btn size="x-small" variant="tonal" rounded="pill" :disabled="!libraries.length"
                 @click="selectAllLibraries">全选</v-btn>
               <v-btn size="x-small" variant="text" rounded="pill" :disabled="!(config.libraries || []).length"
@@ -122,25 +128,37 @@
 
         <v-card v-show="section === 'download'" variant="flat" class="mgf-section">
           <v-card-text>
-            <div class="mgf-section-title">下载提交</div>
+            <div class="mgf-section-title">补齐与下载</div>
+            <div class="mgf-field-grid mgf-limit-grid">
+              <v-text-field v-model.number="config.batch_subscribe_limit" label="批量订阅单次上限"
+                type="number" min="1" max="200" variant="outlined" density="compact"
+                class="mgf-num-field" hint="一次最多新建几个订阅，超出留待下次" persistent-hint />
+              <v-text-field v-model.number="config.max_candidates" label="候选显示数量" type="number" min="1" max="50"
+                variant="outlined" density="compact" class="mgf-num-field"
+                hint="候选列表最多显示几条" persistent-hint />
+              <div class="mgf-field-note">
+                护栏：批量/自动订阅都先算总量、按上限截断，已有订阅跳过不重置，
+                逐项结果在列表页回执；本插件新建的订阅可在「订阅记录」里撤销。</div>
+            </div>
             <div class="mgf-field-grid mgf-download-grid">
               <v-text-field v-model="config.downloader" label="下载器（留空默认）"
-                variant="outlined" density="compact" />
+                variant="outlined" density="compact"
+                hint="搜索下载提交到哪个下载器，留空用 MP 默认" persistent-hint />
               <v-text-field v-model="config.save_path" label="保存路径（留空默认）"
-                variant="outlined" density="compact" />
+                variant="outlined" density="compact"
+                hint="下载保存目录，留空用下载器/MP 默认路径" persistent-hint />
             </div>
           </v-card-text>
         </v-card>
 
-        <v-alert type="info" variant="tonal" density="compact" class="mgf-config-alert">
-          查漏只对比媒体库与 TMDB 资料；补齐靠搜索下载或订阅，插件本身不删除任何媒体文件。
-          永久忽略整剧/整季/从第 N 集起查、合集单片/整个合集在列表页设置，保存后立即生效。
-        </v-alert>
+        <div class="mgf-foot-note">
+          查漏只对比媒体库与 TMDB 资料，补齐靠搜索下载或订阅，插件不删除媒体文件；
+          永久忽略（整剧/整季/从第 N 集起查/合集）在列表页设置，保存后立即生效。
+        </div>
           </div>
         </div>
       </v-card-text>
       <v-card-actions class="mgf-config-actions">
-        <v-btn variant="text" rounded="pill" :loading="loading" @click="loadOptions">刷新媒体库</v-btn>
         <span v-if="dirty" class="mgf-dirty">● 有未保存修改</span>
         <v-spacer />
         <v-btn variant="tonal" rounded="pill" :disabled="!dirty" @click="resetConfig">取消</v-btn>
@@ -198,11 +216,15 @@ function unwrap(response) {
 }
 
 const sections = computed(() => [
-  { key: 'basic', label: '基本设置', dot: config.enabled ? 'mgf-dot-ok' : '' },
+  { key: 'basic', label: '扫描与通知',
+    dot: config.enabled ? 'mgf-dot-ok' : 'mgf-dot-warn',
+    dotTitle: config.enabled ? '插件已启用' : '插件未启用' },
   { key: 'scope', label: '检查范围' },
+  // 空选 = 扫描全部库，是有效状态不报警告；选中才亮绿点
   { key: 'libraries', label: '扫描媒体库',
-    dot: (config.libraries || []).length ? 'mgf-dot-ok' : 'mgf-dot-warn' },
-  { key: 'download', label: '下载提交' },
+    dot: (config.libraries || []).length ? 'mgf-dot-ok' : '',
+    dotTitle: (config.libraries || []).length ? '只扫描所选库' : '未选库：扫描全部电影与电视剧库' },
+  { key: 'download', label: '补齐与下载' },
 ])
 const modeDesc = computed(() => ({
   all: '全部缺失：整季全缺和已有季的缺集都报。',
@@ -317,11 +339,17 @@ onMounted(loadOptions)
 .mgf-config-card { border-radius: 12px; }
 .mgf-config-toolbar {
   display: flex; align-items: center; gap: 8px; min-height: 56px;
-  padding: 6px 8px 6px 16px; flex-wrap: wrap;
+  padding: 6px 8px 6px 16px; flex-wrap: nowrap;
   border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
 }
 .mgf-config-heading { font-size: 18px; font-weight: 600; white-space: nowrap; }
-.mgf-master-switch { flex: none; }
+.mgf-master-switch { flex: none; width: auto; }
+.mgf-master-switch :deep([class~="v-selection-control"]) {
+  flex-direction: row-reverse; gap: 8px; min-height: 40px;
+}
+.mgf-master-switch :deep([class~="v-label"]) {
+  white-space: nowrap; font-size: 14px; opacity: 1;
+}
 .mgf-config-body { padding: 0; }
 .mgf-layout { display: flex; align-items: stretch; }
 .mgf-nav {
@@ -351,9 +379,12 @@ onMounted(loadOptions)
 .mgf-dot-ok { background: rgba(var(--v-theme-success), 0.8); }
 .mgf-dot-warn { background: rgba(var(--v-theme-warning), 0.85); }
 .mgf-main { flex: 1; min-width: 0; padding: 18px 20px; }
+.mgf-section, .mgf-foot-note { max-width: 920px; }
 .mgf-dirty { font-size: 12px; color: rgb(var(--v-theme-warning)); }
 .mgf-config-actions {
   padding: 12px 16px; border-top: 1px solid rgba(var(--v-theme-on-surface), 0.09);
+  position: sticky; bottom: 0; z-index: 3;
+  background: rgb(var(--v-theme-surface));
 }
 .mgf-section {
   border-radius: 12px; margin-bottom: 12px;
@@ -378,22 +409,26 @@ onMounted(loadOptions)
 
 /* 开关行：标签横排靠左、开关靠右，标签不许被挤成竖排。
    宿主会改 selection-control 方向/收缩，全部显式钉死。 */
-.mgf-switch-grid { display: grid; gap: 8px 20px; align-items: center; }
 .mgf-switch-rows { display: flex; flex-direction: column; }
 .mgf-switch-rows > * { padding: 2px 14px; }
 .mgf-switch-rows > * + * {
   border-top: 1px solid rgba(var(--v-theme-on-surface), 0.07);
 }
-.mgf-switch-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.mgf-switch-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.mgf-config :deep([class~="v-switch"]) { width: 100%; min-width: 0; }
-.mgf-config :deep([class~="v-selection-control"]) {
+.mgf-switch-row-hint { padding: 0 0 8px; }
+/* width:100% 只限开关行内，顶栏总开关保持自然宽（否则撑满整行把
+   标题/图标挤到下一行，顶栏变三行） */
+.mgf-switch-rows :deep([class~="v-switch"]),
+.mgf-switch-field :deep([class~="v-switch"]) { width: 100%; min-width: 0; }
+.mgf-switch-rows :deep([class~="v-selection-control"]),
+.mgf-switch-field :deep([class~="v-selection-control"]) {
   display: flex !important; flex-direction: row-reverse !important;
   align-items: center; justify-content: space-between;
   width: 100%; min-height: 44px;
 }
-.mgf-config :deep([class~="v-selection-control__wrapper"]) { flex: none; }
-.mgf-config :deep([class~="v-switch"] [class~="v-label"]) {
+.mgf-switch-rows :deep([class~="v-selection-control__wrapper"]),
+.mgf-switch-field :deep([class~="v-selection-control__wrapper"]) { flex: none; }
+.mgf-switch-rows :deep([class~="v-switch"] [class~="v-label"]),
+.mgf-switch-field :deep([class~="v-switch"] [class~="v-label"]) {
   flex: 1 1 auto; min-width: 0; width: auto;
   white-space: normal; word-break: keep-all; overflow-wrap: normal;
   font-size: 14px; line-height: 1.35; opacity: 1; text-align: left;
@@ -402,10 +437,13 @@ onMounted(loadOptions)
 
 /* 输入框等宽列 + 说明对齐；标签/提示不许竖排 */
 .mgf-field-grid { display: grid; gap: 14px 20px; margin-top: 16px; align-items: start; }
-.mgf-cron-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
-.mgf-limit-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.mgf-numeric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.mgf-download-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); margin-top: 0; }
+.mgf-cron-grid { grid-template-columns: 300px minmax(0, 1fr); }
+.mgf-limit-grid { grid-template-columns: 200px 200px minmax(0, 1fr); }
+.mgf-advanced-grid { grid-template-columns: 200px 200px; margin-top: 0; }
+.mgf-download-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+.mgf-num-field[class~="v-text-field"] { width: 200px; max-width: 100%; }
+.mgf-cron-field { width: 300px; max-width: 100%; }
+.mgf-switch-field .mgf-num-field { margin-top: 10px; }
 .mgf-field-grid :deep([class~="v-text-field"]) { width: 100%; min-width: 0; }
 .mgf-config :deep([class~="v-input__control"]),
 .mgf-config :deep([class~="v-field"]) { width: 100%; min-width: 0; }
@@ -431,6 +469,7 @@ onMounted(loadOptions)
   height: auto !important; min-height: 40px; padding: 3px;
   border-radius: 11px; border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
   background: rgba(var(--v-theme-on-surface), 0.02); overflow-x: auto;
+  scrollbar-width: none;
 }
 .mgf-mode-toggle :deep([class~="v-btn"]) {
   flex: none; width: auto; min-width: 0;
@@ -460,24 +499,30 @@ onMounted(loadOptions)
   border-color: rgb(var(--v-theme-primary));
   background: rgba(var(--v-theme-primary), 0.10);
 }
+.mgf-lib-card :deep([class~="v-checkbox-btn"]) { flex: 0 0 auto; }
 .mgf-lib-name {
   flex: 1; min-width: 0; font-size: 14px; text-align: left;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.mgf-config-alert { border-radius: 12px; }
+.mgf-foot-note {
+  font-size: 12px; line-height: 1.6; padding: 2px 4px 6px;
+  color: rgba(var(--v-theme-on-surface), 0.55);
+}
+.mgf-fold { margin-top: 8px; }
+.mgf-fold summary {
+  font-size: 12px; cursor: pointer; padding: 4px 0;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+}
+.mgf-fold .mgf-field-hint { padding: 2px 0 4px; }
 
 /* 半屏降列 */
 @media (max-width: 960px) {
-  .mgf-switch-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-limit-grid { grid-template-columns: 200px 200px; }
   .mgf-field-note { grid-column: 1 / -1; padding-top: 0; }
-  .mgf-mode-desc { grid-template-columns: minmax(0, 1fr); }
 }
 @container (max-width: 960px) {
-  .mgf-switch-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mgf-limit-grid { grid-template-columns: 200px 200px; }
   .mgf-field-note { grid-column: 1 / -1; padding-top: 0; }
-  .mgf-mode-desc { grid-template-columns: minmax(0, 1fr); }
 }
 /* 手机/窄容器：全部单列，标签横排、开关靠右、输入满宽、
    三选一纵向三行不重叠 */
@@ -486,6 +531,8 @@ onMounted(loadOptions)
   .mgf-nav {
     width: 100%; flex: none; display: flex; overflow-x: auto;
     scrollbar-width: none; padding: 6px 10px; gap: 5px;
+    mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
     border-right: 0;
     border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
   }
@@ -501,18 +548,23 @@ onMounted(loadOptions)
 @media (max-width: 640px) {
   .mgf-config-actions { padding: 10px 12px; }
   .mgf-section :deep([class~="v-card-text"]) { padding: 14px; }
-  .mgf-switch-grid-3, .mgf-switch-grid-4 { grid-template-columns: minmax(0, 1fr); }
-  .mgf-switch-grid { gap: 2px; }
   .mgf-cron-grid, .mgf-download-grid,
-  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: minmax(0, 1fr); }
+  .mgf-limit-grid, .mgf-advanced-grid { grid-template-columns: minmax(0, 1fr); }
+  .mgf-num-field[class~="v-text-field"], .mgf-cron-field { width: 100%; }
   .mgf-field-grid { gap: 12px; }
-  .mgf-mode-toggle { width: 100%; }
+  .mgf-mode-toggle {
+    width: 100%;
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
 }
 @container (max-width: 760px) {
   .mgf-layout { flex-direction: column; }
   .mgf-nav {
     width: 100%; flex: none; display: flex; overflow-x: auto;
     scrollbar-width: none; padding: 6px 10px; gap: 5px;
+    mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
     border-right: 0;
     border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
   }
@@ -527,11 +579,14 @@ onMounted(loadOptions)
 @container (max-width: 640px) {
   .mgf-config-actions { padding: 10px 12px; }
   .mgf-section :deep([class~="v-card-text"]) { padding: 14px; }
-  .mgf-switch-grid-3, .mgf-switch-grid-4 { grid-template-columns: minmax(0, 1fr); }
-  .mgf-switch-grid { gap: 2px; }
   .mgf-cron-grid, .mgf-download-grid,
-  .mgf-limit-grid, .mgf-numeric-grid { grid-template-columns: minmax(0, 1fr); }
+  .mgf-limit-grid, .mgf-advanced-grid { grid-template-columns: minmax(0, 1fr); }
+  .mgf-num-field[class~="v-text-field"], .mgf-cron-field { width: 100%; }
   .mgf-field-grid { gap: 12px; }
-  .mgf-mode-toggle { width: 100%; }
+  .mgf-mode-toggle {
+    width: 100%;
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
 }
 </style>
