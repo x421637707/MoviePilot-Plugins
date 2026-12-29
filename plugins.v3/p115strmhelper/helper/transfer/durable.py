@@ -58,10 +58,13 @@ class DurableBatchTransfer:
         """
         from app.plugins.p115disk.p115_api import P115Api
 
+        # 宿主 V3 会先用存储引用兼容包装器包住插件适配器，这里取回原实例再判定
+        source = getattr(source_oper, "_operator", None) or source_oper
+        target = getattr(target_oper, "_operator", None) or target_oper
         return (
-            isinstance(source_oper, P115Api)
-            and isinstance(target_oper, P115Api)
-            and source_oper.client is target_oper.client
+            isinstance(source, P115Api)
+            and isinstance(target, P115Api)
+            and source.client is target.client
         )
 
     @staticmethod
@@ -139,7 +142,9 @@ class DurableBatchTransfer:
         if matches:
             return self._observation(states.CONFLICT, reason="存在多个匹配副本")
         source_oper = operation["source_oper"]
-        source_folder = source_oper.get_item_strict(Path(source.path).parent)
+        source_folder = source_oper.get_item_strict(
+            Path(source.path).parent, ensure_file=False
+        )
         if source_folder and any(
             item.fileid == source.fileid and item.path == source.path
             for item in self._list(source_oper, source_folder)
@@ -201,7 +206,7 @@ class DurableBatchTransfer:
                         raise errors[key]
                     if key not in sources:
                         try:
-                            folder = oper.get_item_strict(parent)
+                            folder = oper.get_item_strict(parent, ensure_file=False)
                             if folder is None:
                                 logger.warning(
                                     "【整理接管】批次=%s，源目录不存在：%r",
@@ -356,7 +361,7 @@ class DurableBatchTransfer:
             source.path,
             str(target_file),
         )
-        folder = target_oper.get_item_strict(target_file.parent)
+        folder = target_oper.get_item_strict(target_file.parent, ensure_file=False)
         if not folder or folder.type != "dir" or not folder.fileid:
             logger.error(
                 "【整理接管】目标目录不可用：任务=%s，路径=%r，无法开始 %s",

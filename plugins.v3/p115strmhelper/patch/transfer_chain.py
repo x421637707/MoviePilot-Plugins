@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterator, Optional, Set, Tuple
 from app.sdk.logging import logger
 
 from ..core.config import configer
+from ..helper.transfer.storage_identity import same_storage
 
 
 _context: ContextVar[Optional[Tuple[Any, Any]]] = ContextVar(
@@ -102,8 +103,8 @@ class TransferChainPatcher:
                 enabled = bool(
                     configer.pan_transfer_linked_subtitle_audio
                     and source
-                    and source.storage == storage_module
-                    and target in (None, storage_module)
+                    and same_storage(source.storage, storage_module)
+                    and (target is None or same_storage(target, storage_module))
                     and mode in (None, "move", "copy")
                 )
                 token = _linked_request.set(enabled)
@@ -206,7 +207,7 @@ class TransferChainPatcher:
                 selected_token = _selected.set({})
                 try:
                     if (
-                        task.fileitem.storage == storage_module
+                        same_storage(task.fileitem.storage, storage_module)
                         and task.fileitem.type == "file"
                     ):
                         with handler.operation():
@@ -378,6 +379,6 @@ class TransferChainPatcher:
         return bool(
             cls._enabled
             and cls._storage_module
-            and source_storage == cls._storage_module
-            and target_storage == cls._storage_module
+            and same_storage(source_storage, cls._storage_module)
+            and same_storage(target_storage, cls._storage_module)
         )

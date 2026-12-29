@@ -3,6 +3,8 @@ from threading import Event, RLock, Thread, current_thread, local
 from time import monotonic
 from typing import Any, Dict, List
 
+from .storage_identity import same_storage
+
 
 class _WorkerStop:
     def __init__(self, host_event: Event, retiring: Event) -> None:
@@ -54,8 +56,8 @@ class BatchWorkers:
             media_type = (checkpoint.resolved_mediainfo or {}).get("type") or media_type
         return bool(
             source.type == "file"
-            and source.storage == self.storage
-            and target == self.storage
+            and same_storage(source.storage, self.storage)
+            and same_storage(target, self.storage)
             and mode in {"move", "copy"}
             and (
                 media_type

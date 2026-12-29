@@ -1426,7 +1426,7 @@ class MemoryDrive:
             self.items[item.fileid] = item
             return item.model_copy(deep=True)
 
-    def get_item_strict(self, path: Path) -> Optional[Any]:
+    def get_item_strict(self, path: Path, *, ensure_file: Optional[bool] = None) -> Optional[Any]:
         """
         严格查询测试文件
         """

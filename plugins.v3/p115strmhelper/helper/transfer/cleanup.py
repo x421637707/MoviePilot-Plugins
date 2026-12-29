@@ -100,7 +100,7 @@ def _cleanup_paths(paths: List[str], source_oper: Any) -> bool:
         if len(path.parts) <= 2 or any(root.is_relative_to(path) for root in protected):
             return None
         if path not in folders:
-            folders[path] = source_oper.get_item_strict(path)
+            folders[path] = source_oper.get_item_strict(path, ensure_file=False)
         folder = folders[path]
         if not folder or folder.type != "dir" or not folder.fileid:
             return None

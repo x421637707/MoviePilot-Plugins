@@ -9,6 +9,7 @@ from app.db.oper.transferpending import TransferPendingOper
 from app.sdk.logging import logger
 
 from .planning import LINKED_SKIP, MAIN_ACTION
+from .storage_identity import same_storage, storage_references
 
 
 def claim_batch_recovery(chain: Any, workers: Any, claimed: List[Any]) -> List[Any]:
@@ -26,6 +27,7 @@ def claim_batch_recovery(chain: Any, workers: Any, claimed: List[Any]) -> List[A
     after = None
     scanned = 0
     original_count = len(claimed)
+    storage_reference_set = sorted(storage_references(workers.storage))
     try:
         while capacity > 0 and scanned < repository._MAX_RECOVERY_SCAN_TASKS:
             if workers._stopping.is_set():
@@ -47,7 +49,7 @@ def claim_batch_recovery(chain: Any, workers: Any, claimed: List[Any]) -> List[A
                             TransferPending.task_id.in_(
                                 [item[0] for item in candidates]
                             ),
-                            TransferPending.storage == workers.storage,
+                            TransferPending.storage.in_(storage_reference_set),
                             TransferPending.state == "planned",
                         )
                     ).all()
@@ -62,7 +64,7 @@ def claim_batch_recovery(chain: Any, workers: Any, claimed: List[Any]) -> List[A
                     continue
                 items = plan.get("items") or []
                 if not (
-                    plan.get("target_storage") == workers.storage
+                    same_storage(plan.get("target_storage"), workers.storage)
                     and plan.get("resolved_transfer_type") in {"move", "copy"}
                     and (
                         plan.get("skip_reason") == LINKED_SKIP
