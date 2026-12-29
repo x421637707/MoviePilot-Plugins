@@ -1,3 +1,4 @@
+from errno import ENOENT, ENOTDIR
 from filecmp import cmp as files_equal
 from shutil import move as shutil_move, rmtree
 from collections import defaultdict
@@ -339,6 +340,45 @@ class MonitorLife:
 
         walk_cd2_dir(root)
 
+    def _safe_iter_files(self, cid: int, label: str, state: Optional[Dict] = None):
+        """
+        遍历 115 文件夹，文件夹已失效时降级跳过
+
+        生活事件发出到遍历之间文件夹可能已被移动/删除，此时
+        iter_files 抛 ENOENT/ENOTDIR（2026-12-29 实测
+        [Errno 20] <file_id>）。这类失效只记警告并结束遍历，
+        不冒泡杀生活事件线程、不发运行异常通知；其余错误
+        （鉴权、限流等）照常抛出。state 记录 yielded/invalid，
+        供调用方决定是否撤销防重复标记。
+        """
+        try:
+            for item in iter_files(
+                self._client,
+                cid=int(cid),
+                with_path=True,
+                order="user_ptime",
+                max_workers=None,
+                with_ancestors=True,
+                cooldown=2,
+                use_media_api=False,
+                **configer.get_ios_ua_app(),
+            ):
+                if state is not None:
+                    state["yielded"] = state.get("yielded", 0) + 1
+                yield item
+        except OSError as e:
+            if e.errno not in (ENOENT, ENOTDIR):
+                raise
+            if state is not None:
+                state["invalid"] = True
+            logger.warning(
+                "【监控生活事件】文件夹已失效（errno=%s id=%s），跳过遍历: %s",
+                e.errno,
+                cid,
+                label,
+            )
+            return
+
     def media_transfer(self, event: Dict[str, Any], file_path: Path, rmt_mediaext):
         """
         运行媒体文件整理
@@ -372,16 +412,11 @@ class MonitorLife:
                     pantransfercacher.delete_pan_transfer_list.append(
                         str(event["file_id"])
                     )
-                for item in iter_files(
-                    self._client,
+                _iter_state: Dict[str, Any] = {}
+                for item in self._safe_iter_files(
                     cid=int(file_id),
-                    with_path=True,
-                    order="user_ptime",
-                    max_workers=None,
-                    with_ancestors=True,
-                    cooldown=2,
-                    use_media_api=False,
-                    **configer.get_ios_ua_app(),
+                    label=org_file_path,
+                    state=_iter_state,
                 ):
                     try:
                         check_iter_path_data(item)
@@ -463,6 +498,16 @@ class MonitorLife:
                         )
                         transferchain.do_transfer(fileitem=fileitem)
                         logger.info(f"【网盘整理】{file_path} 加入整理列队")
+                if _iter_state.get("invalid") and not _iter_state.get("yielded"):
+                    # 文件夹失效且 0 文件投递：撤防重复标记，
+                    # 后续同文件夹事件可重试，不被本次失败永久挡住
+                    if (
+                        str(event["file_id"])
+                        in pantransfercacher.delete_pan_transfer_list
+                    ):
+                        pantransfercacher.delete_pan_transfer_list.remove(
+                            str(event["file_id"])
+                        )
         else:
             # 文件情况，直接整理
             if file_path.suffix.lower() in rmt_mediaext:
@@ -587,16 +632,9 @@ class MonitorLife:
                 )
             )
             for batch in batched(
-                iter_files(
-                    self._client,
+                self._safe_iter_files(
                     cid=int(file_id),
-                    with_path=True,
-                    order="user_ptime",
-                    max_workers=None,
-                    with_ancestors=True,
-                    cooldown=2,
-                    use_media_api=False,
-                    **configer.get_ios_ua_app(),
+                    label=org_file_path,
                 ),
                 7_000,
             ):
