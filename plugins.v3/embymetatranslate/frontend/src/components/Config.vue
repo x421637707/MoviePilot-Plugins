@@ -173,10 +173,11 @@
           </div>
         </div>
 
-        <!-- 3 翻译内容 -->
-        <div v-if="section === 'content'" class="emt-section">
-          <div class="emt-sec-title">翻译内容</div>
-          <div class="emt-sec-sub">译什么、演职员保留多少、源头不全时怎么补</div>
+        <!-- 3 翻译设置（翻译内容 + 豆瓣与AI来源 + 提示词） -->
+        <div v-if="section === 'translate'" class="emt-section">
+          <div class="emt-sec-title">翻译设置</div>
+          <div class="emt-sec-sub">译什么、演职员保留多少、源头补全、豆瓣与 AI 来源</div>
+          <div class="emt-subhead">翻译对象<span v-if="anyChanged(['translate_actors','translate_title','translate_overview','translate_episode_overview'])" class="emt-markdot" title="此子区有未保存修改"></span></div>
           <div v-for="item in objectSwitches" :key="item.key" class="emt-swrow" :class="{ changed: isChanged(item.key) }">
             <div>{{ item.label }}<div class="hint">{{ item.hint }}</div></div>
             <button type="button" class="emt-sw" role="switch" :aria-label="item.label"
@@ -217,12 +218,9 @@
               v-model="config.source_recheck_daily_cap">
             <div class="hint">默认 20；清空保存回默认</div>
           </div>
-        </div>
 
-        <!-- 4 AI 与豆瓣 -->
-        <div v-if="section === 'ai'" class="emt-section">
-          <div class="emt-sec-title">AI 与豆瓣</div>
-          <div class="emt-sec-sub">豆瓣中文优先，AI 兜底</div>
+          <div class="emt-subhead">豆瓣与 AI 来源<span v-if="anyChanged(['douban_enabled','ai_mode','ai_translate_mode','ai_endpoint','ai_model','ai_key'])" class="emt-markdot" title="此子区有未保存修改"></span></div>
+          <div class="emt-sec-sub" style="margin-bottom:4px">豆瓣中文优先，AI 兜底</div>
           <div class="emt-swrow" :class="{ changed: isChanged('douban_enabled') }">
             <div>豆瓣中文优先<div class="hint">关闭后全部走 AI 翻译</div></div>
             <button type="button" class="emt-sw" role="switch" aria-label="豆瓣中文优先"
@@ -365,7 +363,7 @@ const DEFAULTS = {
   source_recheck_enabled: true, source_recheck_daily_cap: 20,
 }
 const SECRET_KEYS = ['emby_admin_key', 'ai_key']
-// AI Key 随「单独配置」在 AI 区展开；Emby Key 在基本设置「连接与挂载」
+// AI Key 随「单独配置」在翻译设置区展开；Emby Key 在基本设置「连接与挂载」
 const objectSwitches = [
   { key: 'translate_actors', label: '翻译演员与角色',
     hint: '演员名与角色名译为中文，豆瓣中文优先、AI 兜底' },
@@ -434,15 +432,15 @@ const FIELD_SECTION = {
   daily_cron: 'basic', daily_cap: 'basic', daily_days: 'basic', manual_cap: 'basic',
   item_delay_seconds: 'basic', ai_batch_delay_seconds: 'basic', douban_cooldown_seconds: 'basic',
   libraries: 'libraries',
-  translate_actors: 'content', translate_title: 'content', translate_overview: 'content',
-  translate_episode_overview: 'content', max_actors: 'content', add_role_prefix: 'content',
-  remove_no_avatar: 'content', source_recheck_enabled: 'content',
-  source_recheck_daily_cap: 'content',
-  douban_enabled: 'ai', ai_mode: 'ai', ai_translate_mode: 'ai', ai_endpoint: 'ai',
-  ai_model: 'ai', ai_key: 'ai',
-  prompt_quality: 'ai', prompt_fast: 'ai', prompt_overview: 'ai', prompt_title: 'ai',
+  translate_actors: 'translate', translate_title: 'translate', translate_overview: 'translate',
+  translate_episode_overview: 'translate', max_actors: 'translate', add_role_prefix: 'translate',
+  remove_no_avatar: 'translate', source_recheck_enabled: 'translate',
+  source_recheck_daily_cap: 'translate',
+  douban_enabled: 'translate', ai_mode: 'translate', ai_translate_mode: 'translate', ai_endpoint: 'translate',
+  ai_model: 'translate', ai_key: 'translate',
+  prompt_quality: 'translate', prompt_fast: 'translate', prompt_overview: 'translate', prompt_title: 'translate',
 }
-const SECTION_LABELS = { basic: '基本设置', libraries: '媒体库', content: '翻译内容', ai: 'AI 与豆瓣' }
+const SECTION_LABELS = { basic: '基本设置', libraries: '媒体库', translate: '翻译设置' }
 const scheduleKeys = ['daily_cron', 'daily_cap', 'daily_days', 'manual_cap',
   'item_delay_seconds', 'ai_batch_delay_seconds', 'douban_cooldown_seconds']
 const throttleKeys = ['item_delay_seconds', 'ai_batch_delay_seconds', 'douban_cooldown_seconds']
@@ -493,9 +491,8 @@ const sections = computed(() => [
     ...navDot('basic', optionsLoaded.value && !cachepro.value.writable, '神医缓存目录不可写') },
   { key: 'libraries', label: '媒体库',
     ...navDot('libraries', !config.libraries.length, '未选择媒体库，不处理任何库') },
-  { key: 'content', label: '翻译内容', ...navDot('content', false, '') },
-  { key: 'ai', label: 'AI 与豆瓣',
-    ...navDot('ai', aiCustomIncomplete.value, '单独配置未填 Endpoint / 模型，AI 兜底会被跳过') },
+  { key: 'translate', label: '翻译设置',
+    ...navDot('translate', aiCustomIncomplete.value, '单独配置未填 Endpoint / 模型，AI 兜底会被跳过') },
 ])
 const aiCustomIncomplete = computed(() =>
   config.ai_mode === 'custom' &&
