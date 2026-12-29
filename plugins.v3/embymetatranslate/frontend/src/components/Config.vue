@@ -66,7 +66,7 @@
               @click="config.refresh_after = !config.refresh_after"></button>
           </div>
 
-          <div class="emt-subhead">连接与挂载<span v-if="anyChanged(['cachepro_path','emby_server'])" class="emt-markdot" title="此子区有未保存修改"></span></div>
+          <div class="emt-subhead">连接与挂载<span v-if="anyChanged(['cachepro_path','emby_server','emby_admin_key'])" class="emt-markdot" title="此子区有未保存修改"></span></div>
           <div class="emt-formgrid">
             <div class="emt-field" :class="{ changed: isChanged('cachepro_path') }">
               <label for="emt-cachepro-path">神医元数据缓存根目录（容器内路径）</label>
@@ -78,6 +78,21 @@
               <input id="emt-emby-server" class="emt-inp" v-model="config.emby_server" placeholder="留空取第一个 Emby 服务">
               <div class="hint">多服务时填写服务名区分</div>
             </div>
+          </div>
+          <div class="emt-field emt-cred" style="margin-top:14px" :class="{ changed: isChanged('emby_admin_key') }">
+            <div class="emt-cred-head">
+              <label for="emt-secret-emby_admin_key">Emby 管理员 API Key（可选）</label>
+              <span class="emt-chip" :class="secretStatusCls('emby_admin_key')">{{ secretStatus('emby_admin_key') }}</span>
+            </div>
+            <div class="emt-cred-row">
+              <input id="emt-secret-emby_admin_key" class="emt-inp" type="password" autocomplete="off"
+                v-model="secrets.emby_admin_key" :placeholder="secretPlaceholder('emby_admin_key')">
+              <button type="button" v-if="hasSecret('emby_admin_key') && !cleared.emby_admin_key" class="emt-tonal"
+                @click="cleared.emby_admin_key = true; secrets.emby_admin_key = ''">清除</button>
+              <button type="button" v-if="cleared.emby_admin_key" class="emt-tonal"
+                @click="cleared.emby_admin_key = false">撤销清除</button>
+            </div>
+            <div class="hint">{{ cleared.emby_admin_key ? '保存后将清空此项' : '用途：演职人员改名回写 Emby 需管理员权限；留空用 MP 媒体服务器 Key，不回显明文，留空保存不修改' }}</div>
           </div>
           <div class="emt-subhead">定时与上限<span v-if="anyChanged(scheduleKeys)" class="emt-markdot" title="此子区有未保存修改"></span></div>
           <div class="emt-sec-sub" style="margin-bottom:10px">指纹跳过不占上限名额</div>
@@ -266,29 +281,6 @@
             </div>
           </template>
 
-          <div class="emt-subhead">凭据<span v-if="anyChanged(credKeys)" class="emt-markdot" title="此子区有未保存修改"></span></div>
-          <div class="emt-sec-sub">
-            已配置的凭据不回显明文；留空保存不修改，填写新值覆盖，点清除才清空。
-          </div>
-          <div class="emt-credlist">
-            <div v-for="f in credFields" :key="f.key" class="emt-field emt-cred" :class="{ changed: isChanged(f.key) }">
-              <div class="emt-cred-head">
-                <label :for="'emt-secret-' + f.key">{{ f.label }}</label>
-                <span class="emt-chip" :class="secretStatusCls(f.key)">{{ secretStatus(f.key) }}</span>
-                <span v-if="f.unused" class="emt-chip warn">当前版本未使用</span>
-              </div>
-              <div class="emt-cred-row">
-                <input :id="'emt-secret-' + f.key" class="emt-inp" type="password" autocomplete="off"
-                  v-model="secrets[f.key]" :placeholder="secretPlaceholder(f.key)">
-                <button type="button" v-if="hasSecret(f.key) && !cleared[f.key]" class="emt-tonal"
-                  @click="cleared[f.key] = true; secrets[f.key] = ''">清除</button>
-                <button type="button" v-if="cleared[f.key]" class="emt-tonal"
-                  @click="cleared[f.key] = false">撤销清除</button>
-              </div>
-              <div class="hint">{{ cleared[f.key] ? '保存后将清空此项' : f.hint }}</div>
-            </div>
-          </div>
-
           <div class="emt-fold">
             <button type="button" class="emt-fold-head" :aria-expanded="promptsOpen"
               @click="promptsOpen = !promptsOpen">
@@ -372,14 +364,8 @@ const DEFAULTS = {
   translate_episode_overview: true,
   source_recheck_enabled: true, source_recheck_daily_cap: 20,
 }
-const SECRET_KEYS = ['emby_admin_key', 'ai_key', 'douban_cookie']
-// AI Key 随「单独配置」在 AI 区展开；其余凭据在 AI 与豆瓣「凭据」子区
-const credFields = [
-  { key: 'emby_admin_key', label: 'Emby 管理员 API Key（可选）',
-    hint: '用途：演职人员改名回写 Emby 需管理员权限；留空用 MP 媒体服务器 Key' },
-  { key: 'douban_cookie', label: '豆瓣 Cookie（可选）', unused: true,
-    hint: '当前版本未使用：豆瓣取数走 MP 内置豆瓣模块，此项仅保留备用，填了也不会被读取' },
-]
+const SECRET_KEYS = ['emby_admin_key', 'ai_key']
+// AI Key 随「单独配置」在 AI 区展开；Emby Key 在基本设置「连接与挂载」
 const objectSwitches = [
   { key: 'translate_actors', label: '翻译演员与角色',
     hint: '演员名与角色名译为中文，豆瓣中文优先、AI 兜底' },
@@ -426,27 +412,25 @@ function initialState() {
   return state
 }
 const config = reactive(initialState())
-const secrets = reactive({ emby_admin_key: '', ai_key: '', douban_cookie: '' })
-const cleared = reactive({ emby_admin_key: false, ai_key: false, douban_cookie: false })
+const secrets = reactive({ emby_admin_key: '', ai_key: '' })
+const cleared = reactive({ emby_admin_key: false, ai_key: false })
 // 已保存基线：取消回到这里（保存后更新），不再回打开时的 initialConfig
 const savedState = ref(JSON.parse(JSON.stringify(config)))
 const savedSecrets = reactive({
   emby_admin_key: !!String((props.initialConfig || {}).emby_admin_key || '').trim(),
   ai_key: !!String((props.initialConfig || {}).ai_key || '').trim(),
-  douban_cookie: !!String((props.initialConfig || {}).douban_cookie || '').trim(),
 })
 const snapshot = ref(JSON.stringify(config))
 // 上次保存的凭据值（仅内存、与 props 同源）：二次保存时不回退到打开时的旧值
 const savedSecretValues = {
   emby_admin_key: (props.initialConfig || {}).emby_admin_key ?? '',
   ai_key: (props.initialConfig || {}).ai_key ?? '',
-  douban_cookie: (props.initialConfig || {}).douban_cookie ?? '',
 }
 
 // 未保存定位：字段→分区映射（凭据留空不算改动、清除/填新值算；数字按数值比）
 const FIELD_SECTION = {
   enabled: 'basic', auto_trigger: 'basic', delay_seconds: 'basic', notify: 'basic',
-  refresh_after: 'basic', cachepro_path: 'basic', emby_server: 'basic',
+  refresh_after: 'basic', cachepro_path: 'basic', emby_server: 'basic', emby_admin_key: 'basic',
   daily_cron: 'basic', daily_cap: 'basic', daily_days: 'basic', manual_cap: 'basic',
   item_delay_seconds: 'basic', ai_batch_delay_seconds: 'basic', douban_cooldown_seconds: 'basic',
   libraries: 'libraries',
@@ -455,14 +439,13 @@ const FIELD_SECTION = {
   remove_no_avatar: 'content', source_recheck_enabled: 'content',
   source_recheck_daily_cap: 'content',
   douban_enabled: 'ai', ai_mode: 'ai', ai_translate_mode: 'ai', ai_endpoint: 'ai',
-  ai_model: 'ai', ai_key: 'ai', emby_admin_key: 'ai', douban_cookie: 'ai',
+  ai_model: 'ai', ai_key: 'ai',
   prompt_quality: 'ai', prompt_fast: 'ai', prompt_overview: 'ai', prompt_title: 'ai',
 }
 const SECTION_LABELS = { basic: '基本设置', libraries: '媒体库', content: '翻译内容', ai: 'AI 与豆瓣' }
 const scheduleKeys = ['daily_cron', 'daily_cap', 'daily_days', 'manual_cap',
   'item_delay_seconds', 'ai_batch_delay_seconds', 'douban_cooldown_seconds']
 const throttleKeys = ['item_delay_seconds', 'ai_batch_delay_seconds', 'douban_cooldown_seconds']
-const credKeys = ['emby_admin_key', 'douban_cookie']
 const promptKeys = promptTabs.map(p => p.key)
 function eqVal(a, b) {
   if (Array.isArray(a) || Array.isArray(b)) {
@@ -643,6 +626,7 @@ function doSave() {
   saving.value = true
   const init = props.initialConfig || {}
   const payload = { ...init }
+  delete payload.douban_cookie // 1.0.15 已删除弃用项，旧存值保存时淘汰
   Object.keys(DEFAULTS).forEach(k => { payload[k] = config[k] })
   payload.libraries = [...config.libraries]
   payload.max_actors = Math.round(num(config.max_actors, 50, 1))
