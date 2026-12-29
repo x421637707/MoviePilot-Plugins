@@ -93,7 +93,7 @@
     "name": "115网盘STRM助手（X魔改版）",
     "description": "115网盘STRM生成一条龙服务",
     "labels": "云盘",
-    "version": "3.1.16",
+    "version": "3.1.17",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "x421637707",
     "release": true,
@@ -101,6 +101,7 @@
     "v3t": false,
     "level": 1,
     "history": {
+      "v3.1.17": "修复 p115client 0.0.9.8.7.1 的 patht bug 影响：该版 get_id_to_path 对绝对路径漏赋 patht 抛 UnboundLocalError，目录上传回退查询与 WebDAV 属性查询改传相对路径（cid 默认 0，语义不变）绕开；上游修复后可还原。配置与调度不变。",
       "v3.1.16": "同步删除加目录残留兜底清理：Emby 删除整季/整剧（Season/Series 目录事件）且开启「115网盘强制删除文件」时，若整理记录只覆盖部分集数（记录被数据清理裁掉、手动上传等），按记录逐条删完后会只读扫描该目录，仍有视频残留就复用目录级清理（媒体库根边界、未知文件整体拒绝、删除前二次快照复核、115 删除后复核）把整目录残留清掉；目录已不存在或无视频残留静默跳过不产生告警，记录标题不符等防误删拒绝时不触发兜底。单集删除、电影删除与配置项不变。",
       "v3.1.15": "同步删除加删除间隔与重试：115 删除异步执行、同一账号串行占用，连删时上一删除未完成会拒下一次（errno 990009/990019「操作尚未执行完成」）。视频/字幕/目录删除统一走带间隔重试：相邻删除调用最小间隔 3 秒（跨任务生效），失败按 5/10/20/30 秒退避重试共 5 次尝试，每次重试前严格复核目标（已不存在算成功、标识变化或复核异常停删 fail-closed）。绑定/白名单/通知文案不变，无新增配置项。",
       "v3.1.14": "修复 RE0 签到被新公告弹窗拦截：公告 modal 晚于关弹窗检查渲染时，菜单点击被 modal-backdrop 遮罩挡满超时整轮失败；现菜单点击超时后重新检查并关闭弹窗再点（30 秒时限），关弹窗判定同时认遮罩可见。调度、重试与签到策略不变。",
@@ -120,6 +121,21 @@
       "v3.1.10": "修复网盘整理发现断链：分享转存文件夹只发 type17 new_folder 生活事件、无文件事件跟随，原逻辑命中待整理目录时静默跳过从不投递整理；现命中时查未识别目录与防重复后延迟3秒复用 media_transfer 文件夹递归投递，未命中/未识别/网盘整理关时行为不变。延迟仅缓解转存落盘未可见，内容晚落盘遍历可能不全且无重试，仍可手动触发兜底。",
       "v3.1.11": "同步删除兼顾同账号双通道整理记录：新增「同时放行同账号其他通道」白名单多选（sync_del_storage_ids，主绑定自动并入集合），网盘整理（115网盘Plus）与正常 MP 整理（u115）记录 dest 在主绑定+白名单内均放行并按记录自己的通道删除，集合外实例（含其他账号）仍拒绝，任一放行存储失效整体拒绝不回落；强制删除/后缀识别走主绑定，队列快照带白名单。修复 Plus 父目录列表 item.path 缺斜杠（文件夹名与文件名粘连）导致同步删除清理器严格校验拒绝：仅当列表 path 恰为父目录+文件名时归一化，后续 identity 全字段比对不变。",
       "v3.1.12": "修复同步删除 Plus 记录仍被拒：115网盘Plus 严格查询 modify_time 取 mtime（整理 move 时刻）、目录列表取 ctime（转存创建时刻），转存后又被 move 的文件两值必不同，清理器 identity 逐字比对 modify_time 把同一文件误判状态矛盾拒绝删除（删除计数0）。identity 比对忽略 modify_time，path+type+fileid+storage+size+pickcode 仍唯一锁定文件，其余字段不一致照旧拒绝（fail-closed），pickcode 不做缺失降级；字幕复核与目录快照同受益。"
+    }
+  },
+  "P115Disk": {
+    "name": "115网盘储存（X魔改版）",
+    "description": "更快更强的115网盘存储模块。（基于 DDSRem 原版魔改）",
+    "labels": "云盘",
+    "version": "3.0.5",
+    "release": true,
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
+    "author": "x421637707",
+    "system_version": ">=3.2.12",
+    "level": 1,
+    "history": {
+      "v3.0.5": "本地维护版（基于上游 DDSRem 3.0.4 收进本仓库魔改）：修复 p115client 0.0.9.8.7.1 的 patht bug 导致目标文件状态查询必抛 UnboundLocalError、整理被跳过的问题，_query_item 改传相对路径（cid 默认 0，语义不变）绕开，上游修复后可还原；依赖保持 p115client==0.0.9.8.7.1 与 P115StrmHelper 一致。",
+      "v3.0.4": "上游 DDSRem 3.0.4：升级 p115client 并适配新版接口与请求参数，修复下载直链鉴权头丢失、目录 ID 解析异常导致列表为空、存储容量查询异常提示等问题，适配严格文件查询回执；要求 MoviePilot >=3.2.12。"
     }
   },
   "SubscribeAssistantEnhanced": {

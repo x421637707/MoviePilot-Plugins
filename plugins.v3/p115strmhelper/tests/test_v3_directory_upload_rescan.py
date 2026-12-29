@@ -506,7 +506,8 @@ class TestResolveUploadedPickcode(TestCase):
             ),
             "azogetestpick0001",
         )
-        self.assertEqual(self.lookup_calls, ["/115open/MoviePilot/媒体库/a.mp4"])
+        # p115client 0.0.9.8.7.1 patht bug：查询传相对路径（去开头 /）
+        self.assertEqual(self.lookup_calls, ["115open/MoviePilot/媒体库/a.mp4"])
 
     def test_unresolvable_fileid_returns_none(self) -> None:
         """

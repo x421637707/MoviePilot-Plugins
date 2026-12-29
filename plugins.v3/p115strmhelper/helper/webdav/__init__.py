@@ -106,8 +106,12 @@ class WebdavCore:
                         return children[name]
                     except KeyError:
                         throw(errno.ENOENT, path)
+            # p115client 0.0.9.8.7.1 的 get_id_to_path 对绝对路径漏赋 patht，会抛 UnboundLocalError；传相对路径（cid 默认 0，语义不变）绕开，上游修复后可还原绝对路径。
             id = await get_id_to_path(
-                self.client, path, async_=True, **configer.get_ios_ua_app(app=False)
+                self.client,
+                path.lstrip("/"),
+                async_=True,
+                **configer.get_ios_ua_app(app=False),
             )
         else:
             id = path

@@ -1197,9 +1197,10 @@ def _resolve_uploaded_pickcode(
         logger.debug(f"【目录上传】非纯数字网盘文件 ID: {raw_fileid}，回退按路径查询")
     if not file_id and target_file_path is not None:
         try:
+            # p115client 0.0.9.8.7.1 的 get_id_to_path 对绝对路径漏赋 patht，会抛 UnboundLocalError；传相对路径（cid 默认 0，语义不变）绕开，上游修复后可还原绝对路径。
             queried = get_id_to_path(
                 client,
-                Path(target_file_path).as_posix(),
+                Path(target_file_path).as_posix().lstrip("/"),
                 **configer.get_ios_ua_app(app=False),
             )
             if queried is not None and str(queried).strip().isdigit():
@@ -1360,9 +1361,10 @@ def handle_file(
                         break
                 if not uploaded_file_item and upload_storage != "CloudDrive储存":
                     try:
+                        # p115client 0.0.9.8.7.1 的 get_id_to_path 对绝对路径漏赋 patht，会抛 UnboundLocalError；传相对路径（cid 默认 0，语义不变）绕开，上游修复后可还原绝对路径。
                         fid = get_id_to_path(
                             client,
-                            target_file_path.as_posix(),
+                            target_file_path.as_posix().lstrip("/"),
                             **configer.get_ios_ua_app(app=False),
                         )
                         attr = get_attr(
