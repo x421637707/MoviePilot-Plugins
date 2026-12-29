@@ -29,7 +29,17 @@ from oss2.exceptions import OssError
 from p115center import P115Center
 from p115center.schemas import UploadInfo
 from p115client.tool.attr import normalize_attr
-from p115client.type import DirNode
+try:
+    from p115client.type import DirNode
+except ImportError:  # p115client >= 0.0.9.8 已移除 DirNode，使用等价轻量替代
+    from typing import NamedTuple
+
+    class DirNode(NamedTuple):
+        """用来保存某个 id 对应的 name 和 parent_id 的元组"""
+
+        name: str
+        parent_id: int
+
 from cryptography.hazmat.primitives import hashes
 from diskcache import Deque
 

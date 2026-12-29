@@ -216,7 +216,7 @@ class MonitorLife:
                     return Path(dir_path)
             dir_path = get_path(
                 client=self._client,
-                attr=cid,
+                id=cid,
                 root_id=None,
                 ensure_file=False,
                 refresh=True,
@@ -1140,7 +1140,7 @@ class MonitorLife:
             new_pan_path = str(
                 get_path(
                     client=self._client,
-                    attr=event["file_id"],
+                    id=event["file_id"],
                     root_id=None,
                     ensure_file=int(event["file_category"]) != 0,
                     refresh=True,

@@ -21,7 +21,6 @@ from orjson import loads
 from p115center import P115Center
 from p115client import check_response
 from p115client.const import TYPE_TO_SUFFIXES
-from p115client.tool.iter_nodes import iter_nodes
 from p115client.tool.iterdir import iter_files, iter_files_skim
 from p115client.type import P115URL
 from p115client.util import reduce_image_url_layers
@@ -502,9 +501,9 @@ class MediaInfoDownloader:
                 )
                 check_response(resp)
                 attr = next(
-                    iter_nodes(
+                    iter_files(
                         client=self.client,
-                        payload=scid,
+                        cid=scid,
                         page_size=1,
                         app="web",
                         max_workers=0,
@@ -560,9 +559,9 @@ class MediaInfoDownloader:
                 # 休眠等待 115 全部转存完成
                 time_sleep(8)
                 attr = next(
-                    iter_nodes(
+                    iter_files(
                         client=self.client,
-                        payload=scid,
+                        cid=scid,
                         page_size=1,
                         app="web",
                         max_workers=0,
