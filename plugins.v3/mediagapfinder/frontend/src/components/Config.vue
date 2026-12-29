@@ -40,29 +40,48 @@
               </div>
             </div>
             <div class="mgf-field-grid mgf-cron-grid">
-              <v-text-field v-model="config.scan_cron" label="定时扫描" variant="outlined" density="compact"
-                class="mgf-cron-field" :class="{ 'mgf-changed': isChanged('scan_cron') }" placeholder="0 3 * * *" hint="标准五段 cron，留空不定时" persistent-hint />
-              <div class="mgf-switch-field">
+              <div class="mgf-field" :class="{ 'mgf-changed': isChanged('scan_cron') }">
+                <label class="mgf-field-label">定时扫描</label>
+                <v-text-field v-model="config.scan_cron" variant="outlined" density="compact"
+                  hide-details placeholder="0 3 * * *" />
+                <div class="mgf-field-hint mgf-field-desc">标准五段 cron，留空不定时</div>
+              </div>
+              <div class="mgf-auto-panel" :class="{ 'mgf-auto-off': !config.auto_subscribe || !config.scan_cron }">
                 <v-switch v-model="config.auto_subscribe" label="定时自动订阅" color="primary" inset
                   hide-details :disabled="!config.scan_cron"
                   :class="{ 'mgf-changed': isChanged('auto_subscribe') }" />
                 <div class="mgf-field-hint">
-                  定时扫描后自动给缺失季建订阅（从首个缺集起订，已有订阅跳过）</div>
-                <v-text-field v-model.number="config.auto_subscribe_limit" label="自动订阅单轮上限"
-                  type="number" min="1" max="200" variant="outlined" density="compact"
-                  class="mgf-num-field" :class="{ 'mgf-changed': isChanged('auto_subscribe_limit') }" hint="定时自动订阅一轮最多新建几个" persistent-hint />
+                  {{ config.scan_cron
+                    ? '定时扫描后自动给缺失季建订阅（从首个缺集起订，已有订阅跳过）'
+                    : '先填写左侧定时扫描，才能开启自动订阅' }}</div>
+                <div v-if="config.auto_subscribe && config.scan_cron" class="mgf-auto-limit">
+                  <div class="mgf-field" :class="{ 'mgf-changed': isChanged('auto_subscribe_limit') }">
+                    <label class="mgf-field-label">自动订阅单轮上限</label>
+                    <v-text-field v-model.number="config.auto_subscribe_limit"
+                      type="number" min="1" max="200" variant="outlined" density="compact"
+                      hide-details />
+                    <div class="mgf-field-hint mgf-field-desc">一轮最多新建几个订阅</div>
+                  </div>
+                </div>
+                <div v-else class="mgf-auto-limit-note"
+                  :class="{ 'mgf-changed-note': isChanged('auto_subscribe_limit') }">
+                  单轮上限 {{ config.auto_subscribe_limit }} 个 · 开启后可调整</div>
               </div>
             </div>
             <div class="mgf-sub-title">高级</div>
             <div class="mgf-field-grid mgf-advanced-grid">
-              <v-text-field v-model.number="config.concurrency" label="并发数" type="number" min="1" max="16"
-                variant="outlined" density="compact" class="mgf-num-field"
-                :class="{ 'mgf-changed': isChanged('concurrency') }"
-                hint="网络不稳定时调低" persistent-hint />
-              <v-text-field v-model.number="config.air_buffer_days" label="播出缓冲天数" type="number" min="0"
-                variant="outlined" density="compact" class="mgf-num-field"
-                :class="{ 'mgf-changed': isChanged('air_buffer_days') }"
-                hint="播出后隔几天才算缺失" persistent-hint />
+              <div class="mgf-field" :class="{ 'mgf-changed': isChanged('concurrency') }">
+                <label class="mgf-field-label">并发数</label>
+                <v-text-field v-model.number="config.concurrency" type="number" min="1" max="16"
+                  variant="outlined" density="compact" hide-details />
+                <div class="mgf-field-hint mgf-field-desc">网络不稳定时调低</div>
+              </div>
+              <div class="mgf-field" :class="{ 'mgf-changed': isChanged('air_buffer_days') }">
+                <label class="mgf-field-label">播出缓冲天数</label>
+                <v-text-field v-model.number="config.air_buffer_days" type="number" min="0"
+                  variant="outlined" density="compact" hide-details />
+                <div class="mgf-field-hint mgf-field-desc">播出后隔几天才算缺失</div>
+              </div>
             </div>
           </v-card-text>
         </v-card>
@@ -141,26 +160,35 @@
           <v-card-text>
             <div class="mgf-section-title">补齐与下载</div>
             <div class="mgf-field-grid mgf-limit-grid">
-              <v-text-field v-model.number="config.batch_subscribe_limit" label="批量订阅单次上限"
-                type="number" min="1" max="200" variant="outlined" density="compact"
-                class="mgf-num-field" :class="{ 'mgf-changed': isChanged('batch_subscribe_limit') }" hint="一次最多新建几个订阅，超出留待下次" persistent-hint />
-              <v-text-field v-model.number="config.max_candidates" label="候选显示数量" type="number" min="1" max="50"
-                variant="outlined" density="compact" class="mgf-num-field"
-                :class="{ 'mgf-changed': isChanged('max_candidates') }"
-                hint="候选列表最多显示几条" persistent-hint />
+              <div class="mgf-field" :class="{ 'mgf-changed': isChanged('batch_subscribe_limit') }">
+                <label class="mgf-field-label">批量订阅单次上限</label>
+                <v-text-field v-model.number="config.batch_subscribe_limit"
+                  type="number" min="1" max="200" variant="outlined" density="compact" hide-details />
+                <div class="mgf-field-hint mgf-field-desc">一次最多新建几个订阅，超出留待下次</div>
+              </div>
+              <div class="mgf-field" :class="{ 'mgf-changed': isChanged('max_candidates') }">
+                <label class="mgf-field-label">候选显示数量</label>
+                <v-text-field v-model.number="config.max_candidates" type="number" min="1" max="50"
+                  variant="outlined" density="compact" hide-details />
+                <div class="mgf-field-hint mgf-field-desc">候选列表最多显示几条</div>
+              </div>
               <div class="mgf-field-note">
                 护栏：批量/自动订阅都先算总量、按上限截断，已有订阅跳过不重置，
                 逐项结果在列表页回执；本插件新建的订阅可在「订阅记录」里撤销。</div>
             </div>
             <div class="mgf-field-grid mgf-download-grid">
-              <v-text-field v-model="config.downloader" label="下载器（留空默认）"
-                variant="outlined" density="compact"
-                :class="{ 'mgf-changed': isChanged('downloader') }"
-                hint="搜索下载提交到哪个下载器，留空用 MP 默认" persistent-hint />
-              <v-text-field v-model="config.save_path" label="保存路径（留空默认）"
-                variant="outlined" density="compact"
-                :class="{ 'mgf-changed': isChanged('save_path') }"
-                hint="下载保存目录，留空用下载器/MP 默认路径" persistent-hint />
+              <div class="mgf-field" :class="{ 'mgf-changed': isChanged('downloader') }">
+                <label class="mgf-field-label">下载器（留空默认）</label>
+                <v-text-field v-model="config.downloader"
+                  variant="outlined" density="compact" hide-details />
+                <div class="mgf-field-hint mgf-field-desc">搜索下载提交到哪个下载器，留空用 MP 默认</div>
+              </div>
+              <div class="mgf-field" :class="{ 'mgf-changed': isChanged('save_path') }">
+                <label class="mgf-field-label">保存路径（留空默认）</label>
+                <v-text-field v-model="config.save_path"
+                  variant="outlined" density="compact" hide-details />
+                <div class="mgf-field-hint mgf-field-desc">下载保存目录，留空用下载器/MP 默认路径</div>
+              </div>
             </div>
           </v-card-text>
         </v-card>
@@ -445,7 +473,7 @@ onMounted(loadOptions)
   content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: rgb(var(--v-theme-primary)); margin-left: 6px; vertical-align: 2px;
 }
-.mgf-switch-rows .mgf-changed, .mgf-switch-field .mgf-changed {
+.mgf-switch-rows .mgf-changed, .mgf-auto-panel .mgf-changed {
   box-shadow: inset 3px 0 0 rgb(var(--v-theme-primary)); border-radius: 4px;
 }
 .mgf-changed :deep([class~="v-field__outline"]) {
@@ -497,17 +525,17 @@ onMounted(loadOptions)
 /* width:100% 只限开关行内，顶栏总开关保持自然宽（否则撑满整行把
    标题/图标挤到下一行，顶栏变三行） */
 .mgf-switch-rows :deep([class~="v-switch"]),
-.mgf-switch-field :deep([class~="v-switch"]) { width: 100%; min-width: 0; }
+.mgf-auto-panel :deep([class~="v-switch"]) { width: 100%; min-width: 0; }
 .mgf-switch-rows :deep([class~="v-selection-control"]),
-.mgf-switch-field :deep([class~="v-selection-control"]) {
+.mgf-auto-panel :deep([class~="v-selection-control"]) {
   display: flex !important; flex-direction: row-reverse !important;
   align-items: center; justify-content: space-between;
   width: 100%; min-height: 44px;
 }
 .mgf-switch-rows :deep([class~="v-selection-control__wrapper"]),
-.mgf-switch-field :deep([class~="v-selection-control__wrapper"]) { flex: none; }
+.mgf-auto-panel :deep([class~="v-selection-control__wrapper"]) { flex: none; }
 .mgf-switch-rows :deep([class~="v-switch"] [class~="v-label"]),
-.mgf-switch-field :deep([class~="v-switch"] [class~="v-label"]) {
+.mgf-auto-panel :deep([class~="v-switch"] [class~="v-label"]) {
   flex: 1 1 auto; min-width: 0; width: auto;
   white-space: normal; word-break: keep-all; overflow-wrap: normal;
   font-size: 14px; line-height: 1.35; opacity: 1; text-align: left;
@@ -522,7 +550,6 @@ onMounted(loadOptions)
 .mgf-download-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 .mgf-num-field[class~="v-text-field"] { width: 200px; max-width: 100%; }
 .mgf-cron-field { width: 300px; max-width: 100%; }
-.mgf-switch-field .mgf-num-field { margin-top: 10px; }
 .mgf-field-grid :deep([class~="v-text-field"]) { width: 100%; min-width: 0; }
 .mgf-config :deep([class~="v-input__control"]),
 .mgf-config :deep([class~="v-field"]) { width: 100%; min-width: 0; }
@@ -535,12 +562,40 @@ onMounted(loadOptions)
   white-space: normal; word-break: normal; overflow-wrap: break-word;
   line-height: 1.5; text-align: left;
 }
-.mgf-switch-field { min-width: 0; padding-top: 2px; }
-.mgf-switch-field .mgf-field-hint { margin-top: 2px; }
+/* 静态标签在输入框上方（豆瓣/下载中心式），不用浮动标签压边框 */
+.mgf-field { min-width: 0; }
+.mgf-field-label {
+  display: block; font-size: 13px; font-weight: 500; line-height: 1.35;
+  margin-bottom: 6px; text-align: left;
+  color: rgba(var(--v-theme-on-surface), 0.88);
+}
+.mgf-field.mgf-changed .mgf-field-label::after {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: rgb(var(--v-theme-primary)); margin-left: 6px; vertical-align: 2px;
+}
+.mgf-field-desc { margin-top: 6px; }
+/* 定时自动订阅子面板：开关+说明+上限收成一组，上限关时折叠成弱化一行 */
+.mgf-auto-panel {
+  min-width: 0; padding: 2px 14px 12px; border-radius: 12px;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+  background: rgba(var(--v-theme-on-surface), 0.02);
+}
+.mgf-auto-panel .mgf-field-hint { margin-top: 0; }
+.mgf-auto-limit { margin-top: 12px; width: 200px; max-width: 100%; }
+.mgf-auto-limit-note {
+  margin-top: 10px; padding-top: 10px; font-size: 12px; line-height: 1.5;
+  color: rgba(var(--v-theme-on-surface), 0.45);
+  border-top: 1px dashed rgba(var(--v-theme-on-surface), 0.12);
+}
+.mgf-auto-limit-note.mgf-changed-note { color: rgb(var(--v-theme-primary)); }
+.mgf-auto-off :deep([class~="v-switch"] [class~="v-label"]) {
+  color: rgba(var(--v-theme-on-surface), 0.75);
+}
 .mgf-field-note {
   font-size: 12px; line-height: 1.6; text-align: left; padding-top: 6px;
   color: rgba(var(--v-theme-on-surface), 0.62);
 }
+.mgf-limit-grid .mgf-field-note { padding-top: 26px; }
 
 /* 三选一分段控件铺满容器、三等分；高度不许被宿主压扁重叠 */
 .mgf-mode-toggle {
