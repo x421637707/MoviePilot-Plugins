@@ -465,9 +465,17 @@ const throttleKeys = ['item_delay_seconds', 'ai_batch_delay_seconds', 'douban_co
 const credKeys = ['emby_admin_key', 'douban_cookie']
 const promptKeys = promptTabs.map(p => p.key)
 function eqVal(a, b) {
-  if (Array.isArray(a) || Array.isArray(b)) return JSON.stringify(a) === JSON.stringify(b)
-  if (typeof b === 'number' && a !== '' && a !== null && a !== undefined)
-    return Number(a) === b
+  if (Array.isArray(a) || Array.isArray(b)) {
+    // 多选按集合比：统一字符串类型+排序去重，勾选顺序不算改动
+    // （取消再勾选会 append 到末尾，顺序敏感比较会让脏标记永不清）
+    const norm = v => [...new Set((Array.isArray(v) ? v : []).map(x => String(x)))].sort()
+    const na = norm(a), nb = norm(b)
+    return na.length === nb.length && na.every((v, i) => v === nb[i])
+  }
+  const numeric = v => v !== '' && v !== null && v !== undefined &&
+    typeof v !== 'boolean' && Number.isFinite(Number(v))
+  if (numeric(a) && numeric(b) && (typeof a === 'number' || typeof b === 'number'))
+    return Number(a) === Number(b)
   return a === b
 }
 const changedFields = computed(() => {

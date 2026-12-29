@@ -94,7 +94,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；支持快速/顾问翻译模式与自定义提示词，增量触发、带上限；剧集同步维护整剧/季层演职，演职不完整条目自动排队，源头补齐后混合补全（series 补人、豆瓣缓存补角色）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.13"
+    plugin_version = "1.0.14"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"

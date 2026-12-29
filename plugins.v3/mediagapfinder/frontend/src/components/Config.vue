@@ -5,7 +5,8 @@
         <span class="mgf-config-heading">Emby查漏补缺</span>
         <v-spacer />
         <v-switch v-model="config.enabled" label="启用插件" color="primary" inset
-          hide-details density="compact" class="mgf-master-switch" />
+          hide-details density="compact" class="mgf-master-switch"
+          :class="{ 'mgf-changed': isChanged('enabled') }" />
         <v-btn icon variant="text" title="返回列表页" @click="emit('switch')">
           <v-icon>mdi-view-list-outline</v-icon></v-btn>
         <v-btn icon variant="text" title="关闭" @click="emit('close')">
@@ -28,34 +29,39 @@
           <v-card-text>
             <div class="mgf-section-title">扫描与通知</div>
             <div class="mgf-switch-rows">
-              <v-switch v-model="config.notify" label="扫描通知" color="primary" inset hide-details />
+              <v-switch v-model="config.notify" label="扫描通知" color="primary" inset hide-details
+                :class="{ 'mgf-changed': isChanged('notify') }" />
               <div class="mgf-switch-row-wrap">
                 <v-switch v-model="config.onlyonce" label="保存后立即扫描" color="primary" inset
-                  hide-details :disabled="!config.enabled" />
+                  hide-details :disabled="!config.enabled"
+                  :class="{ 'mgf-changed': isChanged('onlyonce') }" />
                 <div v-if="!config.enabled" class="mgf-field-hint mgf-switch-row-hint">
                   插件未启用，保存后不会立即扫描；先打开顶栏「启用插件」再勾选。</div>
               </div>
             </div>
             <div class="mgf-field-grid mgf-cron-grid">
               <v-text-field v-model="config.scan_cron" label="定时扫描" variant="outlined" density="compact"
-                class="mgf-cron-field" placeholder="0 3 * * *" hint="标准五段 cron，留空不定时" persistent-hint />
+                class="mgf-cron-field" :class="{ 'mgf-changed': isChanged('scan_cron') }" placeholder="0 3 * * *" hint="标准五段 cron，留空不定时" persistent-hint />
               <div class="mgf-switch-field">
                 <v-switch v-model="config.auto_subscribe" label="定时自动订阅" color="primary" inset
-                  hide-details :disabled="!config.scan_cron" />
+                  hide-details :disabled="!config.scan_cron"
+                  :class="{ 'mgf-changed': isChanged('auto_subscribe') }" />
                 <div class="mgf-field-hint">
                   定时扫描后自动给缺失季建订阅（从首个缺集起订，已有订阅跳过）</div>
                 <v-text-field v-model.number="config.auto_subscribe_limit" label="自动订阅单轮上限"
                   type="number" min="1" max="200" variant="outlined" density="compact"
-                  class="mgf-num-field" hint="定时自动订阅一轮最多新建几个" persistent-hint />
+                  class="mgf-num-field" :class="{ 'mgf-changed': isChanged('auto_subscribe_limit') }" hint="定时自动订阅一轮最多新建几个" persistent-hint />
               </div>
             </div>
             <div class="mgf-sub-title">高级</div>
             <div class="mgf-field-grid mgf-advanced-grid">
               <v-text-field v-model.number="config.concurrency" label="并发数" type="number" min="1" max="16"
                 variant="outlined" density="compact" class="mgf-num-field"
+                :class="{ 'mgf-changed': isChanged('concurrency') }"
                 hint="网络不稳定时调低" persistent-hint />
               <v-text-field v-model.number="config.air_buffer_days" label="播出缓冲天数" type="number" min="0"
                 variant="outlined" density="compact" class="mgf-num-field"
+                :class="{ 'mgf-changed': isChanged('air_buffer_days') }"
                 hint="播出后隔几天才算缺失" persistent-hint />
             </div>
           </v-card-text>
@@ -65,14 +71,18 @@
           <v-card-text>
             <div class="mgf-section-title">检查范围</div>
             <div class="mgf-switch-rows">
-              <v-switch v-model="config.check_tv" label="剧集缺季/缺集" color="primary" inset hide-details />
-              <v-switch v-model="config.check_collection" label="电影合集缺片" color="primary" inset hide-details />
-              <v-switch v-model="config.include_specials" label="包含特别篇（第0季）" color="primary" inset hide-details />
+              <v-switch v-model="config.check_tv" label="剧集缺季/缺集" color="primary" inset hide-details
+              :class="{ 'mgf-changed': isChanged('check_tv') }" />
+              <v-switch v-model="config.check_collection" label="电影合集缺片" color="primary" inset hide-details
+              :class="{ 'mgf-changed': isChanged('check_collection') }" />
+              <v-switch v-model="config.include_specials" label="包含特别篇（第0季）" color="primary" inset hide-details
+              :class="{ 'mgf-changed': isChanged('include_specials') }" />
             </div>
             <div class="mgf-field-hint mgf-section-note">剧集与合集至少保留一种。</div>
             <div class="mgf-sub-title">剧集检查范围（三选一）</div>
             <v-btn-toggle v-model="config.tv_check_mode" mandatory density="compact"
-              variant="outlined" class="mgf-mode-toggle">
+              variant="outlined" class="mgf-mode-toggle"
+              :class="{ 'mgf-changed': isChanged('tv_check_mode') }">
               <v-btn value="all" size="small">全部缺失（含整季）</v-btn>
               <v-btn value="existing" size="small">仅库中已有季</v-btn>
               <v-btn value="subscribed" size="small">仅订阅中的季</v-btn>
@@ -80,7 +90,8 @@
             <div class="mgf-field-hint mgf-mode-desc">{{ modeDesc }}合集缺片不受此选项影响。</div>
             <div class="mgf-sub-title">免检策略</div>
             <div class="mgf-switch-rows">
-              <v-switch v-model="config.completed_exempt_enabled" label="完结剧自动免检" color="primary" inset hide-details />
+              <v-switch v-model="config.completed_exempt_enabled" label="完结剧自动免检" color="primary" inset hide-details
+              :class="{ 'mgf-changed': isChanged('completed_exempt_enabled') }" />
             </div>
             <details class="mgf-fold">
               <summary>完结免检说明</summary>
@@ -112,7 +123,7 @@
             </div>
             <div v-else class="mgf-lib-grid">
               <label v-for="lib in libraries" :key="lib.id" class="mgf-lib-card"
-                :class="{ 'mgf-lib-selected': (config.libraries || []).includes(lib.name) }">
+                :class="{ 'mgf-lib-selected': (config.libraries || []).includes(lib.name), 'mgf-lib-changed': isLibraryChanged(lib.name) }">
                 <v-checkbox-btn v-model="config.libraries" :value="lib.name"
                   density="compact" hide-details class="flex-shrink-0" />
                 <span class="mgf-lib-name">{{ lib.name }}</span>
@@ -132,9 +143,10 @@
             <div class="mgf-field-grid mgf-limit-grid">
               <v-text-field v-model.number="config.batch_subscribe_limit" label="批量订阅单次上限"
                 type="number" min="1" max="200" variant="outlined" density="compact"
-                class="mgf-num-field" hint="一次最多新建几个订阅，超出留待下次" persistent-hint />
+                class="mgf-num-field" :class="{ 'mgf-changed': isChanged('batch_subscribe_limit') }" hint="一次最多新建几个订阅，超出留待下次" persistent-hint />
               <v-text-field v-model.number="config.max_candidates" label="候选显示数量" type="number" min="1" max="50"
                 variant="outlined" density="compact" class="mgf-num-field"
+                :class="{ 'mgf-changed': isChanged('max_candidates') }"
                 hint="候选列表最多显示几条" persistent-hint />
               <div class="mgf-field-note">
                 护栏：批量/自动订阅都先算总量、按上限截断，已有订阅跳过不重置，
@@ -143,9 +155,11 @@
             <div class="mgf-field-grid mgf-download-grid">
               <v-text-field v-model="config.downloader" label="下载器（留空默认）"
                 variant="outlined" density="compact"
+                :class="{ 'mgf-changed': isChanged('downloader') }"
                 hint="搜索下载提交到哪个下载器，留空用 MP 默认" persistent-hint />
               <v-text-field v-model="config.save_path" label="保存路径（留空默认）"
                 variant="outlined" density="compact"
+                :class="{ 'mgf-changed': isChanged('save_path') }"
                 hint="下载保存目录，留空用下载器/MP 默认路径" persistent-hint />
             </div>
           </v-card-text>
@@ -159,7 +173,7 @@
         </div>
       </v-card-text>
       <v-card-actions class="mgf-config-actions">
-        <span v-if="dirty" class="mgf-dirty">● 有未保存修改</span>
+        <span v-if="dirty" class="mgf-dirty">● {{ changedSectionLabels.join('、') }} 有未保存修改</span>
         <v-spacer />
         <v-btn variant="tonal" rounded="pill" :disabled="!dirty" @click="resetConfig">取消</v-btn>
         <v-btn color="primary" rounded="pill" :loading="saving" @click="saveConfig">保存配置</v-btn>
@@ -215,29 +229,74 @@ function unwrap(response) {
   return response
 }
 
-const sections = computed(() => [
-  { key: 'basic', label: '扫描与通知',
-    dot: config.enabled ? 'mgf-dot-ok' : 'mgf-dot-warn',
-    dotTitle: config.enabled ? '插件已启用' : '插件未启用' },
-  { key: 'scope', label: '检查范围' },
-  // 空选 = 扫描全部库，是有效状态不报警告；选中才亮绿点
-  { key: 'libraries', label: '扫描媒体库',
-    dot: (config.libraries || []).length ? 'mgf-dot-ok' : '',
-    dotTitle: (config.libraries || []).length ? '只扫描所选库' : '未选库：扫描全部电影与电视剧库' },
-  { key: 'download', label: '补齐与下载' },
-])
+// 未保存定位（与 Emby元数据翻译同口径）：左菜单粉点只表示该分区有未保存修改，
+// 不再用绿点表示启用/已选状态；底栏列出改动分区，字段级标记见 mgf-changed。
+const FIELD_SECTION = {
+  enabled: 'basic', notify: 'basic', onlyonce: 'basic', scan_cron: 'basic',
+  auto_subscribe: 'basic', auto_subscribe_limit: 'basic',
+  concurrency: 'basic', air_buffer_days: 'basic',
+  check_tv: 'scope', check_collection: 'scope', include_specials: 'scope',
+  tv_check_mode: 'scope', only_subscribed: 'scope', completed_exempt_enabled: 'scope',
+  libraries: 'libraries',
+  batch_subscribe_limit: 'download', max_candidates: 'download',
+  downloader: 'download', save_path: 'download',
+}
+const SECTION_LABELS = {
+  basic: '扫描与通知', scope: '检查范围', libraries: '扫描媒体库', download: '补齐与下载',
+}
+function eqVal(a, b) {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    // 多选按集合比：统一字符串类型+排序去重，勾选顺序不算改动
+    // （取消再勾选会 append 到末尾，顺序敏感比较会让脏标记永不清）
+    const norm = v => [...new Set((Array.isArray(v) ? v : []).map(x => String(x)))].sort()
+    const na = norm(a), nb = norm(b)
+    return na.length === nb.length && na.every((v, i) => v === nb[i])
+  }
+  const numeric = v => v !== '' && v !== null && v !== undefined &&
+    typeof v !== 'boolean' && Number.isFinite(Number(v))
+  if (numeric(a) && numeric(b) && (typeof a === 'number' || typeof b === 'number'))
+    return Number(a) === Number(b)
+  return a === b
+}
+// 已保存基线：选项加载完成后建立（取消回到这里，保存后更新）
+const savedState = ref(null)
+const changedFields = computed(() => {
+  const out = new Set()
+  if (!savedState.value) return out
+  Object.keys(FIELD_SECTION).forEach(k => {
+    if (!eqVal(config[k], savedState.value[k])) out.add(k)
+  })
+  return out
+})
+function isChanged(key) { return changedFields.value.has(key) }
+function isLibraryChanged(name) {
+  if (!savedState.value) return false
+  const was = (savedState.value.libraries || []).some(v => String(v) === String(name))
+  return was !== (config.libraries || []).some(v => String(v) === String(name))
+}
+const changedSections = computed(() =>
+  Object.keys(SECTION_LABELS).filter(sec =>
+    [...changedFields.value].some(k => FIELD_SECTION[k] === sec)))
+const changedSectionLabels = computed(() =>
+  changedSections.value.map(sec => SECTION_LABELS[sec]))
+const sections = computed(() =>
+  Object.entries(SECTION_LABELS).map(([key, label]) => ({
+    key, label,
+    dot: changedSections.value.includes(key) ? 'mgf-dot-dirty' : '',
+    dotTitle: changedSections.value.includes(key) ? '有未保存修改' : '',
+  })))
 const modeDesc = computed(() => ({
   all: '全部缺失：整季全缺和已有季的缺集都报。',
   existing: '仅库中已有季：只查库里至少已有一集的季内部断层，整季全缺不报。',
   subscribed: '仅订阅中的季：只查 MP 正在订阅的季、从订阅起始集起查，读不到订阅扫描直接失败。',
 }[config.tv_check_mode] || ''))
-const snapshot = ref('')
-const dirty = computed(() =>
-  !!snapshot.value && JSON.stringify(config) !== snapshot.value)
-function takeSnapshot() { snapshot.value = JSON.stringify(config) }
+const dirty = computed(() => changedFields.value.size > 0)
+function takeSnapshot() {
+  savedState.value = JSON.parse(JSON.stringify(config))
+}
 function resetConfig() {
-  if (!snapshot.value) return
-  Object.assign(config, JSON.parse(snapshot.value))
+  if (!savedState.value) return
+  Object.assign(config, JSON.parse(JSON.stringify(savedState.value)))
   error.value = ''
 }
 
@@ -376,8 +435,28 @@ onMounted(loadOptions)
   width: 6px; height: 6px; border-radius: 50%; margin-left: auto; flex: none;
   background: rgba(var(--v-theme-on-surface), 0.35);
 }
-.mgf-dot-ok { background: rgba(var(--v-theme-success), 0.8); }
-.mgf-dot-warn { background: rgba(var(--v-theme-warning), 0.85); }
+/* 左菜单小点只表示未保存修改（粉色，与 Emby元数据翻译一致），不再表示启用状态 */
+.mgf-dot-dirty {
+  width: 8px; height: 8px; background: rgb(var(--v-theme-primary));
+  box-shadow: 0 0 0 3px rgba(var(--v-theme-primary), 0.18);
+}
+/* 字段级未保存标记：标签小圆点 + 主色边框/左色条，改回原值自动消失 */
+.mgf-changed :deep([class~="v-label"])::after {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: rgb(var(--v-theme-primary)); margin-left: 6px; vertical-align: 2px;
+}
+.mgf-switch-rows .mgf-changed, .mgf-switch-field .mgf-changed {
+  box-shadow: inset 3px 0 0 rgb(var(--v-theme-primary)); border-radius: 4px;
+}
+.mgf-changed :deep([class~="v-field__outline"]) {
+  color: rgba(var(--v-theme-primary), 0.8);
+}
+.mgf-mode-toggle.mgf-changed {
+  outline: 2px dashed rgba(var(--v-theme-primary), 0.75); outline-offset: -2px;
+}
+.mgf-lib-changed {
+  outline: 2px dashed rgba(var(--v-theme-primary), 0.75); outline-offset: -2px;
+}
 .mgf-main { flex: 1; min-width: 0; padding: 18px 20px; }
 .mgf-section, .mgf-foot-note { max-width: 920px; }
 .mgf-dirty { font-size: 12px; color: rgb(var(--v-theme-warning)); }
