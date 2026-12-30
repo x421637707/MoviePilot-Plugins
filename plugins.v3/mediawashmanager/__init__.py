@@ -29,7 +29,8 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
 from .scanner import (
-    DEFAULT_CONFIG, EmbyReader, effective_rule, extract_spec, fingerprint,
+    DEFAULT_CONFIG, EmbyReader, annotate_unit_specsub, effective_rule,
+    extract_spec, fingerprint,
     is_season_pack, judge, normalize_config, plan_batch, resolution_tier,
     rule_summary,
     spec_score, threshold_hash, title_matches, title_season, title_spec,
@@ -115,7 +116,7 @@ class MediaWashManager(_PluginBase):
     plugin_name = "洗版管理"
     plugin_desc = "按全局或二级分类画质规则扫描媒体库不达标条目，勾选/一键/定时搜索更优版本并提交 MoviePilot 下载整理（单次总量上限与预览回执护栏）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.3"
+    plugin_version = "1.2.4"
     plugin_label = "媒体库,洗版,Emby"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -234,15 +235,35 @@ class MediaWashManager(_PluginBase):
                 "season_cap": self._config["season_cap"],
                 "whole_season_wash": self._config["whole_season_wash"]}
 
+    def _load_specsub_records(self) -> List[Dict[str, Any]]:
+        """跨插件读特效字幕记录映射；读不到 fail-open 返回空。
+
+        映射为空/插件未装时判定与旧版一致，不报错、不新增不达标。
+        """
+        try:
+            records = self.get_data("records", plugin_id="SpecSubTracker")
+        except Exception as err:
+            logger.warning(f"洗版管理：读取特效字幕记录映射失败，本轮按无映射判定：{err}")
+            return []
+        return records if isinstance(records, list) else []
+
+    def _annotate(self, unit: Dict[str, Any],
+                  records: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        if records is None:
+            records = self._load_specsub_records()
+        return annotate_unit_specsub(
+            unit, records, self._config.get("specsub_bonus", 80))
+
     def api_report(self) -> Response[ReportData]:
         state = self._state()
         report = self.get_data(REPORT_KEY)
         if report:
-            # 富化副本：每单元带洗版状态（冷却/可重试/上次失败），不改存档
+            # 富化副本：每单元带洗版状态与库内已知特效三信号，不改存档
             report = dict(report)
             window = self._config["retry_window_days"]
+            records = self._load_specsub_records()
             report["units"] = [
-                {**unit, "wash_state": unit_wash_state(
+                {**self._annotate(unit, records), "wash_state": unit_wash_state(
                     state["history"], unit.get("key", ""), window)}
                 for unit in report.get("units") or []]
         history = []
@@ -506,7 +527,8 @@ class MediaWashManager(_PluginBase):
             "episodes": [], "episode_count": 0, "file_count": 0,
             "series_status": series_status,
             "ended": series_status.lower() == "ended",
-            "reasons": [], "spec": spec, "score": spec_score(spec),
+            "reasons": [], "spec": spec,
+            "score": spec_score(spec, self._config.get("specsub_bonus", 80)),
         })
         if series_status and not unit.get("series_status"):
             unit["series_status"] = series_status
@@ -531,9 +553,10 @@ class MediaWashManager(_PluginBase):
         for reason in reasons:
             if reason not in unit["reasons"]:
                 unit["reasons"].append(reason)
-        if spec_score(spec) < unit["score"]:
+        bonus = self._config.get("specsub_bonus", 80)
+        if spec_score(spec, bonus) < unit["score"]:
             unit["spec"] = spec
-            unit["score"] = spec_score(spec)
+            unit["score"] = spec_score(spec, bonus)
         unit["episodes"] = sorted(set(unit["episodes"]))
         # 集数按去重集号计（多库副本不重复计数触发单季上限）；电影记 1 部
         unit["episode_count"] = len(unit["episodes"]) if is_tv else 1
@@ -736,6 +759,8 @@ class MediaWashManager(_PluginBase):
                     return
                 report = self.get_data(REPORT_KEY) or {}
                 units = report.get("units") or []
+            records = self._load_specsub_records()
+            units = [self._annotate(unit, records) for unit in units]
             limit = (self._config["auto_wash_limit"] if source == "auto"
                      else self._config["batch_wash_limit"])
             state = self._state()
@@ -849,7 +874,9 @@ class MediaWashManager(_PluginBase):
 
     def _find_unit(self, unit_key: str) -> Optional[Dict[str, Any]]:
         report = self.get_data(REPORT_KEY) or {}
-        return next((u for u in report.get("units") or [] if u["key"] == unit_key), None)
+        unit = next((u for u in report.get("units") or [] if u["key"] == unit_key), None)
+        # 候选 upgrade 对比用标注后评分（库内已知特效计加分保护存量）
+        return self._annotate(unit) if unit else None
 
     def _state(self) -> Dict[str, Any]:
         state = self.get_data(STATE_KEY) or {}

@@ -29,9 +29,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "require_hdr": False,
     "require_cnsub": False,
     "min_channels": 0,
-    # 特效字幕候选加分（对齐 MP 洗版规则 SPECSUB 最高档的折中权重）：
-    # 只影响候选排序与 upgrade 判定，不进库内 judge、不新增不达标；
-    # 0=关加分，钳制 0-200。特效候选同时得中字分（特效字幕本身是中字）。
+    # 特效字幕加分（对齐 MP 洗版规则 SPECSUB 最高档的折中权重）：
+    # 候选与库内已知特效同口径计分，影响排序与 upgrade 判定；
+    # 不进库内 judge、不新增不达标；0=关加分，钳制 0-200。
+    # 特效候选同时得中字分（特效字幕本身是中字）。
     "specsub_bonus": 80,
     # Muvyo 扫描维度补充（全局生效，默认关/不限）：体积上限、最低音轨数、
     # 无字幕轨视为不达标。体积超限候选在搜索/一键时自动过滤。
@@ -300,6 +301,15 @@ def extract_spec(item: Dict[str, Any]) -> Dict[str, Any]:
         lang = str(stream.get("Language") or "").strip().lower()
         title = f"{stream.get('Title') or ''}{stream.get('DisplayTitle') or ''}"
         return lang in CN_TAGS or any(h in title for h in ("中文", "中字", "简中", "繁中", "国语", "粤语"))
+    # 库内已知特效信号（只证明是、不证明不是）：文件名含特效、字幕轨
+    # Title/DisplayTitle 含特效。映射信号在 annotate_unit_specsub 合并。
+    # 不改 cn_sub/judge 口径，只供评分与标示，避免存量判定被牵动。
+    specsub_sources = []
+    if "特效" in name:
+        specsub_sources.append("filename")
+    if any("特效" in f"{s.get('Title') or ''}{s.get('DisplayTitle') or ''}"
+           for s in subs):
+        specsub_sources.append("subtitle_title")
     return {
         "height": height,
         "width": width,
@@ -311,6 +321,8 @@ def extract_spec(item: Dict[str, Any]) -> Dict[str, Any]:
         "channels": _as_int(audio.get("Channels")),
         "cn_audio": any(_is_cn(s) for s in audios),
         "cn_sub": any(_is_cn(s) for s in subs),
+        "specsub": bool(specsub_sources),
+        "specsub_sources": specsub_sources,
         "audio_tracks": len(audios),
         "subtitle_tracks": len(subs),
         "size_gb": round(_as_int(source.get("Size")) / 1024 ** 3, 2),
@@ -359,12 +371,14 @@ def judge(spec: Dict[str, Any], config: Dict[str, Any],
 def spec_score(spec: Dict[str, Any], specsub_bonus: int = 80) -> int:
     """粗略质量分，用于候选与现有规格比较。
 
-    库内规格（extract_spec）没有 specsub/gz_official/high_bitrate/dv
-    字段，相关加分恒 0、HDR 合并布尔按 +30，与旧版一致；候选规格
-    （title_spec）带标签信号：特效 +specsub_bonus（默认 80，可配
-    0-200，0=关）、GZ 官种 +30、高码 +20、DV +40/HDR +30 取高
-    不叠加。特效候选同时得中字 +15（特效字幕本身是中字，与审计
-    权重测算 300+80+15=395 的口径一致）。
+    库内规格（extract_spec）带 specsub 信号（文件名/字幕轨标题，
+    映射信号在 annotate_unit_specsub 合并），与候选同口径计
+    +specsub_bonus（默认 80，可配 0-200，0=关），保护特效存量
+    不被非特效候选轻易判 upgrade 覆盖；库内无 gz_official/
+    high_bitrate/dv 字段，HDR 合并布尔按 +30。候选规格
+    （title_spec）另带 GZ 官种 +30、高码 +20、DV +40/HDR +30
+    取高不叠加。特效候选同时得中字 +15（特效字幕本身是中字，
+    与审计权重测算 300+80+15=395 的口径一致）。
     """
     score = 0
     tier = resolution_tier(spec.get("height"), spec.get("width"))
@@ -512,6 +526,72 @@ def title_season(title: str) -> int:
           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
     match = re.search(r"第\s*([一二三四五六七八九十])\s*季", text)
     return cn.get(match.group(1), 0) if match else 0
+
+
+SPECSUB_SOURCE_LABELS = {"filename": "文件名", "subtitle_title": "字幕轨标题",
+                         "tracker": "下载记录"}
+
+
+def mapping_hit(records: Any, tmdb_id: Any, kind: str, season: Any,
+                episodes: Any = None) -> bool:
+    """特效字幕记录插件映射是否命中该媒体/季集。
+
+    记录格式（SpecSubTracker）：{tmdb_id, kind, season, episodes, scope}，
+    episodes 空表示整季/整部范围。单元集数为空时按整季命中；记录集数
+    与单元不达标集数有交集即命中（该季至少一集已知特效，保护整单元）。
+    数据形态异常一律不命中（fail-open，不新增不达标、不误判升级）。
+    """
+    if not tmdb_id or not isinstance(records, list):
+        return False
+    season = _as_int(season)
+    unit_eps = {_as_int(e) for e in episodes or [] if _as_int(e) > 0}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("tmdb_id") or "") != str(tmdb_id):
+            continue
+        if str(record.get("kind") or "") != kind:
+            continue
+        if kind == "tv" and _as_int(record.get("season")) != season:
+            continue
+        record_eps = {_as_int(e) for e in record.get("episodes") or []
+                      if _as_int(e) > 0}
+        if not record_eps or not unit_eps or record_eps & unit_eps:
+            return True
+    return False
+
+
+def annotate_unit_specsub(unit: Dict[str, Any], records: Any,
+                          specsub_bonus: int = 80) -> Dict[str, Any]:
+    """给单元副本标注库内已知特效三信号并校正评分（不改存档）。
+
+    来源：文件名含特效 / 字幕轨标题含特效（扫描 spec 携带，旧报告
+    只有文件名可补判）/ 特效字幕记录映射命中。库内已知特效时评分
+    计入 specsub_bonus（与候选同口径），使非特效候选不轻易判
+    upgrade 覆盖特效存量；已计入扫描评分的不重复加。
+    """
+    result = dict(unit or {})
+    spec = dict(result.get("spec") or {})
+    sources = [s for s in spec.get("specsub_sources") or []
+               if s in SPECSUB_SOURCE_LABELS]
+    if "特效" in str(spec.get("file_name") or "") and "filename" not in sources:
+        sources.insert(0, "filename")
+    already_scored = bool(spec.get("specsub"))
+    if mapping_hit(records, result.get("tmdb_id"), str(result.get("kind") or ""),
+                   result.get("season"), result.get("episodes")):
+        if "tracker" not in sources:
+            sources.append("tracker")
+    known = bool(sources)
+    result["specsub_known"] = known
+    result["specsub_sources"] = sources
+    result["specsub_source_labels"] = [SPECSUB_SOURCE_LABELS[s] for s in sources]
+    if known and not already_scored:
+        bonus = min(200, max(0, _as_int(specsub_bonus, 80)))
+        result["score"] = _as_int(result.get("score")) + bonus
+        spec["specsub"] = True
+        spec["specsub_sources"] = sources
+        result["spec"] = spec
+    return result
 
 
 def cap_units(units: List[Dict[str, Any]], limit: int):

@@ -161,6 +161,10 @@
         <div class="mwm-chips">
           <v-chip v-for="reason in unit.reasons" :key="reason" size="x-small"
             color="warning" variant="outlined">{{ reason }}</v-chip>
+          <v-chip v-if="unit.specsub_known" size="x-small" color="primary" variant="tonal">
+            库内已特效{{ unit.specsub_source_labels && unit.specsub_source_labels.length
+              ? `（${unit.specsub_source_labels.join('、')}）` : '' }}
+          </v-chip>
           <v-chip v-if="unit.ended" size="x-small" color="info" variant="tonal">已完结</v-chip>
           <v-chip v-if="ignored.includes(unit.key)" size="x-small" variant="outlined">已放弃</v-chip>
           <v-chip v-if="washState(unit) === 'recent_submitted'" size="x-small" color="success" variant="tonal">
@@ -291,6 +295,10 @@
           <div v-if="searchingKey" class="mwm-dim-text">正在搜索候选…</div>
           <div v-else-if="!candidates.length" class="mwm-dim-text">
             未搜索到候选资源（已按 TMDB/完整标题/季号过滤误配）
+          </div>
+          <div v-if="candidateUnit && candidateUnit.specsub_known" class="mwm-dim-text mb-1">
+            库内已知特效字幕{{ candidateUnit.specsub_source_labels && candidateUnit.specsub_source_labels.length
+              ? `（${candidateUnit.specsub_source_labels.join('、')}）` : '' }}，评分已计特效加分，非特效候选需明显更优才判更优版本
           </div>
           <div v-if="candidateMeta.require_specsub" class="mwm-dim-text mb-1">
             该库分类规则要求特效字幕候选：{{ candidateMeta.specsub_filtered_count }} 个非特效候选不可提交（仍列出供查看）
