@@ -126,6 +126,13 @@
                     type="number" min="0" variant="outlined" density="compact" hide-details
                     placeholder="0 不限，5.1=6" class="mwm-num-field" />
                 </div>
+                <div class="mwm-field" :class="{ 'mwm-changed': isChanged('specsub_bonus') }">
+                  <label class="mwm-field-label" for="mwm-specsub-bonus">特效字幕候选加分</label>
+                  <v-text-field id="mwm-specsub-bonus" v-model.number="config.specsub_bonus"
+                    type="number" min="0" max="200" variant="outlined" density="compact" hide-details
+                    placeholder="默认 80，0 关加分" class="mwm-num-field" />
+                  <div class="mwm-field-hint mwm-field-desc">只影响候选排序，不判定存量；特效同时得中字分</div>
+                </div>
               </div>
               <div class="mwm-switch-rows mwm-switch-block">
                 <v-switch v-model="config.require_hdr" label="要求 HDR/杜比视界" color="primary"
@@ -233,6 +240,9 @@
                     inset hide-details :disabled="!rule.wash_enabled" />
                   <v-switch v-model="rule.require_cnsub" label="要求中文字幕" color="primary"
                     inset hide-details :disabled="!rule.wash_enabled" />
+                  <v-switch v-model="rule.require_specsub" label="候选必须特效字幕" color="primary"
+                    inset hide-details :disabled="!rule.wash_enabled" />
+                  <div class="mwm-field-hint mwm-field-desc">仅约束候选提交（非特效不提交），不判定存量、不新增不达标</div>
                 </div>
               </div>
             </v-card-text>
@@ -383,6 +393,7 @@ const DEFAULTS = {
   require_hdr: false,
   require_cnsub: false,
   min_channels: 0,
+  specsub_bonus: 80,
   max_movie_size_gb: 0,
   max_episode_size_gb: 0,
   min_audio_tracks: 0,
@@ -419,6 +430,7 @@ function normalizeRules(rules) {
     require_hdr: !!rule.require_hdr,
     require_cnsub: !!rule.require_cnsub,
     min_channels: Number(rule.min_channels) || 0,
+    require_specsub: !!rule.require_specsub,
   }))
 }
 
@@ -428,6 +440,7 @@ const FIELD_SECTION = {
   libraries: 'libraries',
   min_resolution: 'quality', require_codec: 'quality', min_bitrate_mbps: 'quality',
   min_channels: 'quality', require_hdr: 'quality', require_cnsub: 'quality',
+  specsub_bonus: 'quality',
   max_movie_size_gb: 'quality', max_episode_size_gb: 'quality',
   min_audio_tracks: 'quality', require_subtitle: 'quality',
   category_rules: 'rules',
@@ -519,6 +532,7 @@ function addRule() {
     require_hdr: !!config.require_hdr,
     require_cnsub: !!config.require_cnsub,
     min_channels: Number(config.min_channels) || 0,
+    require_specsub: false,
   })
 }
 
@@ -584,6 +598,9 @@ function saveConfig() {
     require_hdr: !!config.require_hdr,
     require_cnsub: !!config.require_cnsub,
     min_channels: Number(config.min_channels) || 0,
+    specsub_bonus: config.specsub_bonus === '' || config.specsub_bonus === null ||
+      config.specsub_bonus === undefined
+      ? 80 : Math.min(200, Math.max(0, Number(config.specsub_bonus) || 0)),
     max_movie_size_gb: Number(config.max_movie_size_gb) || 0,
     max_episode_size_gb: Number(config.max_episode_size_gb) || 0,
     min_audio_tracks: Number(config.min_audio_tracks) || 0,

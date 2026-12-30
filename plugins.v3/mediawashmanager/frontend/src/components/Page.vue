@@ -249,6 +249,8 @@
                   {{ item.title }}<span v-if="item.season"> S{{ String(item.season).padStart(2, '0') }}</span>
                   <v-chip size="x-small" class="ml-1" variant="tonal"
                     :color="planStatusColor(item.status)">{{ planStatusText(item.status) }}</v-chip>
+                  <v-chip v-if="item.require_specsub" size="x-small" class="ml-1" color="primary"
+                    variant="outlined">候选须特效字幕</v-chip>
                 </v-list-item-title>
                 <v-list-item-subtitle v-if="item.reason">{{ item.reason }}</v-list-item-subtitle>
               </v-list-item>
@@ -290,14 +292,21 @@
           <div v-else-if="!candidates.length" class="mwm-dim-text">
             未搜索到候选资源（已按 TMDB/完整标题/季号过滤误配）
           </div>
+          <div v-if="candidateMeta.require_specsub" class="mwm-dim-text mb-1">
+            该库分类规则要求特效字幕候选：{{ candidateMeta.specsub_filtered_count }} 个非特效候选不可提交（仍列出供查看）
+          </div>
           <v-list density="compact" class="mwm-scroll">
             <v-list-item v-for="cand in candidates" :key="cand.id">
-              <v-list-item-title class="text-body-2">{{ cand.title }}</v-list-item-title>
-              <v-list-item-subtitle>
+              <v-list-item-title class="text-body-2 mwm-cand-title">{{ cand.title }}</v-list-item-title>
+              <v-list-item-subtitle class="mwm-cand-sub">
                 {{ cand.site_name }} · {{ cand.resolution }} {{ cand.codec }} {{ cand.source }}
-                <span v-if="cand.hdr">· HDR</span><span v-if="cand.cn_sub">· 中字</span>
+                <span v-if="cand.dv">· 杜比视界</span><span v-else-if="cand.hdr">· HDR</span><span v-if="cand.cn_sub">· 中字</span>
                 · {{ cand.size_gb }}GB · 做种 {{ cand.seeders }} · 评分 {{ cand.score }}
                 <span v-if="cand.free">· 免费</span>
+                <v-chip v-if="cand.specsub" size="x-small" color="primary" variant="tonal" class="ml-1">特效字幕</v-chip>
+                <v-chip v-if="cand.gz_official" size="x-small" variant="tonal" class="ml-1">官种</v-chip>
+                <v-chip v-if="cand.high_bitrate" size="x-small" variant="outlined" class="ml-1">高码</v-chip>
+                <v-chip v-if="cand.specsub_blocked" size="x-small" color="error" variant="outlined" class="ml-1">非特效·不可提交</v-chip>
                 <v-chip v-if="cand.pack" size="x-small" color="info" variant="tonal" class="ml-1">整季包</v-chip>
                 <v-chip v-if="cand.over_size" size="x-small" color="warning" variant="tonal" class="ml-1">体积超限</v-chip>
                 <v-chip v-if="cand.downgrade" size="x-small" color="error" variant="tonal" class="ml-1">分辨率降级</v-chip>
@@ -306,6 +315,7 @@
               </v-list-item-subtitle>
               <template #append>
                 <v-btn v-if="confirmingId !== cand.id" size="small" color="primary" variant="tonal"
+                  :disabled="cand.specsub_blocked"
                   @click="confirmingId = cand.id">提交下载</v-btn>
                 <span v-else class="d-flex ga-1">
                   <v-btn size="small" variant="text" @click="confirmingId = ''">取消</v-btn>
@@ -436,6 +446,7 @@ const historyDialog = ref(false)
 const receiptDialog = ref(false)
 const candidateUnit = ref(null)
 const candidates = ref([])
+const candidateMeta = ref({ require_specsub: false, specsub_filtered_count: 0 })
 const searchingKey = ref('')
 const submittingId = ref('')
 const confirmingId = ref('')
@@ -633,12 +644,17 @@ async function searchCandidates(unit) {
   // 先开弹窗给反馈，搜索结果回来再填（旧版等搜索完才开，页面像卡死）
   candidateUnit.value = unit
   candidates.value = []
+  candidateMeta.value = { require_specsub: false, specsub_filtered_count: 0 }
   candidateDialog.value = true
   try {
     const data = unwrap(await props.api.post(
       `plugin/${props.pluginId}/candidates`, { unit_key: unit.key })) || {}
     candidateUnit.value = data.unit || unit
     candidates.value = data.candidates || []
+    candidateMeta.value = {
+      require_specsub: !!data.require_specsub,
+      specsub_filtered_count: Number(data.specsub_filtered_count) || 0,
+    }
   } catch (err) {
     error.value = err?.message || String(err)
     candidateDialog.value = false
@@ -846,6 +862,11 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
 }
 .mwm-dialog-title { font-size: 16px; font-weight: 600; min-width: 0; }
 .mwm-dialog-title-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mwm-cand-title, .mwm-cand-sub {
+  display: block !important; white-space: normal !important;
+  overflow: visible !important; text-overflow: clip !important;
+  -webkit-line-clamp: unset !important; line-height: 1.9;
+}
 .mwm-scroll {
   max-height: 55vh; overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin;

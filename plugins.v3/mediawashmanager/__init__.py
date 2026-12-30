@@ -33,7 +33,7 @@ from .scanner import (
     is_season_pack, judge, normalize_config, plan_batch, resolution_tier,
     rule_summary,
     spec_score, threshold_hash, title_matches, title_season, title_spec,
-    unit_wash_state,
+    unit_require_specsub, unit_wash_state,
 )
 
 SCAN_JOB_ID = "scan"
@@ -115,7 +115,7 @@ class MediaWashManager(_PluginBase):
     plugin_name = "洗版管理"
     plugin_desc = "按全局或二级分类画质规则扫描媒体库不达标条目，勾选/一键/定时搜索更优版本并提交 MoviePilot 下载整理（单次总量上限与预览回执护栏）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     plugin_label = "媒体库,洗版,Emby"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -280,7 +280,12 @@ class MediaWashManager(_PluginBase):
         except Exception as err:
             logger.error(f"洗版管理：搜索候选失败：{err}", exc_info=True)
             return Response(success=False, message=f"搜索失败：{err}", data={})
-        return Response(success=True, data={"unit": unit, "candidates": candidates})
+        # 硬门槛过滤明示计数：非特效候选仍列出（标不可提交），不静默消失
+        filtered = sum(1 for c in candidates if c.get("specsub_blocked"))
+        return Response(success=True, data={
+            "unit": unit, "candidates": candidates,
+            "require_specsub": unit_require_specsub(self._config, unit),
+            "specsub_filtered_count": filtered})
 
     def api_submit(self, payload: SubmitRequest) -> Response[Dict[str, Any]]:
         if not payload.confirmed:
@@ -496,6 +501,7 @@ class MediaWashManager(_PluginBase):
             "library": library["name"], "libraries": [],
             "rule_library": library["name"] if rule["source"] == "category" else "",
             "rule_source": rule["source"], "rule_summary": rule_summary(rule),
+            "require_specsub": bool(rule.get("require_specsub")),
             "rule_summaries": [],
             "episodes": [], "episode_count": 0, "file_count": 0,
             "series_status": series_status,
@@ -517,6 +523,8 @@ class MediaWashManager(_PluginBase):
             unit["rule_library"] = library["name"]
             unit["rule_source"] = "category"
             unit["rule_summary"] = rule_summary(rule)
+        if rule.get("require_specsub"):
+            unit["require_specsub"] = True
         if episode:
             unit["episodes"].append(episode)
         unit["file_count"] += 1
@@ -561,7 +569,12 @@ class MediaWashManager(_PluginBase):
                     and int(unit.get("season") or 0)
                     and cand_season != int(unit["season"])):
                 continue
-            spec = title_spec(title)
+            # 标签解析扩围到副标题+标签（TorrentInfo.description/labels，
+            # 与 MP 过滤规则同一匹配面）；特效加分用配置权重
+            spec = title_spec(title,
+                              str(getattr(torrent, "description", "") or ""),
+                              getattr(torrent, "labels", None),
+                              self._config.get("specsub_bonus", 80))
             pack = bool(unit.get("kind") == "tv"
                         and is_season_pack(title, int(unit.get("season") or 0)))
             candidate_id = hashlib.md5(
@@ -572,6 +585,7 @@ class MediaWashManager(_PluginBase):
             self._candidates[candidate_id] = {
                 "context": context, "unit_key": unit["key"], "title": title,
                 "episodes": unit["episodes"], "pack": pack,
+                "specsub": bool(spec.get("specsub")),
                 "site_name": str(getattr(torrent, "site_name", "") or ""),
                 "size_gb": round(float(getattr(torrent, "size", 0) or 0) / 1024 ** 3, 2)}
             seeders = int(getattr(torrent, "seeders", 0) or 0)
@@ -598,6 +612,13 @@ class MediaWashManager(_PluginBase):
                 "seeders": seeders,
                 "resolution": spec["resolution"], "codec": spec["codec"],
                 "source": spec["source"], "hdr": spec["hdr"], "cn_sub": spec["cn_sub"],
+                "dv": bool(spec.get("dv")), "specsub": bool(spec.get("specsub")),
+                "gz_official": bool(spec.get("gz_official")),
+                "high_bitrate": bool(spec.get("high_bitrate")),
+                # 分类规则硬门槛：非特效候选标不可提交（仍列出明示）
+                "specsub_blocked": bool(
+                    unit_require_specsub(self._config, unit)
+                    and not spec.get("specsub")),
                 "free": float(getattr(torrent, "downloadvolumefactor", 1) or 0) == 0,
                 "pack": pack, "over_size": over_size, "downgrade": downgrade,
                 "score": spec["score"] + min(30, seeders) + pack_bonus,
@@ -614,6 +635,11 @@ class MediaWashManager(_PluginBase):
         if cached.get("unit_key") != unit_key:
             return {"submitted": False, "message": "候选与条目不匹配，请重新搜索"}
         unit = self._find_unit(unit_key) or {}
+        # 分类规则硬门槛守卫：非特效候选不提交、不写历史/冷却标记
+        if unit and unit_require_specsub(self._config, unit) \
+                and not cached.get("specsub"):
+            return {"submitted": False,
+                    "message": "该库分类规则要求特效字幕候选，此候选非特效字幕，已拦截"}
         whole_season = bool(self._config["whole_season_wash"] and unit.get("ended")
                             and cached.get("pack"))
         episodes = None if whole_season else (
@@ -748,13 +774,21 @@ class MediaWashManager(_PluginBase):
                 best = next((c for c in candidates
                              if c["upgrade"] and c["seeders"] > 0
                              and not c.get("over_size")
-                             and not c.get("downgrade")), None)
+                             and not c.get("downgrade")
+                             and not c.get("specsub_blocked")), None)
                 if not best:
                     skipped += 1
-                    self._record(unit, "", "skipped", "未找到更优版本候选",
+                    blocked = sum(1 for c in candidates
+                                  if c.get("specsub_blocked"))
+                    if item.get("require_specsub") and blocked:
+                        reason = (f"分类规则要求特效字幕，无特效候选"
+                                  f"（过滤 {blocked} 个非特效候选）")
+                    else:
+                        reason = "未找到更优版本候选"
+                    self._record(unit, "", "skipped", reason,
                                  {"source": source})
                     items.append({**item, "status": "skipped",
-                                  "message": "未找到更优版本候选"})
+                                  "message": reason})
                     continue
                 result = self._submit(unit["key"], best["id"], source=source)
                 if result["submitted"]:

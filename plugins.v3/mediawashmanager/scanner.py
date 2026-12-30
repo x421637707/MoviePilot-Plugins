@@ -29,6 +29,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "require_hdr": False,
     "require_cnsub": False,
     "min_channels": 0,
+    # 特效字幕候选加分（对齐 MP 洗版规则 SPECSUB 最高档的折中权重）：
+    # 只影响候选排序与 upgrade 判定，不进库内 judge、不新增不达标；
+    # 0=关加分，钳制 0-200。特效候选同时得中字分（特效字幕本身是中字）。
+    "specsub_bonus": 80,
     # Muvyo 扫描维度补充（全局生效，默认关/不限）：体积上限、最低音轨数、
     # 无字幕轨视为不达标。体积超限候选在搜索/一键时自动过滤。
     "max_movie_size_gb": 0,
@@ -97,6 +101,9 @@ def normalize_category_rules(raw: Any) -> List[Dict[str, Any]]:
             "require_hdr": bool(entry.get("require_hdr")),
             "require_cnsub": bool(entry.get("require_cnsub")),
             "min_channels": max(0, _as_int(entry.get("min_channels"))),
+            # 候选侧硬门槛（默认关，旧规则缺字段按关）：开启的库只提交
+            # 特效字幕候选；不进 judge、不判定存量、不新增不达标。
+            "require_specsub": bool(entry.get("require_specsub")),
         }
     return [by_library[name] for name in sorted(by_library)]
 
@@ -108,9 +115,30 @@ def effective_rule(config: Dict[str, Any], library_name: str) -> Dict[str, Any]:
         if rule.get("library") == library_name:
             return {"source": "category", "library": library_name,
                     "wash_enabled": bool(rule.get("wash_enabled", True)),
+                    "require_specsub": bool(rule.get("require_specsub")),
                     **{key: rule.get(key) for key in RULE_KEYS}, **extras}
     return {"source": "global", "library": library_name, "wash_enabled": True,
+            "require_specsub": False,
             **{key: config.get(key) for key in RULE_KEYS}, **extras}
+
+
+def unit_require_specsub(config: Dict[str, Any], unit: Dict[str, Any]) -> bool:
+    """单元是否受分类规则「候选必须特效字幕」硬门槛约束。
+
+    按当前配置实时算（不依赖扫描时快照）：单元所属任一库的分类规则
+    开了 require_specsub 且参与洗版即生效——多库合并单元只要有一库
+    要求，非特效候选就满足不了该库。全局无此开关（仅分类级）。
+    """
+    libraries = set(unit.get("libraries") or [])
+    if unit.get("library"):
+        libraries.add(unit["library"])
+    if unit.get("rule_library"):
+        libraries.add(unit["rule_library"])
+    for rule in normalize_category_rules(config.get("category_rules")):
+        if (rule["library"] in libraries and rule["wash_enabled"]
+                and rule["require_specsub"]):
+            return True
+    return False
 
 
 def rule_summary(rule: Dict[str, Any]) -> str:
@@ -128,6 +156,8 @@ def rule_summary(rule: Dict[str, Any]) -> str:
         parts.append("HDR")
     if rule.get("require_cnsub"):
         parts.append("中字")
+    if rule.get("require_specsub"):
+        parts.append("候选须特效字幕")
     if _as_int(rule.get("min_channels")):
         parts.append(f"≥{_as_int(rule.get('min_channels'))}声道")
     return " · ".join(parts) if parts else "不设画质要求"
@@ -149,6 +179,7 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
         "require_hdr": bool(raw.get("require_hdr")),
         "require_cnsub": bool(raw.get("require_cnsub")),
         "min_channels": max(0, _as_int(raw.get("min_channels"))),
+        "specsub_bonus": min(200, max(0, _as_int(raw.get("specsub_bonus"), 80))),
         "max_movie_size_gb": max(0.0, _as_float(raw.get("max_movie_size_gb"))),
         "max_episode_size_gb": max(0.0, _as_float(raw.get("max_episode_size_gb"))),
         "min_audio_tracks": max(0, _as_int(raw.get("min_audio_tracks"))),
@@ -325,24 +356,54 @@ def judge(spec: Dict[str, Any], config: Dict[str, Any],
     return reasons
 
 
-def spec_score(spec: Dict[str, Any]) -> int:
-    """粗略质量分，用于候选与现有规格比较。"""
+def spec_score(spec: Dict[str, Any], specsub_bonus: int = 80) -> int:
+    """粗略质量分，用于候选与现有规格比较。
+
+    库内规格（extract_spec）没有 specsub/gz_official/high_bitrate/dv
+    字段，相关加分恒 0、HDR 合并布尔按 +30，与旧版一致；候选规格
+    （title_spec）带标签信号：特效 +specsub_bonus（默认 80，可配
+    0-200，0=关）、GZ 官种 +30、高码 +20、DV +40/HDR +30 取高
+    不叠加。特效候选同时得中字 +15（特效字幕本身是中字，与审计
+    权重测算 300+80+15=395 的口径一致）。
+    """
     score = 0
     tier = resolution_tier(spec.get("height"), spec.get("width"))
     score += {2160: 400, 1440: 350, 1080: 300, 720: 200, 576: 120}.get(
         tier, 100 if tier else 0)
     score += {"AV1": 40, "H265": 35, "VP9": 25, "H264": 10}.get(str(spec.get("codec") or ""), 0)
-    if spec.get("hdr"):
+    if spec.get("dv"):
+        score += 40
+    elif spec.get("hdr"):
         score += 30
     if spec.get("cn_sub"):
         score += 15
+    if spec.get("specsub"):
+        score += min(200, max(0, _as_int(specsub_bonus, 80)))
+    if spec.get("gz_official"):
+        score += 30
+    if spec.get("high_bitrate"):
+        score += 20
     score += min(40, int(_as_float(spec.get("bitrate_mbps")) * 2))
     return score
 
 
-def title_spec(title: str) -> Dict[str, Any]:
-    """从种子标题推断规格并评分。"""
-    text = title or ""
+def _labels_text(labels: Any) -> str:
+    if isinstance(labels, (list, tuple, set)):
+        return " ".join(str(x) for x in labels if x)
+    return str(labels or "")
+
+
+def title_spec(title: str, description: str = "", labels: Any = None,
+               specsub_bonus: int = 80) -> Dict[str, Any]:
+    """从种子标题+副标题+标签推断规格并评分（对齐 MP 过滤规则匹配面）。
+
+    旧签名 title_spec(title) 保持兼容。标签信号口径按 MP 规则实查：
+    SPECSUB=文本含「特效」（标题/副标题/标签任一）；GZ 官种只看
+    labels 含官方/官种/官组；high 高码=HQ/高码且不含 EDR；
+    DV 与 HDR 分开识别（hdr 字段保留合并语义兼容旧调用）。
+    """
+    labels_text = _labels_text(labels)
+    text = " ".join(x for x in (title or "", description or "", labels_text) if x)
     height = 2160 if re.search(r"(?i)2160p|4k|uhd", text) else \
         1440 if re.search(r"(?i)1440p|2k", text) else \
         1080 if re.search(r"(?i)1080[pi]", text) else \
@@ -351,19 +412,26 @@ def title_spec(title: str) -> Dict[str, Any]:
     codec = "H265" if re.search(r"(?i)hevc|x265|h\.?265", text) else \
         "AV1" if re.search(r"(?i)\bav1\b", text) else \
         "H264" if re.search(r"(?i)avc|x264|h\.?264", text) else ""
+    dv = bool(re.search(r"(?i)dovi|dolby\s*vision|杜比视界|(?<![a-z])dv(?![a-z])", text))
+    hdr_only = bool(re.search(r"(?i)hdr|hlg", text))
     spec = {
         "height": height,
         "resolution": resolution_label(height),
         "codec": codec,
-        "hdr": bool(re.search(r"(?i)hdr|dovi|dolby\s*vision|(?<![a-z])dv(?![a-z])", text)),
+        "dv": dv,
+        "hdr": dv or hdr_only,
         "cn_sub": bool(re.search(r"中字|中文|简中|繁中|chs|cht|特效", text, re.I)),
+        "specsub": "特效" in text,
+        "gz_official": any(k in labels_text for k in ("官方", "官种", "官组")),
+        "high_bitrate": bool(re.search(r"(?<![A-Za-z])HQ(?![A-Za-z])|高码", text))
+                        and not re.search(r"(?i)(?<![a-z])edr(?![a-z])", text),
         "bitrate_mbps": 0,
         "source": "REMUX" if re.search(r"(?i)remux", text) else
                   "BluRay" if re.search(r"(?i)blu-?ray|bdrip", text) else
                   "WEB-DL" if re.search(r"(?i)web-?dl", text) else
                   "WEBRip" if re.search(r"(?i)web-?rip", text) else "",
     }
-    spec["score"] = spec_score(spec) + (20 if spec["source"] == "REMUX" else 10 if spec["source"] == "BluRay" else 0)
+    spec["score"] = spec_score(spec, specsub_bonus) + (20 if spec["source"] == "REMUX" else 10 if spec["source"] == "BluRay" else 0)
     return spec
 
 
@@ -519,6 +587,8 @@ def plan_batch(units: List[Dict[str, Any]], ignored: Any,
                 "season": unit.get("season", 0), "kind": unit.get("kind", ""),
                 "episode_count": unit.get("episode_count", 0),
                 "wash_state": state["state"], "retry_after": state["retry_after"],
+                # 预览明示候选侧硬门槛（实际过滤在搜索候选时，见回执原因）
+                "require_specsub": unit_require_specsub(config, unit),
                 "status": "eligible", "reason": ""}
         if unit.get("key") in ignored_set:
             item.update(status="skipped_ignored", reason="已放弃洗版")
