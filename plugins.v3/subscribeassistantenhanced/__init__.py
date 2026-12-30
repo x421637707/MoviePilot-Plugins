@@ -49,6 +49,7 @@ from .pause.probe import PausedProbeCoordinator
 from .best_version.priority import PriorityManager
 from .best_version.converter import BestVersionConverter
 from .best_version.orchestrator import BestVersionOrchestrator
+from .best_version.season_end import SeasonEndWashManager
 from .cleanup import SubscriptionCleanup
 from .download.monitor import DownloadMonitor
 from .download.cleanup import TorrentCleanup
@@ -115,7 +116,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     # 插件版本
-    plugin_version = "0.8.5"
+    plugin_version = "0.8.6"
     _site_cache_candidate_helper_warned = False
     # 插件作者
     plugin_author = "x421637707"
@@ -206,7 +207,8 @@ class SubscribeAssistantEnhanced(_PluginBase):
             "初始化完成："
             f"总开关={cfg.enabled} 完成守卫模式={cfg.completion_guard_mode} "
             f"待定增强={cfg.pending_enhanced_enabled} 暂停优化={cfg.pause_enhanced_enabled} "
-            f"洗版类型={cfg.best_version_type} 下载管理={cfg.download_monitor_enabled} "
+            f"洗版类型={cfg.best_version_type} 季终转洗版={cfg.season_end_full_wash_enabled} "
+            f"下载管理={cfg.download_monitor_enabled} "
             f"完成验证={cfg.verify_enabled} 识别增强={recognition_mode} "
             f"站点集数探测={cfg.site_total_probe_enabled} "
             f"站点完结信号={cfg.site_completion_evidence_enabled} "
@@ -481,6 +483,30 @@ class SubscribeAssistantEnhanced(_PluginBase):
             movie_save_path=cfg.best_version_movie_save_path,
             tv_save_path=cfg.best_version_tv_save_path,
             resolve_save_path_fn=self._resolve_best_version_save_path,
+            season_end_enabled=cfg.season_end_full_wash_enabled,
+            boundary_lookup_fn=lambda subscribe: (
+                self._modules["season_end"].boundary_for(subscribe)
+                if self._modules.get("season_end") else None
+            ),
+        )
+        season_end = SeasonEndWashManager(
+            enabled=cfg.season_end_full_wash_enabled,
+            advance_days=cfg.season_end_full_wash_advance_days,
+            catchup_days=cfg.season_end_full_wash_catchup_days,
+            task_data_read=tm.read,
+            task_data_update=tm.update,
+            subscribe_oper=self._subscribe_oper,
+            tmdb_episodes_fn=self._tmdb_episodes,
+            recognize_fn=self._recognize_mediainfo,
+            pause_manager=pause_manager,
+            pending_state=pending_state,
+            update_fn=self._update_subscribe_season_end,
+            search_fn=self._search_subscribe_immediate,
+            notify_fn=self._notify_subscribe,
+            snapshot_fn=verifier.snapshot,
+            verify_fn=verifier.verify_all,
+            detect_existing_fn=self._detect_existing_episodes,
+            plugin_name=self.plugin_name,
         )
         subscription_cleanup = SubscriptionCleanup(
             task_data_read=tm.read,
@@ -544,6 +570,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
             download_monitor=download_monitor,
             verifier=verifier,
             orchestrator=orchestrator,
+            season_end=season_end,
             subscription_cleanup=subscription_cleanup,
             converter=converter,
             best_version_episode_to_full=cfg.best_version_episode_to_full,
@@ -572,6 +599,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
             "guard": guard,
             "recognition_guard": recognition_guard,
             "orchestrator": orchestrator,
+            "season_end": season_end,
             "subscription_cleanup": subscription_cleanup,
             "completion_pipeline": completion_pipeline,
             "site_evidence_store": site_store,
@@ -712,9 +740,10 @@ class SubscribeAssistantEnhanced(_PluginBase):
             "volatility",
             "site_evidence",
             "subscription_cleanup_histories",
+            "season_end_wash",
         ]:
             self.save_data(key, {})
-        logger.info("重置任务：已清空全部插件任务数据（订阅、下载任务、完成前观察记录、放行令牌、完成快照、删除指纹、集数变化记录、站点证据、订阅清理记录）")
+        logger.info("重置任务：已清空全部插件任务数据（订阅、下载任务、完成前观察记录、放行令牌、完成快照、删除指纹、集数变化记录、站点证据、订阅清理记录、季终洗版记录）")
 
     def _run_backfill_now(self):
         """对现有分集洗版订阅执行一次下载事实回填，并推送扫描结果汇总。"""
@@ -1033,7 +1062,8 @@ class SubscribeAssistantEnhanced(_PluginBase):
 
         每个子任务独立捕获异常，避免单个检查失败阻断同轮其他检查。
         """
-        tasks = [("待定释放", self.run_pending_release)]
+        tasks = [("季终自动转全集洗版", self.run_season_end_wash_check)]
+        tasks.append(("待定释放", self.run_pending_release))
         tasks.append(("待定状态一致性检查", self.run_pending_state_reconcile))
         tasks.append(("无下载处理", self.run_no_download_check))
         tasks.append(("暂停订阅低频补搜", self.run_paused_probe_check))
@@ -1049,6 +1079,38 @@ class SubscribeAssistantEnhanced(_PluginBase):
                 task()
             except Exception as err:
                 logger.error(f"通用巡检：{task_name}执行失败：{err}", exc_info=True)
+
+    def run_season_end_wash_check(self):
+        """季终自动转全集洗版巡检：开关关闭时模块内部零记录、零转换。"""
+        season_end = self._modules.get("season_end")
+        if season_end:
+            season_end.run()
+
+    def _update_subscribe_season_end(self, subscribe_id, payload):
+        """经宿主 mutation scope 原地更新订阅；失败返回 None 供上层重试。"""
+        from app.application.subscription.mutation import SubscriptionActor
+
+        scope = getattr(self._subscribe_chain, "sync_subscription_mutation_scope", None)
+        if scope:
+            with scope() as mutation:
+                return mutation.update(
+                    subscribe_id,
+                    payload,
+                    SubscriptionActor(name=self.plugin_name, is_superuser=True),
+                    scene="season_end_wash",
+                )
+        return self._subscribe_oper.update(subscribe_id, payload)
+
+    def _search_subscribe_immediate(self, subscribe):
+        """转换后立即触发单订阅搜索（后台线程，不阻塞巡检）。"""
+        if not self._subscribe_chain or not subscribe or not subscribe.id:
+            return None
+        sid = subscribe.id
+        threading.Thread(
+            target=lambda: self._subscribe_chain.search(sid=sid),
+            daemon=True,
+        ).start()
+        return 0
 
     def run_paused_probe_check(self):
         """暂停订阅低频补搜巡检：登记外部暂停，并按配置安排单订阅搜索。"""

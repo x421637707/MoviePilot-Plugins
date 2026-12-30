@@ -505,6 +505,21 @@ class PluginConfig:
         """立即扫描存量并回填：对现有分集洗版订阅执行一次回填。"""
         return self.get_bool("backfill_best_version_now", False)
 
+    @property
+    def season_end_full_wash_enabled(self) -> bool:
+        """季终自动转全集洗版：边界集播出当天把普通剧集原地转纯净全集洗版；默认关闭，关闭时不记录边界。"""
+        return self.get_bool("season_end_full_wash_enabled", False)
+
+    @property
+    def season_end_full_wash_advance_days(self) -> int:
+        """季终转洗版提前天数：边界集播出前 N 天转换；0=播出当天。"""
+        return max(0, self.get_int("season_end_full_wash_advance_days", 0))
+
+    @property
+    def season_end_full_wash_catchup_days(self) -> int:
+        """季终转洗版补转天数：错过触发日后 N 天内仍补转；默认 7。"""
+        return max(0, self.get_int("season_end_full_wash_catchup_days", 7))
+
     # ---- 完结信号与验证 ----
 
     @property

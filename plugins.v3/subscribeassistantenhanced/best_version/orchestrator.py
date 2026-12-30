@@ -27,7 +27,9 @@ class BestVersionOrchestrator:
                  subscribe_writer=None,
                  movie_save_path: str = "",
                  tv_save_path: str = "",
-                 resolve_save_path_fn: Optional[Callable] = None):
+                 resolve_save_path_fn: Optional[Callable] = None,
+                 season_end_enabled: bool = False,
+                 boundary_lookup_fn: Optional[Callable] = None):
         """注入洗版编排依赖、自动洗版范围与洗版保存路径配置。"""
         self._priority = priority_manager
         self._subscribe_writer = subscribe_writer
@@ -39,6 +41,8 @@ class BestVersionOrchestrator:
         self._movie_save_path = str(movie_save_path or "").strip()
         self._tv_save_path = str(tv_save_path or "").strip()
         self._resolve_save_path_fn = resolve_save_path_fn
+        self._season_end_enabled = bool(season_end_enabled)
+        self._boundary_lookup = boundary_lookup_fn
 
     def _resolve_save_path(self, is_movie: bool, scene: str) -> Optional[str]:
         """按媒体类型解析洗版下载保存路径；留空或校验降级时返回 None。"""
@@ -128,6 +132,41 @@ class BestVersionOrchestrator:
         payload = {key: value for key, value in payload.items() if value is not None}
         # 插件创建的订阅始终重新跟随 TMDB 总集数，不继承已完成订阅的手动锁定状态。
         payload["manual_total_episode"] = 0
+        if not is_movie and self._season_end_enabled:
+            # 季终转洗版开启时，提前完成路径与季终转换同口径：清卡片路由字段、
+            # 保留起始集与边界总集数并锁定、基线明确清零。洗版专用保存路径
+            # 配置（override）是用户显式洗版设置，保留；未配置则不继承原路径。
+            boundary = None
+            if self._boundary_lookup:
+                try:
+                    boundary = self._boundary_lookup(subscribe)
+                except Exception:
+                    boundary = None
+            start_episode = subscribe.start_episode or 1
+            total_episode = boundary or subscribe.total_episode or 0
+            payload.update({
+                "save_path": override_save_path,
+                "sites": [],
+                "filter": None,
+                "filter_groups": [],
+                "keyword": None,
+                "quality": None,
+                "resolution": None,
+                "effect": None,
+                "include": None,
+                "exclude": None,
+                "custom_words": None,
+                "media_category": None,
+                "downloader": None,
+                "search_interval": None,
+                "search_imdbid": 0,
+                "start_episode": start_episode,
+                "total_episode": total_episode,
+                "manual_total_episode": 1,
+                "current_priority": 0,
+                "episode_priority": {},
+                "username": subscribe.username,
+            })
         # 新增订阅由 Application writer 负责，不复用查询 Oper 作为事务入口。
         sid, err_msg = add_subscribe_command(
             mediainfo=mediainfo,

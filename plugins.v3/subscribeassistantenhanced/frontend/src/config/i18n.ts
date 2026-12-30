@@ -456,6 +456,18 @@ const englishFields: Record<ConfigKey, EnglishFieldText> = {
     'Scan and backfill now',
     'Backfill existing episode-upgrade subscriptions after saving, then reset automatically',
   ],
+  season_end_full_wash_enabled: [
+    'Season-end auto full-season wash',
+    'On the boundary episode air date, convert ordinary TV subscriptions in place to a clean full-season wash (custom tags cleared, baseline zeroed, range locked); anime merged seasons use batch boundaries. Off by default; no boundary records while off',
+  ],
+  season_end_full_wash_advance_days: [
+    'Season-end wash advance days',
+    'Convert this many days before the boundary episode airs; 0 means on the air date',
+  ],
+  season_end_full_wash_catchup_days: [
+    'Season-end wash catch-up days',
+    'Still convert within this many days after the trigger date; default 7',
+  ],
   completion_guard_mode: [
     'Completion guard mode',
     'Choose the review strength used before completion; Balanced is the default',

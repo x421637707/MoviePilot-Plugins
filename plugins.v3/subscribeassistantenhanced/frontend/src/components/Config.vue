@@ -179,7 +179,7 @@ const sectionDefinitions: Record<GroupKey, SectionDefinition[]> = {
     },
     {
       titleKey: 'section.backfill',
-      keys: ['best_version_episode_to_full', 'best_version_backfill_enabled', 'backfill_best_version_now'],
+      keys: ['best_version_episode_to_full', 'best_version_backfill_enabled', 'backfill_best_version_now', 'season_end_full_wash_enabled', 'season_end_full_wash_advance_days', 'season_end_full_wash_catchup_days'],
     },
   ],
   guard: [

@@ -771,6 +771,28 @@ export const fields: FieldMeta[] = [
     "risk": "danger"
   },
   {
+    "key": "season_end_full_wash_enabled",
+    "label": "季终自动转全集洗版",
+    "group": "bestVersion",
+    "kind": "switch",
+    "hint": "普通剧集在目标范围最后一集播出当天原地转纯净全集洗版（清自定义标签、基线清零、锁定范围），赶合集包免费期；动漫合并季按批次边界判断。默认关闭，关闭时不记录边界",
+    "risk": "danger"
+  },
+  {
+    "key": "season_end_full_wash_advance_days",
+    "label": "季终转洗版提前天数",
+    "group": "bestVersion",
+    "kind": "number",
+    "hint": "边界集播出前多少天转换，0表示播出当天转换"
+  },
+  {
+    "key": "season_end_full_wash_catchup_days",
+    "label": "季终转洗版补转天数",
+    "group": "bestVersion",
+    "kind": "number",
+    "hint": "错过触发日后多少天内仍补转，默认7天，超过不再转换存量订阅"
+  },
+  {
     "key": "completion_guard_mode",
     "label": "完结守卫模式",
     "group": "guard",

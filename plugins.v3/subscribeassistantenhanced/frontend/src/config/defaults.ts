@@ -114,6 +114,9 @@ export interface SaeConfig {
   best_version_backfill_enabled: boolean
   /** 立即扫描存量并回填 */
   backfill_best_version_now: boolean
+  season_end_full_wash_enabled: boolean
+  season_end_full_wash_advance_days: number
+  season_end_full_wash_catchup_days: number
   /** 完结守卫模式 */
   completion_guard_mode: string
   /** 站点完结信号 */
@@ -216,6 +219,9 @@ export const configDefaults: SaeConfig = {
   "best_version_episode_to_full": false,
   "best_version_backfill_enabled": false,
   "backfill_best_version_now": false,
+  "season_end_full_wash_enabled": false,
+  "season_end_full_wash_advance_days": 0,
+  "season_end_full_wash_catchup_days": 7,
   "completion_guard_mode": "balanced",
   "site_completion_evidence_enabled": true,
   "volatility_enabled": true,

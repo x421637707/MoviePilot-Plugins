@@ -228,6 +228,9 @@ class EventProxy:
         if subscribe_id and task_manager:
             detail(f"订阅删除事件：清理 {self._format_subscribe_label(subscribe_id, subscribe_info)} 关联任务数据")
             task_manager.clear_tasks(subscribe_id)
+        season_end = self.get("season_end")
+        if subscribe_id and season_end:
+            season_end.handle_subscribe_deleted(subscribe_id)
 
     def on_subscribe_modified(self, event):
         """SubscribeModified → 状态变更维护暂停归属 + 分集洗版下载事实回填。
@@ -252,6 +255,13 @@ class EventProxy:
         subscribe = subscribe_oper.get(subscribe_id) if subscribe_oper else None
         if not subscribe or not self._supports_subscribe(subscribe):
             return
+
+        season_end = self.get("season_end")
+        if season_end:
+            season_end.handle_subscribe_modified(
+                subscribe, old_info, subscribe_info,
+                scene=str(data.get("scene") or ""),
+            )
 
         if "state" in different_keys:
             lifecycle = self.get("lifecycle")
@@ -330,7 +340,17 @@ class EventProxy:
 
         verifier = self.get("verifier")
         if subscribe and verifier:
-            verifier.snapshot(subscribe=subscribe, mediainfo=mediainfo, scope=None)
+            snapshot_subscribe = subscribe
+            season_end = self.get("season_end")
+            # 季终功能开启时完成快照按批次边界记总集数，增集重建从边界+1 起，
+            # 避免动漫合并季整季总集数把下一批范围吞掉。
+            if season_end and season_end.enabled and not subscribe.best_version:
+                boundary = season_end.boundary_for(subscribe)
+                if boundary and boundary != (subscribe.total_episode or 0):
+                    snapshot_subscribe = SimpleNamespace(**{
+                        **vars(subscribe), "total_episode": boundary,
+                    })
+            verifier.snapshot(subscribe=snapshot_subscribe, mediainfo=mediainfo, scope=None)
 
         task_manager = self.get("task_manager")
         if subscribe_id and task_manager:
