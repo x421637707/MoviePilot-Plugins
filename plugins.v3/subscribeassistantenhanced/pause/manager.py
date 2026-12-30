@@ -1,6 +1,7 @@
 """暂停管理：处理优先级覆盖、用户名自动暂停和双向恢复。"""
 import re
 import time
+from datetime import date, datetime
 from typing import Callable, Optional
 
 from app.sdk.logging import logger
@@ -146,10 +147,11 @@ class PauseManager:
         self._update("subscribes", updater)
         return True
 
-    def resume(self, subscribe, notify: bool = True):
+    def resume(self, subscribe, notify: bool = True, resume_detail: Optional[str] = None):
         """恢复订阅：清插件暂停记录并把订阅状态置回 R。
 
         是否调用 resume 的判定（标记暂停跳过、上映条件双向恢复）由上层巡检负责。
+        :param resume_detail: 可选恢复原因文案；传入时覆盖按旧暂停 detail 改写的结果
         """
         record = self.get_pause_record(subscribe)
         if not record:
@@ -162,6 +164,7 @@ class PauseManager:
             task = data.get(sid, {})
             self._drop_pause_fields(task)
             self._drop_probe_schedule_fields(task, include_last=False)
+            task["last_pause_resumed_at"] = time.time()
             data[sid] = task
             return data
 
@@ -170,8 +173,18 @@ class PauseManager:
         if self._subscribe_oper:
             update_subscribe(self._subscribe_oper, subscribe.id, {"state": "R"})
         if notify:
-            self._notify_resume(subscribe, record)
+            self._notify_resume(subscribe, record, resume_detail=resume_detail)
         return True
+
+    def get_last_resume_date(self, subscribe) -> Optional[date]:
+        """返回订阅最近一次自动恢复的日期，用于无下载宽限期重新起算。"""
+        value = self._read("subscribes").get(str(subscribe.id), {}).get("last_pause_resumed_at")
+        if not value:
+            return None
+        try:
+            return datetime.fromtimestamp(float(value)).date()
+        except (TypeError, ValueError, OSError):
+            return None
 
     def clear_pause_record(self, subscribe):
         """清理插件侧暂停记录元数据，但不改订阅状态本身。
@@ -244,7 +257,8 @@ class PauseManager:
             notice_type=NOTICE_PAUSE,
         )
 
-    def _notify_resume(self, subscribe, record: Optional[PauseRecord]):
+    def _notify_resume(self, subscribe, record: Optional[PauseRecord],
+                       resume_detail: Optional[str] = None):
         """发送暂停恢复状态通知。"""
         if not self._notify:
             return
@@ -254,7 +268,7 @@ class PauseManager:
             "airing_gap": "播出",
             "auto_user": "用户规则",
         }.get(reason_key, "暂停")
-        detail = self._resume_detail(reason_key, record)
+        detail = resume_detail or self._resume_detail(reason_key, record)
         self._notify(
             subscribe,
             f"{reason}不再满足订阅暂停，已标记订阅中",

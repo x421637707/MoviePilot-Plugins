@@ -49,18 +49,30 @@ class NoDownloadPolicy:
         self._movie_digital_release_offset_days = movie_digital_release_offset_days
 
     def evaluate(self, subscribe, mediainfo, last_download_date=None,
-                 as_of: Optional[date] = None) -> Optional[str]:
+                 as_of: Optional[date] = None,
+                 latest_air_date: Optional[date] = None,
+                 resume_date: Optional[date] = None) -> Optional[str]:
         """返回应执行的动作 pause/complete/delete，或 None。
 
-        截止日取上映或开播日、订阅创建日、订阅最后更新日、最近下载日中的最大值，
+        截止日取上映或开播日、订阅创建日、订阅最后更新日、最近下载日、
+        本季最近已播集播出日、最近一次暂停恢复日中的最大值，
         再加对应类型的无下载天数。今天超过截止日才处理；
         动作按配置顺序取该媒体类型的第一个。
         """
-        decision = self.evaluate_detail(subscribe, mediainfo, last_download_date, as_of=as_of)
+        decision = self.evaluate_detail(
+            subscribe,
+            mediainfo,
+            last_download_date,
+            as_of=as_of,
+            latest_air_date=latest_air_date,
+            resume_date=resume_date,
+        )
         return decision.action if decision else None
 
     def evaluate_detail(self, subscribe, mediainfo, last_download_date=None,
-                        as_of: Optional[date] = None) -> Optional[NoDownloadDecision]:
+                        as_of: Optional[date] = None,
+                        latest_air_date: Optional[date] = None,
+                        resume_date: Optional[date] = None) -> Optional[NoDownloadDecision]:
         """返回无下载处理动作和日期原因；未命中时返回 None。"""
         media_type = resolve_subscribe_media_type(subscribe)
         if media_type == MediaType.MOVIE:
@@ -106,7 +118,18 @@ class NoDownloadPolicy:
             subscribe.last_update,
             fmt="%Y-%m-%d %H:%M:%S",
         )
-        dates = [value for value in (air_date, subscribe_date, last_update_date, last_download_date) if value]
+        dates = [
+            value
+            for value in (
+                air_date,
+                subscribe_date,
+                last_update_date,
+                last_download_date,
+                latest_air_date,
+                resume_date,
+            )
+            if value
+        ]
         if not dates:
             return None
 

@@ -465,19 +465,20 @@ class SubscribeLifecycleCoordinator:
             if current_reason not in ("pre_air", "airing_gap"):
                 detail(f"元数据巡检：{_format_lifecycle_subscribe(subscribe)} 非插件上映/播出暂停，本轮不恢复")
                 return LifecycleResult(stopped=True, state="S", reason=current_reason or "")
+            resume_detail = None
             if current_reason == "airing_gap":
-                should_resume = self._airing.should_resume_airing_gap(
+                resume_detail = self._airing.airing_gap_resume_detail(
                     subscribe,
                     mediainfo,
                     next_episode=mediainfo.next_episode_to_air,
                     episodes=resolved_episodes if is_tv_media else [],
                     current_record=current_record,
                 )
-                if not should_resume:
+                if resume_detail is None:
                     detail(f"元数据巡检：{_format_lifecycle_subscribe(subscribe)} 播出暂停记录保留，等待明确下一集窗口释放")
                     return LifecycleResult(stopped=True, state="S", reason=current_reason)
             logger.info(f"元数据巡检：{_format_lifecycle_subscribe(subscribe)} 上映/播出暂停条件解除，恢复订阅")
-            changed = bool(self._pause_manager.resume(subscribe))
+            changed = bool(self._pause_manager.resume(subscribe, resume_detail=resume_detail))
             return LifecycleResult(changed=changed, state="R" if changed else "S", reason=current_reason)
 
         return LifecycleResult()

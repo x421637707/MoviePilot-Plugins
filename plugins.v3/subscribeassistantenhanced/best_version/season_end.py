@@ -8,6 +8,9 @@
 等于当前最大集、末集已播但仍更新且下一集未公布。下一集与边界集间隔
 >=21 天算分批，紧接播出且无强标记则边界跟随扩张。
 开关关闭时完全不记录边界、不转换。
+占位守卫：目标范围只有 1 集（典型为开播前总集数仅 E1 占位）且无强边界
+证据（非手动总集数、边界集无 finale/mid_season）时不判定为批次边界，
+不转换也不记录观察边界；真单集特辑带 finale 或手动总集数=1 仍可转。
 """
 import time
 from datetime import date, timedelta
@@ -54,6 +57,30 @@ def _ep_date(episode) -> Optional[date]:
 
 def _ep_type(episode) -> str:
     return str(episode_field(episode, "episode_type") or "")
+
+
+def _is_placeholder_range(start: int, boundary: int, manual: bool,
+                          boundary_episode_obj, scope_max: int,
+                          boundary_date, next_date) -> bool:
+    """单集范围占位判定：无强证据的 1 集范围不算批次边界。
+
+    强证据（手动总集数、finale/mid_season）保留可转；TMDB 已有后续集且
+    与边界集间隔 >=21 天的分批证据也保留（非占位形态）。其余单集范围
+    （含开播前总集数仅 E1、E1 已播的弱边界占位）一律不判边界，
+    等总集数扩张为真实季终后再正常判定。
+    """
+    if boundary != start or manual:
+        return False
+    if _ep_type(boundary_episode_obj) in ("finale", "mid_season"):
+        return False
+    if (
+        scope_max > boundary
+        and boundary_date is not None
+        and next_date is not None
+        and (next_date - boundary_date).days >= GAP_DAYS
+    ):
+        return False
+    return True
 
 
 def build_conversion_payload(boundary_episode: int) -> dict:
@@ -136,6 +163,9 @@ def evaluate_boundary(subscribe, episodes, mediainfo=None, record=None,
 
     boundary_episode_obj = by_number.get(boundary)
     if boundary_episode_obj is None:
+        # 单集范围且边界集不存在：无任何强证据，按占位处理不判边界。
+        if boundary == start and not manual:
+            return None
         return {
             "boundary_episode": boundary, "boundary_date": None,
             "strength": "weak", "scope_max": scope_max,
@@ -155,6 +185,11 @@ def evaluate_boundary(subscribe, episodes, mediainfo=None, record=None,
         "actionable": True,
         "reason": "",
     }
+    # 占位守卫：单集范围无强证据不判边界（巡检不转换、观察不记录），
+    # 返回 None 与无法判定同口径；总集数扩张后下轮重新正常判定。
+    if _is_placeholder_range(start, boundary, manual, boundary_episode_obj,
+                             scope_max, boundary_date, next_date):
+        return None
     if boundary_date is None:
         result.update(actionable=False, reason="boundary_date_missing")
         return result
@@ -285,8 +320,19 @@ class SeasonEndWashManager:
         start = subscribe.start_episode or 1
         boundary = record.get("boundary_episode") or 0
         if record.get("status") in ("observing", "converted") and boundary >= start:
+            # 占位期误记的单集观察边界不作为批次边界（已转换记录除外）。
+            if (
+                record.get("status") == "observing"
+                and boundary == start
+                and not subscribe.manual_total_episode
+                and not record.get("manual_total_episode")
+            ):
+                return None
             return int(boundary)
         total = subscribe.total_episode or 0
+        # 无记录时单集总集数占位不锁边界，手动总集数=1 保留。
+        if total == start and not subscribe.manual_total_episode:
+            return None
         return int(total) if total >= start else None
 
     def handle_subscribe_deleted(self, subscribe_id):
@@ -411,6 +457,20 @@ class SeasonEndWashManager:
         episodes = self._tmdb_episodes(
             tmdbid, subscribe.season, episode_group=subscribe.episode_group
         ) or []
+        # 占位守卫上线前误记的单集观察边界直接清理，不让错误边界残留；
+        # 总集数已扩张（total>start）时交给扩集判定保留/跟随，不在此删。
+        if (
+            record and record.get("status") == "observing"
+            and (record.get("boundary_episode") or 0) == start
+            and total == start
+            and not subscribe.manual_total_episode
+            and not record.get("manual_total_episode")
+        ):
+            boundary_obj = next(
+                (ep for ep in episodes if _ep_number(ep) == start), None)
+            if _ep_type(boundary_obj) not in ("finale", "mid_season"):
+                self._delete_record(subscribe.id)
+                record = None
         # 先无 mediainfo 评估；进入触发窗口再识别补中/弱判定。
         info = evaluate_boundary(subscribe, episodes, record=record, today=today, catchup_days=self._catchup_days)
         if not info:

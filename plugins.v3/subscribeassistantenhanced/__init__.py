@@ -63,12 +63,13 @@ from .shared.subscribe import (
     is_tv_episode_best_version_subscribe,
     resolve_subscribe_media_type,
     subscribe_media_identity,
+    subscribe_tmdb_id,
 )
 from .postcheck.verifier import CompletionVerifier
 from .postcheck.rebuilder import CompletionSubscribeRebuilder
 from .postcheck.timeout import PendingTimeoutManager
 from .events import EventProxy
-from .shared.media import parse_date, target_episode_range
+from .shared.media import episode_field, parse_date, target_episode_range
 from .shared.task import TaskDataManager
 from .shared.config import (
     DEFAULT_DELETE_EXCLUDE_TAGS,
@@ -116,7 +117,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     # 插件版本
-    plugin_version = "0.8.6"
+    plugin_version = "0.8.8"
     _site_cache_candidate_helper_warned = False
     # 插件作者
     plugin_author = "x421637707"
@@ -1362,6 +1363,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
         """无下载处理巡检：上映后超期且无下载的订阅按策略暂停、完成或删除。"""
         policy = self._modules.get("no_download_policy")
         lifecycle = self._modules.get("lifecycle")
+        pause_manager = self._modules.get("pause_manager")
         if not policy or not lifecycle or not self._subscribe_oper or not self._subscribe_history_oper:
             return
 
@@ -1376,6 +1378,11 @@ class SubscribeAssistantEnhanced(_PluginBase):
                 subscribe,
                 mediainfo,
                 self._last_download_date(subscribe),
+                latest_air_date=self._latest_aired_episode_date(subscribe),
+                resume_date=(
+                    pause_manager.get_last_resume_date(subscribe)
+                    if pause_manager else None
+                ),
             )
             action = decision.action if decision else None
             subscribe_id = subscribe.id
@@ -1406,6 +1413,33 @@ class SubscribeAssistantEnhanced(_PluginBase):
             if action != "pause":
                 self._task_manager.clear_tasks(subscribe_id)
             self._send_no_download_notification(subscribe, mediainfo, action, reason=decision.reason)
+
+    def _latest_aired_episode_date(self, subscribe, as_of=None) -> Optional[datetime.date]:
+        """返回剧集订阅当前季最近已播集的播出日期，用于无下载宽限期起算。"""
+        if resolve_subscribe_media_type(subscribe) != MediaType.TV:
+            return None
+        tmdb_id = subscribe_tmdb_id(subscribe)
+        season = getattr(subscribe, "season", None)
+        if not tmdb_id or season is None:
+            return None
+        try:
+            episodes = self._tmdb_episodes(
+                tmdb_id,
+                season,
+                getattr(subscribe, "episode_group", None),
+            ) or []
+        except Exception as err:
+            detail(
+                f"无下载策略：{format_subscribe(subscribe)} 读取分集排期失败：{err}"
+            )
+            return None
+        today = as_of or datetime.date.today()
+        aired_dates = []
+        for episode in episodes:
+            air_date = parse_date(episode_field(episode, "air_date"))
+            if air_date and air_date <= today:
+                aired_dates.append(air_date)
+        return max(aired_dates) if aired_dates else None
 
     def run_deletes_cleanup(self):
         """删除指纹老化清理：移除超过保留期的近期删除资源，避免长期误挡同源资源。"""

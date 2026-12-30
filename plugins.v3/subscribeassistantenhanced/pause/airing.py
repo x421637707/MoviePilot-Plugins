@@ -161,9 +161,27 @@ class AiringPauseChecker:
         阈值 0 时恢复窗口收敛到播出当日，暂停说明里的下一集日期到期即恢复；
         只有负阈值才表示规则关闭，此时遗留的 airing_gap 暂停不再有依据。
         """
+        return self.airing_gap_resume_detail(
+            subscribe,
+            mediainfo,
+            next_episode,
+            episodes=episodes,
+            current_record=current_record,
+            as_of=as_of,
+        ) is not None
+
+    def airing_gap_resume_detail(self, subscribe, mediainfo, next_episode,
+                                 episodes: Optional[list] = None,
+                                 current_record: Optional[PauseRecord] = None,
+                                 as_of: Optional[date] = None) -> Optional[str]:
+        """返回 airing_gap 暂停的当前恢复原因文案；不具备恢复条件时返回 None。
+
+        完结信号解除时返回完结依据，避免通知复用暂停时保存的旧「下一集日期」；
+        窗口解除时返回当前生效的下一集日期。
+        """
         if self._pause_days < 0:
             # 播出间隔规则已关闭，遗留的 airing_gap 暂停不再有依据。
-            return True
+            return "播出间隔暂停规则已关闭"
         today = as_of or date.today()
 
         signal: CompletionSignal = self._evidence_pipeline.evaluate(
@@ -171,11 +189,14 @@ class AiringPauseChecker:
             mediainfo,
         ).primary_signal
         if signal.completed:
-            return True
+            reason = (signal.reason or "").strip()
+            if reason:
+                return f"目标范围已播完（{reason}），不再等待下一集"
+            return "目标范围已播完，不再等待下一集"
 
         paused_air_date = self._parse_pause_air_date(current_record)
         if paused_air_date and paused_air_date <= today:
-            return True
+            return f"下一集日期：{paused_air_date.isoformat()}，已进入播出窗口"
 
         resolved_next = self._resolve_airing_resume_episode(
             subscribe,
@@ -184,12 +205,14 @@ class AiringPauseChecker:
             as_of=today,
         )
         if not resolved_next:
-            return False
+            return None
         next_air_date = episode_field(resolved_next, "air_date")
         air = parse_date(next_air_date)
         if not air:
-            return False
-        return (air - today).days <= self._pause_days
+            return None
+        if (air - today).days <= self._pause_days:
+            return f"下一集日期：{air.isoformat()}，已进入播出窗口"
+        return None
 
     def _within_pause_delay(self, subscribe, today: date) -> bool:
         """最近一次下载仍在延迟期内时推迟播出间隔暂停，让刚更新的集继续搜索后续版本。
