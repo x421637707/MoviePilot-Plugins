@@ -1,54 +1,48 @@
 <template>
-  <div class="mwm-page pa-2">
-    <div class="d-flex align-center flex-wrap ga-2 mb-2">
-      <div style="min-width:220px">
-        <div class="text-h6 font-weight-bold">洗版管理</div>
-        <div class="text-caption text-medium-emphasis">
-          <template v-if="report">
-            {{ report.scanned_at }} 扫描 {{ report.total }} 个文件，{{ units.length }} 部/季待洗版
-            （不达标 {{ report.below }} 个<span v-if="report.no_info">，无媒体信息 {{ report.no_info }} 个</span><span
-              v-if="report.skipped_items">，分类关闭跳过 {{ report.skipped_items }} 个</span>）
-          </template>
-          <template v-else>尚未扫描，先点重新扫描按画质阈值体检媒体库</template>
-        </div>
-        <div v-if="limits.batch_wash_limit" class="text-caption text-medium-emphasis">
-          批量上限 {{ limits.batch_wash_limit }} 项/次 · 定时上限 {{ limits.auto_wash_limit }} 项/次 ·
-          提交后 {{ limits.retry_window_days }} 天内不重复洗版
-        </div>
+  <div class="mwm-page">
+    <div class="mwm-header">
+      <div class="mwm-title-wrap">
+        <span class="mwm-main-title">洗版管理</span>
+        <v-chip v-if="report" size="small" variant="tonal"
+          :color="units.length ? 'error' : 'success'">
+          {{ units.length ? `待洗版 ${units.length} 部/季` : '全部达标' }}
+        </v-chip>
+        <v-chip v-else size="small" variant="tonal">尚未扫描</v-chip>
       </div>
-      <v-spacer />
-      <v-text-field v-model="keyword" density="compact" variant="outlined" hide-details
-        placeholder="搜索片名" prepend-inner-icon="mdi-magnify" class="mwm-search" />
-      <v-select v-model="filter" :items="filterOptions" density="compact" variant="outlined"
-        hide-details style="max-width:170px;min-width:130px" />
-      <v-select v-model="sortBy" :items="sortOptions" density="compact" variant="outlined"
-        hide-details style="max-width:170px;min-width:130px" />
+      <div class="mwm-tools">
+        <v-btn icon variant="text" color="primary" title="洗版历史" aria-label="洗版历史"
+          @click="historyDialog = true">
+          <v-icon>mdi-history</v-icon>
+        </v-btn>
+        <v-btn v-if="lastAction" icon variant="text" color="primary"
+          :title="`上次回执（提交 ${lastAction.submitted} · 失败 ${lastAction.failed}）`"
+          aria-label="上次回执" @click="receiptDialog = true">
+          <v-icon>mdi-receipt-text-outline</v-icon>
+        </v-btn>
+        <v-btn icon variant="text" color="primary" title="重新扫描" aria-label="重新扫描"
+          :loading="running" @click="scan">
+          <v-icon>mdi-refresh</v-icon>
+        </v-btn>
+        <v-btn icon variant="text" color="primary" title="进入设置页" aria-label="进入设置页"
+          @click="emit('switch')">
+          <v-icon>mdi-cog-outline</v-icon>
+        </v-btn>
+        <v-btn icon variant="text" color="primary" title="关闭" aria-label="关闭"
+          @click="emit('close')">
+          <v-icon>mdi-close</v-icon>
+        </v-btn>
+      </div>
     </div>
 
-    <div class="d-flex align-center flex-wrap ga-2 mb-3">
-      <v-btn variant="tonal" prepend-icon="mdi-history" @click="historyDialog = true">历史</v-btn>
-      <v-btn v-if="lastAction" variant="tonal" prepend-icon="mdi-receipt-text-outline"
-        @click="receiptDialog = true">
-        上次回执（提交 {{ lastAction.submitted }} · 失败 {{ lastAction.failed }}）
-      </v-btn>
-      <v-spacer />
-      <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="running" @click="scan">重新扫描</v-btn>
-      <v-btn variant="tonal" prepend-icon="mdi-checkbox-multiple-marked-outline"
-        :disabled="!selected.length || washing" @click="openPreview('selected')">
-        洗版所选（{{ selected.length }}）
-      </v-btn>
-      <v-btn color="primary" prepend-icon="mdi-auto-fix" :loading="washing"
-        :disabled="!units.length" @click="openPreview('all')">一键洗版</v-btn>
-    </div>
-
-    <v-alert v-if="error" type="error" variant="tonal" class="mb-3" closable
+    <v-alert v-if="error" type="error" variant="tonal" density="compact" class="mb-3" closable
       @click:close="error = ''">{{ error }}</v-alert>
-    <v-alert v-if="notice" type="success" variant="tonal" class="mb-3" closable
+    <v-alert v-if="notice" type="success" variant="tonal" density="compact" class="mb-3" closable
       @click:close="notice = ''">{{ notice }}</v-alert>
-    <v-alert v-if="running || washing" type="info" variant="tonal" class="mb-3">
+    <v-alert v-if="running || washing" type="info" variant="tonal" density="compact" class="mb-3">
       {{ washing ? '批量洗版进行中' : '扫描进行中' }}{{ progress ? `：${progress}` : '' }}
     </v-alert>
-    <v-alert v-if="report && report.errors && report.errors.length" type="warning" variant="tonal" class="mb-3">
+    <v-alert v-if="report && report.errors && report.errors.length" type="warning"
+      variant="tonal" density="compact" class="mb-3">
       {{ report.errors.join('；') }}
     </v-alert>
     <v-alert v-if="report && report.skipped_libraries && report.skipped_libraries.length"
@@ -57,110 +51,177 @@
       （共 {{ report.skipped_items }} 个文件）
     </v-alert>
 
-    <div v-if="units.length" class="d-flex align-center flex-wrap ga-2 mb-2">
-      <span class="text-caption text-medium-emphasis">
-        筛选后 {{ visibleUnits.length }} 项 · 已勾选 {{ selected.length }} 项
-      </span>
-      <v-btn size="x-small" variant="text" @click="selectPage">全选本页</v-btn>
-      <v-btn size="x-small" variant="text" :disabled="!selected.length"
-        @click="selected = []">清空勾选</v-btn>
-      <v-spacer />
-      <v-select v-model="pageSize" :items="[12, 24, 48, 96]" density="compact"
-        variant="outlined" hide-details label="每页" style="max-width:110px" />
+    <div class="mwm-statcards">
+      <div class="mwm-statcard">
+        <div class="mwm-stat-label">待洗版</div>
+        <div class="mwm-stat-value">{{ units.length }} <span class="mwm-stat-unit">部/季</span></div>
+        <div class="mwm-stat-foot">
+          电影 {{ units.filter(u => u.kind === 'movie').length }} ·
+          剧集 {{ units.filter(u => u.kind === 'tv').length }} ·
+          已放弃 {{ ignored.length }}
+        </div>
+      </div>
+      <div class="mwm-statcard">
+        <div class="mwm-stat-label">不达标文件</div>
+        <div class="mwm-stat-value">{{ report ? report.below : '—' }}</div>
+        <div class="mwm-stat-foot">
+          <template v-if="report">共扫描 {{ report.total }} 个文件<template
+            v-if="report.no_info"> · 无媒体信息 {{ report.no_info }}</template></template>
+          <template v-else>点右上角刷新开始体检</template>
+        </div>
+      </div>
+      <div class="mwm-statcard">
+        <div class="mwm-stat-label">当前筛选</div>
+        <div class="mwm-stat-value">{{ visibleUnits.length }} <span class="mwm-stat-unit">项</span></div>
+        <div class="mwm-stat-foot">已勾选 {{ selected.length }} 项</div>
+      </div>
+      <div class="mwm-statcard">
+        <div class="mwm-stat-label">上次扫描</div>
+        <div class="mwm-stat-value mwm-stat-time">{{ report ? report.scanned_at : '—' }}</div>
+        <div class="mwm-stat-foot" v-if="limits.batch_wash_limit">
+          批量上限 {{ limits.batch_wash_limit }} 项/次 · 定时 {{ limits.auto_wash_limit }} 项/次 ·
+          冷却 {{ limits.retry_window_days }} 天
+        </div>
+        <div class="mwm-stat-foot" v-else>按画质阈值体检媒体库</div>
+      </div>
     </div>
 
-    <v-row dense>
-      <v-col v-for="unit in pagedUnits" :key="unit.key" cols="12" sm="6" lg="4">
-        <v-card variant="tonal" :class="{ 'opacity-60': ignored.includes(unit.key) }">
-          <v-card-text>
-            <div class="d-flex align-start ga-1">
-              <v-checkbox-btn v-model="selected" :value="unit.key" density="compact"
-                hide-details :disabled="ignored.includes(unit.key)" />
-              <div class="font-weight-bold" style="min-width:0">
-                <span class="text-truncate d-inline-block" style="max-width:100%">
-                  {{ unit.title }}
-                  <span v-if="unit.season" class="text-medium-emphasis">S{{ String(unit.season).padStart(2, '0') }}</span>
-                  <span v-if="unit.year" class="text-caption text-medium-emphasis">({{ unit.year }})</span>
-                </span>
-              </div>
-              <v-spacer />
-              <v-chip size="small" color="error" variant="tonal" class="flex-shrink-0">
-                {{ unit.kind === 'tv' ? `${unit.episode_count} 集不达标` : '不达标' }}
-              </v-chip>
-            </div>
-            <div class="text-caption text-medium-emphasis mt-1">
-              {{ (unit.libraries && unit.libraries.length ? unit.libraries : [unit.library]).join('、') }}
-              · 当前 {{ specText(unit.spec) }}
-              <span v-if="unit.file_count && unit.file_count !== unit.episode_count">
-                · {{ unit.file_count }} 个文件</span>
-            </div>
-            <div v-if="unit.rule_summaries && unit.rule_summaries.length"
-              class="d-flex flex-wrap ga-1 mt-1">
-              <v-chip v-for="label in unit.rule_summaries" :key="label" size="x-small"
-                :color="label.includes('分类规则') ? 'primary' : undefined" variant="tonal">
-                {{ label }}
-              </v-chip>
-            </div>
-            <div v-else-if="unit.rule_summary" class="text-caption text-medium-emphasis mt-1">
-              {{ unit.rule_library ? `${unit.rule_library}分类规则` : '全局规则' }}：{{ unit.rule_summary }}
-            </div>
-            <div v-if="unit.episodes && unit.episodes.length" class="text-caption mt-1">
-              集号：{{ episodeText(unit.episodes) }}
-            </div>
-            <div class="d-flex flex-wrap ga-1 mt-2">
-              <v-chip v-for="reason in unit.reasons" :key="reason" size="x-small" color="warning" variant="outlined">
-                {{ reason }}
-              </v-chip>
-              <v-chip v-if="unit.ended" size="x-small" color="info" variant="tonal">已完结</v-chip>
-              <v-chip v-if="ignored.includes(unit.key)" size="x-small" variant="outlined">已放弃</v-chip>
-              <v-chip v-if="washState(unit) === 'recent_submitted'" size="x-small" color="success" variant="tonal">
-                已提交 · {{ unit.wash_state.days_left }} 天后可重试
-              </v-chip>
-              <v-chip v-else-if="washState(unit) === 'submitted_expired'" size="x-small" color="success" variant="outlined">
-                已提交过 · 可重试
-              </v-chip>
-              <v-chip v-else-if="washState(unit) === 'failed'" size="x-small" color="error" variant="tonal">
-                上次失败
-              </v-chip>
-              <v-chip v-else-if="washState(unit) === 'skipped'" size="x-small" color="warning" variant="tonal">
-                上次跳过
-              </v-chip>
-            </div>
-          </v-card-text>
-          <v-card-actions>
-            <v-btn size="small" variant="text" prepend-icon="mdi-magnify"
-              :loading="searchingKey === unit.key" @click="searchCandidates(unit)">搜索候选</v-btn>
-            <v-btn v-if="washState(unit) === 'recent_submitted'" size="small" variant="text"
-              @click="resetSubmitted(unit)">重置已提交</v-btn>
-            <v-spacer />
-            <v-btn v-if="ignored.includes(unit.key)" size="small" variant="text"
-              @click="toggleIgnore(unit, true)">恢复洗版</v-btn>
-            <v-btn v-else size="small" variant="text" @click="toggleIgnore(unit, false)">放弃</v-btn>
-          </v-card-actions>
-        </v-card>
-      </v-col>
-    </v-row>
+    <div class="mwm-filters">
+      <div class="mwm-filter-field mwm-filter-kind">
+        <span class="mwm-filter-label">状态</span>
+        <v-btn-toggle v-model="filter" mandatory density="compact" class="mwm-kind-toggle">
+          <v-btn v-for="opt in filterOptions" :key="opt.value" :value="opt.value" size="small">
+            {{ opt.title }}
+          </v-btn>
+        </v-btn-toggle>
+      </div>
+      <div class="mwm-filter-field mwm-filter-search">
+        <span class="mwm-filter-label">搜索</span>
+        <v-text-field v-model="keyword" density="compact" variant="outlined" hide-details
+          placeholder="搜索片名" prepend-inner-icon="mdi-magnify" class="mwm-search" />
+      </div>
+      <div class="mwm-filter-field">
+        <span class="mwm-filter-label">排序</span>
+        <MwmSelect v-model="sortBy" :options="sortOptions" aria-label="排序" />
+      </div>
+    </div>
 
-    <div v-if="report && units.length && !visibleUnits.length"
-      class="text-center text-medium-emphasis py-8">
+    <div class="mwm-toolbar">
+      <div class="mwm-toolbar-select">
+        <span class="mwm-count-text">筛选后 {{ visibleUnits.length }} 项 · 已勾选 {{ selected.length }} 项</span>
+        <v-btn size="x-small" variant="text" :disabled="!pagedUnits.length"
+          @click="selectPage">全选本页</v-btn>
+        <v-btn size="x-small" variant="text" :disabled="!selected.length"
+          @click="selected = []">清空勾选</v-btn>
+      </div>
+      <div class="mwm-toolbar-actions">
+        <v-btn variant="tonal" prepend-icon="mdi-checkbox-multiple-marked-outline"
+          :disabled="!selected.length || washing" @click="openPreview('selected')">
+          洗版所选（{{ selected.length }}）
+        </v-btn>
+        <v-btn color="primary" variant="flat" prepend-icon="mdi-auto-fix" :loading="washing"
+          :disabled="!units.length" @click="openPreview('all')">一键洗版</v-btn>
+      </div>
+    </div>
+
+    <div class="mwm-grid">
+      <div v-for="unit in pagedUnits" :key="unit.key" class="mwm-card"
+        :class="{ 'mwm-card-ignored': ignored.includes(unit.key),
+                  'mwm-selected': selected.includes(unit.key) }">
+        <div class="mwm-card-head">
+          <v-checkbox-btn v-model="selected" :value="unit.key" density="compact"
+            hide-details class="mwm-card-check" :disabled="ignored.includes(unit.key)" />
+          <div class="mwm-title" :title="unit.title">
+            {{ unit.title }}
+            <span v-if="unit.season" class="mwm-season">S{{ String(unit.season).padStart(2, '0') }}</span>
+            <span v-if="unit.year" class="mwm-year">({{ unit.year }})</span>
+          </div>
+          <v-chip size="small" color="error" variant="tonal" class="mwm-head-chip">
+            {{ unit.kind === 'tv' ? `${unit.episode_count} 集不达标` : '不达标' }}
+          </v-chip>
+        </div>
+        <div class="mwm-meta">
+          {{ (unit.libraries && unit.libraries.length ? unit.libraries : [unit.library]).join('、') }}
+          · 当前 {{ specText(unit.spec) }}
+          <span v-if="unit.file_count && unit.file_count !== unit.episode_count">
+            · {{ unit.file_count }} 个文件</span>
+        </div>
+        <div v-if="unit.rule_summaries && unit.rule_summaries.length" class="mwm-chips">
+          <v-chip v-for="label in unit.rule_summaries" :key="label" size="x-small"
+            :color="label.includes('分类规则') ? 'primary' : undefined" variant="tonal">
+            {{ label }}
+          </v-chip>
+        </div>
+        <div v-else-if="unit.rule_summary" class="mwm-meta">
+          {{ unit.rule_library ? `${unit.rule_library}分类规则` : '全局规则' }}：{{ unit.rule_summary }}
+        </div>
+        <div v-if="unit.episodes && unit.episodes.length" class="mwm-episodes">
+          集号：{{ episodeText(unit.episodes) }}
+        </div>
+        <div class="mwm-chips">
+          <v-chip v-for="reason in unit.reasons" :key="reason" size="x-small"
+            color="warning" variant="outlined">{{ reason }}</v-chip>
+          <v-chip v-if="unit.ended" size="x-small" color="info" variant="tonal">已完结</v-chip>
+          <v-chip v-if="ignored.includes(unit.key)" size="x-small" variant="outlined">已放弃</v-chip>
+          <v-chip v-if="washState(unit) === 'recent_submitted'" size="x-small" color="success" variant="tonal">
+            已提交 · {{ unit.wash_state.days_left }} 天后可重试
+          </v-chip>
+          <v-chip v-else-if="washState(unit) === 'submitted_expired'" size="x-small" color="success" variant="outlined">
+            已提交过 · 可重试
+          </v-chip>
+          <v-chip v-else-if="washState(unit) === 'failed'" size="x-small" color="error" variant="tonal">
+            上次失败
+          </v-chip>
+          <v-chip v-else-if="washState(unit) === 'skipped'" size="x-small" color="warning" variant="tonal">
+            上次跳过
+          </v-chip>
+        </div>
+        <div class="mwm-card-actions">
+          <v-btn size="small" variant="text" prepend-icon="mdi-magnify"
+            :loading="searchingKey === unit.key" @click="searchCandidates(unit)">搜索候选</v-btn>
+          <v-btn v-if="washState(unit) === 'recent_submitted'" size="small" variant="text"
+            @click="resetSubmitted(unit)">重置已提交</v-btn>
+          <v-spacer />
+          <v-btn v-if="ignored.includes(unit.key)" size="small" variant="text"
+            @click="toggleIgnore(unit, true)">恢复洗版</v-btn>
+          <v-btn v-else size="small" variant="text" @click="toggleIgnore(unit, false)">放弃</v-btn>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="report && units.length && !visibleUnits.length" class="mwm-empty">
       没有符合当前筛选/搜索条件的条目
     </div>
-    <div v-else-if="report && !units.length" class="text-center text-medium-emphasis py-8">
+    <div v-else-if="report && !units.length" class="mwm-empty">
       媒体库全部达标，没有待洗版条目
     </div>
-    <div v-else-if="!report" class="text-center text-medium-emphasis py-8">
-      还没有扫描报告，点「重新扫描」开始体检
+    <div v-else-if="!report" class="mwm-empty">
+      还没有扫描报告，点右上角「重新扫描」开始体检
     </div>
 
-    <div v-if="pageCount > 1" class="d-flex justify-center mt-3">
-      <v-pagination v-model="page" :length="pageCount" density="compact" />
+    <div v-if="visibleUnits.length" class="mwm-pager">
+      <span class="mwm-pager-range">第 {{ rangeStart }}–{{ rangeEnd }} 项，共 {{ visibleUnits.length }} 项</span>
+      <v-pagination v-if="pageCount > 1" v-model="page" :length="pageCount"
+        density="compact" :total-visible="7" class="mwm-pager-pages" />
+      <span v-else class="mwm-pager-pages"></span>
+      <span class="mwm-page-size-wrap">
+        <span class="mwm-page-size-label">每页</span>
+        <MwmSelect v-model="pageSize" :options="pageSizeOptions" aria-label="每页条数"
+          class="mwm-page-size" />
+      </span>
     </div>
 
     <v-dialog v-model="previewDialog" max-width="640">
-      <v-card>
-        <v-card-title>批量洗版预览</v-card-title>
+      <v-card class="mwm-dialog-card">
+        <div class="mwm-dialog-head">
+          <span class="mwm-dialog-title">批量洗版预览</span>
+          <v-spacer />
+          <v-btn icon variant="text" title="关闭" aria-label="关闭" @click="previewDialog = false">
+            <v-icon>mdi-close</v-icon>
+          </v-btn>
+        </div>
         <v-card-text>
-          <div v-if="previewLoading" class="text-medium-emphasis">正在计算计划…</div>
+          <div v-if="previewLoading" class="mwm-dim-text">正在计算计划…</div>
           <template v-else-if="plan">
             <v-alert v-if="plan.truncated" type="warning" variant="tonal" density="compact" class="mb-3">
               本次最多提交 {{ plan.will_submit }} 项（单次上限 {{ plan.limit }}），
@@ -174,7 +235,7 @@
               <span v-if="!plan.downloads_checked" class="text-warning">
                 （未能读取进行中下载，本次未做下载去重检查）</span>
             </div>
-            <div class="d-flex flex-wrap ga-1 mb-2">
+            <div class="mwm-chips mb-2">
               <v-chip v-for="(count, status) in plan.counts" :key="status" size="x-small"
                 variant="tonal" :color="planStatusColor(status)">
                 {{ planStatusText(status) }} {{ count }}
@@ -192,7 +253,7 @@
                 <v-list-item-subtitle v-if="item.reason">{{ item.reason }}</v-list-item-subtitle>
               </v-list-item>
             </v-list>
-            <div class="text-caption text-medium-emphasis mt-2">
+            <div class="mwm-dim-text mt-2">
               插件不删除任何文件，新版本由 MoviePilot 整理入库替换。
             </div>
           </template>
@@ -200,8 +261,8 @@
         <v-card-actions>
           <v-spacer />
           <v-btn variant="text" @click="previewDialog = false">取消</v-btn>
-          <v-btn color="primary" :disabled="!plan || !plan.will_submit || previewLoading"
-            @click="confirmWash">
+          <v-btn color="primary" variant="flat"
+            :disabled="!plan || !plan.will_submit || previewLoading" @click="confirmWash">
             确认洗版（至多 {{ plan ? plan.will_submit : 0 }} 项）
           </v-btn>
         </v-card-actions>
@@ -209,16 +270,24 @@
     </v-dialog>
 
     <v-dialog v-model="candidateDialog" max-width="860">
-      <v-card>
-        <v-card-title>
-          {{ candidateUnit ? candidateUnit.title : '' }}
-          <span v-if="candidateUnit && candidateUnit.season">S{{ String(candidateUnit.season).padStart(2, '0') }}</span>
-          候选资源
-          <span v-if="candidateUnit" class="text-caption text-medium-emphasis">
-            当前 {{ specText(candidateUnit.spec) }}</span>
-        </v-card-title>
+      <v-card class="mwm-dialog-card">
+        <div class="mwm-dialog-head">
+          <span class="mwm-dialog-title mwm-dialog-title-ellipsis"
+            :title="candidateUnit ? candidateUnit.title : ''">
+            {{ candidateUnit ? candidateUnit.title : '' }}
+            <span v-if="candidateUnit && candidateUnit.season">S{{ String(candidateUnit.season).padStart(2, '0') }}</span>
+            候选资源
+            <span v-if="candidateUnit" class="mwm-dim-text">
+              当前 {{ specText(candidateUnit.spec) }}</span>
+          </span>
+          <v-spacer />
+          <v-btn icon variant="text" title="关闭" aria-label="关闭" @click="candidateDialog = false">
+            <v-icon>mdi-close</v-icon>
+          </v-btn>
+        </div>
         <v-card-text>
-          <div v-if="!candidates.length" class="text-medium-emphasis">
+          <div v-if="searchingKey" class="mwm-dim-text">正在搜索候选…</div>
+          <div v-else-if="!candidates.length" class="mwm-dim-text">
             未搜索到候选资源（已按 TMDB/完整标题/季号过滤误配）
           </div>
           <v-list density="compact" class="mwm-scroll">
@@ -240,8 +309,8 @@
                   @click="confirmingId = cand.id">提交下载</v-btn>
                 <span v-else class="d-flex ga-1">
                   <v-btn size="small" variant="text" @click="confirmingId = ''">取消</v-btn>
-                  <v-btn size="small" color="primary" :loading="submittingId === cand.id"
-                    @click="submitCandidate(cand)">确认提交</v-btn>
+                  <v-btn size="small" color="primary" variant="flat"
+                    :loading="submittingId === cand.id" @click="submitCandidate(cand)">确认提交</v-btn>
                 </span>
               </template>
             </v-list-item>
@@ -255,8 +324,14 @@
     </v-dialog>
 
     <v-dialog v-model="receiptDialog" max-width="760">
-      <v-card>
-        <v-card-title>上次批量洗版回执</v-card-title>
+      <v-card class="mwm-dialog-card">
+        <div class="mwm-dialog-head">
+          <span class="mwm-dialog-title">上次批量洗版回执</span>
+          <v-spacer />
+          <v-btn icon variant="text" title="关闭" aria-label="关闭" @click="receiptDialog = false">
+            <v-icon>mdi-close</v-icon>
+          </v-btn>
+        </div>
         <v-card-text v-if="lastAction">
           <div class="text-body-2 mb-2">
             {{ lastAction.at }} · {{ lastAction.action }} · 共 {{ lastAction.total }} 项，
@@ -286,10 +361,16 @@
     </v-dialog>
 
     <v-dialog v-model="historyDialog" max-width="760">
-      <v-card>
-        <v-card-title>洗版历史</v-card-title>
+      <v-card class="mwm-dialog-card">
+        <div class="mwm-dialog-head">
+          <span class="mwm-dialog-title">洗版历史</span>
+          <v-spacer />
+          <v-btn icon variant="text" title="关闭" aria-label="关闭" @click="historyDialog = false">
+            <v-icon>mdi-close</v-icon>
+          </v-btn>
+        </div>
         <v-card-text>
-          <div v-if="!history.length" class="text-medium-emphasis">暂无记录</div>
+          <div v-if="!history.length" class="mwm-dim-text">暂无记录</div>
           <v-list density="compact" class="mwm-scroll">
             <v-list-item v-for="(item, idx) in history" :key="idx">
               <v-list-item-title class="text-body-2">
@@ -321,11 +402,13 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import MwmSelect from './MwmSelect.vue'
 
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
   pluginId: { type: String, default: 'MediaWashManager' },
 })
+const emit = defineEmits(['action', 'switch', 'close'])
 
 const report = ref(null)
 const ignored = ref([])
@@ -363,12 +446,12 @@ function washState(unit) {
   return (unit.wash_state && unit.wash_state.state) || 'none'
 }
 const filterOptions = computed(() => [
-  { title: `全部（${units.value.length}）`, value: 'all' },
-  { title: `电影（${units.value.filter(u => u.kind === 'movie').length}）`, value: 'movie' },
-  { title: `剧集（${units.value.filter(u => u.kind === 'tv').length}）`, value: 'tv' },
-  { title: `冷却中（${units.value.filter(u => washState(u) === 'recent_submitted').length}）`, value: 'cooling' },
-  { title: `上次失败/跳过（${units.value.filter(u => ['failed', 'skipped'].includes(washState(u))).length}）`, value: 'retryable' },
-  { title: `已放弃（${ignored.value.length}）`, value: 'ignored' },
+  { title: `全部 ${units.value.length}`, value: 'all' },
+  { title: `电影 ${units.value.filter(u => u.kind === 'movie').length}`, value: 'movie' },
+  { title: `剧集 ${units.value.filter(u => u.kind === 'tv').length}`, value: 'tv' },
+  { title: `冷却中 ${units.value.filter(u => washState(u) === 'recent_submitted').length}`, value: 'cooling' },
+  { title: `失败/跳过 ${units.value.filter(u => ['failed', 'skipped'].includes(washState(u))).length}`, value: 'retryable' },
+  { title: `已放弃 ${ignored.value.length}`, value: 'ignored' },
 ])
 const sortOptions = [
   { title: '不达标集数多优先', value: 'episodes' },
@@ -376,6 +459,7 @@ const sortOptions = [
   { title: '标题', value: 'title' },
   { title: '年份新优先', value: 'year' },
 ]
+const pageSizeOptions = [12, 24, 48, 96].map(n => ({ title: String(n), value: n }))
 const visibleUnits = computed(() => {
   const list = units.value.filter(unit => {
     if (keyword.value && !unit.title.toLowerCase().includes(keyword.value.toLowerCase())) return false
@@ -396,6 +480,10 @@ const visibleUnits = computed(() => {
 const pageCount = computed(() => Math.max(1, Math.ceil(visibleUnits.value.length / pageSize.value)))
 const pagedUnits = computed(() =>
   visibleUnits.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
+const rangeStart = computed(() =>
+  visibleUnits.value.length ? (page.value - 1) * pageSize.value + 1 : 0)
+const rangeEnd = computed(() =>
+  Math.min(page.value * pageSize.value, visibleUnits.value.length))
 const failedKeys = computed(() => (lastAction.value?.items || [])
   .filter(item => item.status === 'failed').map(item => item.unit_key))
 
@@ -542,14 +630,18 @@ function retryFailed() {
 async function searchCandidates(unit) {
   searchingKey.value = unit.key
   confirmingId.value = ''
+  // 先开弹窗给反馈，搜索结果回来再填（旧版等搜索完才开，页面像卡死）
+  candidateUnit.value = unit
+  candidates.value = []
+  candidateDialog.value = true
   try {
     const data = unwrap(await props.api.post(
       `plugin/${props.pluginId}/candidates`, { unit_key: unit.key })) || {}
     candidateUnit.value = data.unit || unit
     candidates.value = data.candidates || []
-    candidateDialog.value = true
   } catch (err) {
     error.value = err?.message || String(err)
+    candidateDialog.value = false
   } finally {
     searchingKey.value = ''
   }
@@ -609,7 +701,205 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
 </script>
 
 <style scoped>
-.mwm-search { max-width: 220px; min-width: 150px; flex: 1 1 150px; }
-.mwm-scroll { max-height: 55vh; overflow-y: auto; }
-.opacity-60 { opacity: 0.6; }
+/* 数据页：56px 顶栏 + 统计卡 + 分段筛选 + 条目卡网格 + 真居中分页，
+   对齐查漏补缺/元数据翻译规范（圆角12、on-surface 低对比分层、
+   无阴影渐变、主题变量深浅色）。宿主覆盖用 [class~="v-..."] 属性
+   选择器，构建过滤会删含 ".v-" 的规则。 */
+.mwm-page {
+  padding: 16px; text-align: left; box-sizing: border-box;
+  width: 100%; max-width: 100%; min-width: 0; overflow-x: clip;
+  container-type: inline-size; container-name: mwmpage;
+}
+.mwm-page *, .mwm-page *::before, .mwm-page *::after { box-sizing: border-box; }
+.mwm-header {
+  display: flex; justify-content: space-between; align-items: center;
+  flex-wrap: nowrap; gap: 8px; min-height: 56px;
+  padding: 6px 8px 6px 16px; margin: -16px -16px 12px;
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+}
+.mwm-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; flex: none; }
+.mwm-main-title { font-size: 18px; font-weight: 600; line-height: 1.2; white-space: nowrap; }
+.mwm-tools {
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 4px;
+  margin-left: auto; justify-content: flex-end; flex: 1 1 auto; min-width: 0;
+}
+.mwm-tools > button { flex: none; }
+.mwm-statcards {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px; margin-bottom: 10px;
+}
+.mwm-statcard {
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07); border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), 0.02); padding: 11px 14px; min-width: 0;
+}
+.mwm-stat-label { font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.6); }
+.mwm-stat-value {
+  font-size: 25px; font-weight: 650; line-height: 1.2; margin-top: 5px;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.mwm-stat-unit { font-size: 13px; color: rgba(var(--v-theme-on-surface), 0.55); }
+.mwm-stat-time { font-size: 17px; padding-top: 6px; }
+.mwm-stat-foot {
+  font-size: 11px; color: rgba(var(--v-theme-on-surface), 0.5); margin-top: 5px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mwm-filters {
+  display: grid; gap: 8px; margin-bottom: 8px; align-items: end;
+  grid-template-columns: auto minmax(160px, 1fr) minmax(150px, 220px);
+}
+.mwm-kind-toggle {
+  flex: none; justify-self: start; padding: 3px; border-radius: 11px;
+  max-width: 100%; overflow-x: auto; scrollbar-width: none;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+  background: rgba(var(--v-theme-on-surface), 0.02); height: auto;
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.mwm-kind-toggle :deep([class~="v-btn"]) {
+  border: 0 !important; border-radius: 8px !important; height: 32px;
+  font-size: 13px; letter-spacing: 0; text-transform: none; white-space: nowrap;
+}
+.mwm-kind-toggle :deep([class~="v-btn--active"]) {
+  background: rgba(var(--v-theme-on-surface), 0.06); font-weight: 600;
+}
+.mwm-filter-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.mwm-filter-label {
+  font-size: 12px; line-height: 1.2; white-space: nowrap;
+  color: rgba(var(--v-theme-on-surface), 0.6); text-align: left;
+}
+.mwm-search { width: 100%; min-width: 0; }
+.mwm-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 10px;
+}
+.mwm-toolbar-select { display: flex; align-items: center; gap: 2px; min-width: 0; flex-wrap: wrap; }
+.mwm-count-text { font-size: 12px; color: rgba(var(--v-theme-on-surface), 0.6); white-space: nowrap; }
+.mwm-toolbar-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  margin-left: auto; justify-content: flex-end;
+  flex: 1 1 auto; min-width: 0; max-width: 100%;
+}
+.mwm-grid { display: grid; grid-template-columns: 1fr; gap: 12px; align-items: stretch; }
+.mwm-card {
+  display: flex; flex-direction: column; gap: 4px; padding: 12px 14px;
+  border-radius: 12px; min-width: 0; height: 100%;
+  background: rgba(var(--v-theme-on-surface), 0.02);
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+}
+.mwm-card-ignored { opacity: 0.6; }
+.mwm-selected { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
+.mwm-card-head {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.mwm-card-check { flex: 0 0 auto; margin: 0; }
+.mwm-title {
+  flex: 1; min-width: 0; font-size: 15px; font-weight: 650; line-height: 1.3;
+  text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mwm-season { color: rgba(var(--v-theme-on-surface), 0.65); font-weight: 600; }
+.mwm-year { font-size: 12px; color: rgba(var(--v-theme-on-surface), 0.55); font-weight: 400; }
+.mwm-head-chip { flex: none; }
+.mwm-meta {
+  font-size: 12px; line-height: 1.5; text-align: left;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mwm-episodes {
+  font-size: 12px; line-height: 1.5; text-align: left;
+  color: rgba(var(--v-theme-on-surface), 0.75);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.mwm-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
+.mwm-card-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px;
+  margin-top: auto; padding-top: 8px;
+  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+}
+.mwm-empty {
+  padding: 28px 10px; text-align: center; font-size: 13px;
+  color: rgba(var(--v-theme-on-surface), 0.65);
+}
+.mwm-dim-text { font-size: 12.5px; color: rgba(var(--v-theme-on-surface), 0.65); }
+.mwm-pager {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 8px;
+  min-height: 48px; padding-top: 12px; margin-top: 12px;
+  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.09);
+  font-size: 12px; color: rgba(var(--v-theme-on-surface), 0.55);
+}
+.mwm-pager-pages {
+  flex: none; justify-self: center; max-width: 100%; overflow-x: auto; scrollbar-width: none;
+}
+.mwm-pager-range { justify-self: start; min-width: 0; white-space: nowrap; }
+.mwm-page-size-wrap {
+  display: flex; align-items: center; gap: 6px; flex: none;
+  margin-left: auto; white-space: nowrap; justify-self: end;
+}
+.mwm-page-size-label { font-size: 12px; white-space: nowrap;
+  color: rgba(var(--v-theme-on-surface), 0.6); }
+.mwm-page-size-wrap .mwm-page-size { width: 78px; flex: none; --mwm-dd-height: 36px; }
+.mwm-dialog-card { border-radius: 12px; }
+.mwm-dialog-head {
+  display: flex; align-items: center; gap: 8px; min-height: 52px;
+  padding: 6px 8px 6px 16px;
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.07);
+}
+.mwm-dialog-title { font-size: 16px; font-weight: 600; min-width: 0; }
+.mwm-dialog-title-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mwm-scroll {
+  max-height: 55vh; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+@media (min-width: 1024px) {
+  .mwm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container mwmpage (min-width: 1024px) {
+  .mwm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container mwmpage (max-width: 1023px) {
+  .mwm-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 960px) {
+  .mwm-header { flex-wrap: wrap; }
+  .mwm-tools { flex: 1 1 auto; }
+}
+@container mwmpage (max-width: 960px) {
+  .mwm-header { flex-wrap: wrap; }
+  .mwm-tools { flex: 1 1 auto; }
+}
+@media (max-width: 860px) {
+  .mwm-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mwm-filter-kind, .mwm-filter-search { grid-column: 1 / -1; }
+  .mwm-statcards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container mwmpage (max-width: 860px) {
+  .mwm-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mwm-filter-kind, .mwm-filter-search { grid-column: 1 / -1; }
+  .mwm-statcards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .mwm-pager-range { display: none; }
+  .mwm-pager { grid-template-columns: minmax(0, 1fr) auto; }
+  .mwm-toolbar-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+}
+@container mwmpage (max-width: 640px) {
+  .mwm-pager-range { display: none; }
+  .mwm-pager { grid-template-columns: minmax(0, 1fr) auto; }
+  .mwm-toolbar-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+}
+@media (max-width: 600px) {
+  .mwm-page { padding: 10px; }
+  .mwm-header { padding: 6px 4px 6px 12px; gap: 6px; margin: -10px -10px 12px; }
+  .mwm-main-title { font-size: 16px; }
+  .mwm-title { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; }
+  .mwm-meta { white-space: normal; }
+}
+@container mwmpage (max-width: 600px) {
+  .mwm-main-title { font-size: 16px; }
+  .mwm-title { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; }
+  .mwm-meta { white-space: normal; }
+}
+
 </style>

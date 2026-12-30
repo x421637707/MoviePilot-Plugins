@@ -115,7 +115,7 @@ class MediaWashManager(_PluginBase):
     plugin_name = "洗版管理"
     plugin_desc = "按全局或二级分类画质规则扫描媒体库不达标条目，勾选/一键/定时搜索更优版本并提交 MoviePilot 下载整理（单次总量上限与预览回执护栏）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_label = "媒体库,洗版,Emby"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
