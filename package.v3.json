@@ -93,7 +93,7 @@
     "name": "115网盘STRM助手（X魔改版）",
     "description": "115网盘STRM生成一条龙服务",
     "labels": "云盘",
-    "version": "3.1.19",
+    "version": "3.1.20",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "x421637707",
     "release": true,
@@ -101,6 +101,7 @@
     "v3t": false,
     "level": 1,
     "history": {
+      "v3.1.20": "修复生活事件「请求错误：<文件夹ID>」杀线程：整理接管清空源 Season 目录后，生活事件再处理该目录下的移动/新增/新建目录事件时，p115client.get_path 查已删除目录抛 ENOENT/ENOTDIR（如 [Errno 2] <folder_id>），异常冒泡杀生活事件监控并触发「30 秒后自动重启」通知。现 _get_path_by_cid 对这类失效目录只记警告并返回 None，由调用方按原逻辑跳过该事件；鉴权、限流等其余错误照常抛出。配置与调度不变。",
       "v3.1.19": "修复生活事件文件夹遍历失效杀线程：type17 new_folder 等事件触发网盘整理/生成 STRM 时，文件夹在事件发出到遍历之间被移动或删除，iter_files 抛 ENOENT/ENOTDIR（如 [Errno 20] <file_id>）会冒泡杀生活事件线程并发「30 秒后自动重启」通知，且 0 投递批次被防重复标记永久挡住。现两处文件夹遍历统一走安全遍历，失效只记警告跳过、不杀线程不发通知；网盘整理失效且 0 投递时撤销防重复标记，后续同文件夹事件可重试；鉴权、限流等其余错误照常抛出。配置与调度不变。",
       "v3.1.18": "修复网盘整理后源目录残留空目录：V3 宿主已把 FileItem/任务/计划里的存储引用换成存储实例 ID（storage-xxx），插件配置 storage_module 仍是提供方类型（115网盘Plus），原字符串比较使整理接管整条链路（整理接管/批量 worker/批量恢复/清理器收尾）永远不命中，现已改为按宿主 StorageHelper 身份语义比对（实例 ID 与类型别名等价于该类型首实例，不同实例严格区分）；同时整交流程取父目录/目标目录时显式声明 ensure_file=False，避免不带尾斜杠的目录路径被 p115client.get_id_to_path 当文件解析而误判不存在。配置与调度不变。",
       "v3.1.17": "修复 p115client 0.0.9.8.7.1 的 patht bug 影响：该版 get_id_to_path 对绝对路径漏赋 patht 抛 UnboundLocalError，目录上传回退查询与 WebDAV 属性查询改传相对路径（cid 默认 0，语义不变）绕开；上游修复后可还原。配置与调度不变。",

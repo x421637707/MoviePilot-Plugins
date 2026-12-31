@@ -215,15 +215,28 @@ class MonitorLife:
                     logger.debug(f"获取 {cid} 路径（数据库）: {dir_path}")
                     idpathcacher.add_cache(id=cid, directory=str(dir_path))
                     return Path(dir_path)
-            dir_path = get_path(
-                client=self._client,
-                id=cid,
-                root_id=None,
-                ensure_file=False,
-                refresh=True,
-                app="android",
-                **configer.get_ios_ua_app(app=False),
-            )
+            try:
+                dir_path = get_path(
+                    client=self._client,
+                    id=cid,
+                    root_id=None,
+                    ensure_file=False,
+                    refresh=True,
+                    app="android",
+                    **configer.get_ios_ua_app(app=False),
+                )
+            except OSError as e:
+                # 目录可能在事件入队后被整理清理删除，此时 get_path 抛
+                # ENOENT/ENOTDIR（2026-12-31 实测 [Errno 2] <folder_id>）；
+                # 只降级跳过失效目录，鉴权/限流等错误照常抛出
+                if e.errno not in (ENOENT, ENOTDIR):
+                    raise
+                logger.warning(
+                    "【监控生活事件】无法获取 %s 路径（目录已不存在: errno=%s），跳过",
+                    cid,
+                    e.errno,
+                )
+                return None
             if not dir_path:
                 logger.error(f"获取 {cid} 路径失败")
                 return None
