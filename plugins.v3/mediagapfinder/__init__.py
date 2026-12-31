@@ -176,7 +176,7 @@ class MediaGapFinder(_PluginBase):
     plugin_name = "Emby查漏补缺"
     plugin_desc = "对比媒体库与 TMDB 资料找剧集缺季缺集、电影合集缺片，融合媒体库缺集扫描的断层口径与卡片 UI：检查范围三选一（全部/仅库中已有季/仅订阅中的季）、一剧一卡、永久忽略（含合集/屏蔽全剧/完结免检）、批量订阅上限护栏与订阅记录撤销，联动 MoviePilot 搜索下载与订阅补齐。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.2.15"
+    plugin_version = "1.2.16"
     plugin_label = "媒体库,Emby,检查,订阅"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -797,6 +797,21 @@ class MediaGapFinder(_PluginBase):
                         season, set())
                     # 多集文件（E1-E2 合并）展开覆盖集号，防误报缺集
                     have.update(range(number, max(number, end) + 1))
+            # Emby 可能只返回剧集列表中的主条目，而改名残留的重复剧集
+            # （如心诉/极限刑诉）分集仍挂在孤立 SeriesId 下。只要该孤立
+            # 剧集条目带有 TMDB 身份，就回查并并入列表，避免其分集被漏计。
+            series_ids = {str(item.get("Id")) for item in series_items
+                          if item.get("Id")}
+            for orphan_id in list(episodes_by_series):
+                if not orphan_id or orphan_id in series_ids:
+                    continue
+                meta = reader.item(orphan_id)
+                if not meta or not tmdb_id_of(meta):
+                    continue
+                meta = dict(meta)
+                meta["Id"] = str(meta.get("Id") or orphan_id)
+                series_items.append(meta)
+                series_ids.add(orphan_id)
             for item in series_items:
                 tmdb_id = tmdb_id_of(item)
                 if not tmdb_id:

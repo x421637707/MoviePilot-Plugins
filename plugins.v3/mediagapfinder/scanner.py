@@ -497,6 +497,7 @@ class EmbyReader:
         self.apikey = apikey
         self._session = requests.Session()
         self._user_id = ""
+        self._item_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None,
              timeout: int = 120) -> Any:
@@ -528,6 +529,20 @@ class EmbyReader:
                 "collection_type": ctype,
             })
         return [lib for lib in result if lib["id"] and lib["name"]]
+
+    def item(self, item_id: str) -> Optional[Dict[str, Any]]:
+        """按条目 ID 读取 Emby 条目信息（含 ProviderIds），带会话内缓存。"""
+        key = str(item_id or "").strip()
+        if not key:
+            return None
+        if key in self._item_cache:
+            return self._item_cache[key]
+        try:
+            data = self._get(f"/Users/{self.user_id()}/Items/{key}")
+        except Exception:
+            data = None
+        self._item_cache[key] = data if isinstance(data, dict) else None
+        return self._item_cache[key]
 
     def items(self, library: Dict[str, Any], item_types: str) -> List[Dict[str, Any]]:
         result: List[Dict[str, Any]] = []
