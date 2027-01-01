@@ -310,13 +310,15 @@ class TemplateError(ValueError):
     """通知字段配置不合法。"""
 
 
-# 洗版只读对账（dry-run）：Emby library.new 只报真新增，洗版替换已有
-# 条目文件不发事件。对账主动拉 Emby Items 与本地快照比对，只记日志
-# 不发通知，先积累候选/噪音比例再决定是否做洗版汇总通知。
+# 洗版对账：Emby library.new 只报真新增，洗版替换已有条目文件不发
+# 事件。对账主动拉 Emby Items 与本地快照比对；3.1.14-3.1.18 只记日志
+# 观察误报率，3.1.19 起 wash_notify_enabled 开启后每轮一条汇总通知
+# （默认关，场景沿用 library_added 的 route_types 分流）。
 WASH_LOG_PREFIX = "[wash-reconcile]"
 WASH_PAGE_SIZE = 1000
 WASH_OVERLAP_SECONDS = 300
 WASH_CANDIDATE_LOG_LIMIT = 200
+WASH_NOTIFY_DETAIL_LIMIT = 20
 WASH_FIRST_DELAY_SECONDS = 60
 # 3.1.18：strm 洗版是删旧 strm+建新文件名 strm，Emby 生成新条目 Id，
 # 只按 Id 对账时洗版全计 new、candidate 天然为 0（2026-12-28 实锤：
@@ -516,6 +518,7 @@ class MediaServerNotifyCore:
         self._renderer = FieldTemplateRenderer(self._field_configs)
         self._route_types: Dict[str, str] = {}
         self._wash_enabled = True
+        self._wash_notify_enabled = False
         self._wash_interval_minutes = 30
         self._wash_timer: Optional[threading.Timer] = None
         self._wash_running = False
@@ -550,6 +553,7 @@ class MediaServerNotifyCore:
             self._renderer = FieldTemplateRenderer(field_configs)
             self._route_types = route_types
             self._wash_enabled = bool(config.get("wash_reconcile_enabled", True))
+            self._wash_notify_enabled = bool(config.get("wash_notify_enabled", False))
             try:
                 wash_interval = int(config.get("wash_reconcile_interval_minutes") or 30)
             except (TypeError, ValueError):
@@ -600,6 +604,7 @@ class MediaServerNotifyCore:
             "send_test": False,
             "route_types": {},
             "wash_reconcile_enabled": True,
+            "wash_notify_enabled": False,
             "wash_reconcile_interval_minutes": 30,
             "_mtype_options": self._mtype_options(),
             "_server_options": self._server_options(),
@@ -1734,7 +1739,7 @@ class MediaServerNotifyCore:
                 return resolved
         return getattr(self, "_notification_type", None)
 
-    # 洗版只读对账（dry-run）：只记日志，绝不调用 post_message。
+    # 洗版对账：默认只记日志；wash_notify_enabled 开启后 candidate 汇总发一条。
     def _schedule_wash_reconcile(self, delay_seconds: float) -> None:
         with self._condition:
             if not (self._enabled and self._wash_enabled and self._accepting_events):
@@ -1889,6 +1894,7 @@ class MediaServerNotifyCore:
             return None
         counts = {"candidate": 0, "noise": 0, "new": 0, "unchanged": 0}
         candidate_lines: List[str] = []
+        candidate_details: List[Dict[str, Any]] = []
         noise_lines: List[str] = []
         max_modified = watermark
         # superseded 宽限期满剪除，防快照无限增长与远期重加误判。
@@ -1925,6 +1931,14 @@ class MediaServerNotifyCore:
                     entry["s"] = int(old["s"])
                     entry["pz"] = 1
             counts[kind] += 1
+            if kind == "candidate":
+                candidate_details.append({
+                    "label": entry['label'],
+                    "old_file": (old or {}).get('f') or '',
+                    "new_file": entry['f'],
+                    "old_size": int((old or {}).get('s') or 0),
+                    "new_size": entry['s'],
+                })
             if kind == "candidate" and len(candidate_lines) < WASH_CANDIDATE_LOG_LIMIT:
                 candidate_lines.append(
                     f"{WASH_LOG_PREFIX} candidate server={server_name} "
@@ -1971,9 +1985,60 @@ class MediaServerNotifyCore:
             f"new={counts['new']} unchanged={counts['unchanged']} "
             f"fetched={len(items)} snapshot={len(snapshot)} "
             f"elapsed={time.monotonic() - started:.1f}s watermark={new_watermark}")
+        if candidate_details:
+            self._send_wash_summary(server_name, candidate_details, generation)
         server_state["watermark"] = new_watermark
         server_state["updated_at"] = run_start.isoformat()
         return server_state
+
+    @staticmethod
+    def _wash_human_size(size: int) -> str:
+        value = float(size or 0)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if value < 1024 or unit == "TB":
+                return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
+            value /= 1024
+        return f"{value:.2f} TB"
+
+    def _send_wash_summary(self, server_name: str,
+                           details: List[Dict[str, Any]],
+                           generation: int) -> None:
+        """洗版汇总通知：每服务器每轮一条，场景沿用入库分流。
+
+        开关默认关；发送失败只记日志不崩对账、不重试（快照已更新，
+        同一 candidate 下一轮 overlap 重抓判 unchanged/noise 不重发）。
+        """
+        if not (getattr(self, "_enabled", False)
+                and getattr(self, "_wash_notify_enabled", False)
+                and self._wash_alive(generation)):
+            return
+        lines = []
+        for detail in details[:WASH_NOTIFY_DETAIL_LIMIT]:
+            old_file, new_file = detail["old_file"], detail["new_file"]
+            file_part = (f"{old_file} → {new_file}" if old_file and old_file != new_file
+                         else new_file)
+            lines.append(
+                f"• {detail['label']}\n  {file_part}\n"
+                f"  {self._wash_human_size(detail['old_size'])} → "
+                f"{self._wash_human_size(detail['new_size'])}")
+        if len(details) > WASH_NOTIFY_DETAIL_LIMIT:
+            lines.append(
+                f"…另有 {len(details) - WASH_NOTIFY_DETAIL_LIMIT} 项未列出"
+                f"（共 {len(details)} 项）")
+        try:
+            self.post_message(
+                mtype=self._route_type_for("library_added"),
+                title=f"🔄 洗版汇总（{len(details)} 项）",
+                text="\n".join(lines),
+                image=DEFAULT_NOTIFICATION_IMAGE,
+            )
+            self._log_info(
+                f"{WASH_LOG_PREFIX} 洗版汇总通知已发送 server={server_name} "
+                f"items={len(details)}")
+        except Exception as error:
+            self._log_info(
+                f"{WASH_LOG_PREFIX} 洗版汇总通知发送失败 server={server_name} "
+                f"items={len(details)}：{type(error).__name__}: {error}")
 
     # 以下方法由 V2/V3 适配入口实现。
     def _wash_servers(self) -> List[str]:

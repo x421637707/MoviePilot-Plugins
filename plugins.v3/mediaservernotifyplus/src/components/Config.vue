@@ -313,10 +313,14 @@ function applyGroupRoute(group) {
           <div class="setting-row"><div><strong>停止时发送待聚合消息</strong><span>插件重载或停止时不丢弃队列</span></div><VSwitch v-model="draft.flush_on_stop" color="primary" hide-details /></div>
 
           <div class="setting-row">
-            <div><strong>洗版只读对账（验证中）</strong><span>定时对比 Emby 条目文件变化，只记日志不发通知，用于评估洗版汇总的误报率</span></div>
+            <div><strong>洗版对账</strong><span>定时对比 Emby 条目文件变化识别洗版替换，默认只记日志</span></div>
             <VSwitch v-model="draft.wash_reconcile_enabled" color="primary" hide-details />
           </div>
           <VTextField v-if="draft.wash_reconcile_enabled" v-model.number="draft.wash_reconcile_interval_minutes" label="对账间隔（分钟，最小 5）" type="number" min="5" variant="outlined" hide-details />
+          <div v-if="draft.wash_reconcile_enabled" class="setting-row">
+            <div><strong>洗版汇总通知</strong><span>开启后每轮对账把洗版候选汇总成一条通知，场景沿用「已入库」的通知场景分流</span></div>
+            <VSwitch v-model="draft.wash_notify_enabled" color="primary" hide-details />
+          </div>
 
           <div class="setting-block test-block">
             <label>测试通知</label>

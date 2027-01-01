@@ -1087,6 +1087,72 @@ class WashReconcileTest(unittest.TestCase):
         entry = plugin.saved_state["servers"]["家庭媒体库"]["items"]["ep-1"]
         self.assertTrue(entry["k"].startswith("ep:series-1:"))
 
+    # ---- 3.1.19 洗版汇总通知 ----
+    def _wash_notify_plugin(self, pages, notify=True):
+        return self.make_plugin(pages, {
+            "enabled": True, "wash_reconcile_enabled": False,
+            "wash_notify_enabled": notify,
+            "route_types": {"library_added": "整理入库"}})
+
+    def _baseline_and_wash(self):
+        baseline = [wash_item("old-1", episode=1),
+                    wash_item("old-2", episode=2, path="/media/剧/S01E02.mkv")]
+        washed = [wash_item("new-1", episode=1, size=2000,
+                            path="/media/剧/S01E01.2160p.mkv",
+                            modified="2026-12-28T06:00:00.000Z"),
+                  wash_item("new-2", episode=2, size=3000,
+                            path="/media/剧/S01E02.2160p.mkv",
+                            modified="2026-12-28T06:01:00.000Z")]
+        return baseline, washed
+
+    def test_wash_notify_off_by_default_no_send(self):
+        baseline, washed = self._baseline_and_wash()
+        plugin = self._wash_notify_plugin([baseline, washed], notify=False)
+        plugin.run_round(); plugin.run_round()
+        self.assertEqual(plugin.sent, [])
+        self.assertTrue(any("candidate=2" in line for line in plugin.infos))
+
+    def test_wash_notify_on_sends_one_summary_via_library_added_route(self):
+        baseline, washed = self._baseline_and_wash()
+        # 第三轮 overlap 重抓同一批 washed：不应重发。
+        plugin = self._wash_notify_plugin([baseline, washed, list(washed)])
+        plugin.run_round(); plugin.run_round(); plugin.run_round()
+        self.assertEqual(len(plugin.sent), 1)
+        msg = plugin.sent[0]
+        self.assertEqual(msg["mtype"], "整理入库")
+        self.assertIn("洗版汇总（2 项）", msg["title"])
+        self.assertIn("S01E01.mkv → S01E01.2160p.mkv", msg["text"])
+        self.assertIn("1000 B → 1.95 KB", msg["text"])
+
+    def test_wash_notify_no_candidate_no_send(self):
+        plugin = self._wash_notify_plugin(
+            [[wash_item()], [wash_item("ep-9", episode=9,
+                                       path="/media/剧/S01E09.mkv")]])
+        plugin.run_round(); plugin.run_round()
+        self.assertEqual(plugin.sent, [])
+
+    def test_wash_notify_send_failure_does_not_crash(self):
+        baseline, washed = self._baseline_and_wash()
+        plugin = self._wash_notify_plugin([baseline, washed])
+        def boom(**kwargs):
+            raise RuntimeError("channel down")
+        plugin.post_message = boom
+        plugin.run_round(); plugin.run_round()  # 不抛
+        self.assertTrue(any("洗版汇总通知发送失败" in line
+                            for line in plugin.infos))
+        self.assertIsNotNone(plugin.saved_state)
+
+    def test_wash_notify_config_roundtrip(self):
+        plugin = WashStubPlugin([])
+        plugin.init_plugin({"enabled": True, "wash_reconcile_enabled": False,
+                            "wash_notify_enabled": True})
+        self.assertTrue(plugin._wash_notify_enabled)
+        payload = {"enabled": True, "wash_notify_enabled": True,
+                   "_mtype_options": []}
+        clean = {k: v for k, v in payload.items() if not k.startswith("_")}
+        self.assertEqual(clean["wash_notify_enabled"], True)
+
+
     def test_config_defaults_floor_and_roundtrip(self):
         plugin = WashStubPlugin([])
         plugin.init_plugin({"enabled": True, "wash_reconcile_enabled": False,
@@ -1097,6 +1163,7 @@ class WashReconcileTest(unittest.TestCase):
         self.assertEqual(plugin._route_types, {"library_added": "整理入库"})
         _, defaults = plugin.get_form()
         self.assertTrue(defaults["wash_reconcile_enabled"])
+        self.assertFalse(defaults["wash_notify_enabled"])
         self.assertEqual(defaults["wash_reconcile_interval_minutes"], 30)
         # src 与 dist 都带洗版对账开关，防止只改一处。
         plugin_dir = pathlib.Path(__file__).resolve().parent.parent
@@ -1105,7 +1172,8 @@ class WashReconcileTest(unittest.TestCase):
                          "dist/assets/__federation_expose_Config-BBQeJgXs.js"):
             text = (plugin_dir / relative).read_text(encoding="utf-8")
             self.assertIn("wash_reconcile_enabled", text, relative)
-            self.assertIn("洗版只读对账", text, relative)
+            self.assertIn("洗版", text, relative)
+            self.assertIn("wash_notify_enabled", text, relative)
 
 
 if __name__ == "__main__":
