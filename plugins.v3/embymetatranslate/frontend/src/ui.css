@@ -72,9 +72,11 @@ margin:14px 0 4px;padding-top:12px;border-top:1px solid rgba(var(--emt-on),.07)}
 .emt-subtabs{display:flex;gap:4px;margin:8px 12px;padding:3px;border-radius:11px;
 border:1px solid rgba(var(--emt-on),.07);background:rgba(var(--emt-on),.02);overflow-x:auto;scrollbar-width:none}
 .emt-subtabs.inline{margin:0}
-.emt-subtab{padding:6px 14px;border-radius:8px;font-size:13px;color:rgba(var(--emt-on),.78);
+.emt-subtab{flex:none;padding:6px 14px;border-radius:8px;font-size:13px;color:rgba(var(--emt-on),.78);
 cursor:pointer;white-space:nowrap;border:0;background:transparent;display:inline-flex;align-items:center;gap:5px}
 .emt-subtab.on{background:rgba(var(--emt-on),.07);color:rgba(var(--emt-on),.95);font-weight:600}
+.emt-tabcount{font-size:11px;line-height:1;padding:2px 7px;border-radius:999px;background:rgba(var(--emt-on),.08);color:rgba(var(--emt-on),.75);font-variant-numeric:tabular-nums}
+.emt-tabcount.err{background:rgba(var(--emt-err),.15);color:color-mix(in srgb,rgb(var(--emt-err)) 62%,rgb(var(--emt-on)))}
 .emt-tabdot{width:6px;height:6px;border-radius:50%;background:rgb(var(--emt-pri));flex:none}
 .emt-row{display:grid;grid-template-columns:118px minmax(0,1fr) auto auto;gap:12px;align-items:center;
 min-height:58px;padding:8px 10px;border-bottom:1px solid rgba(var(--emt-on),.07);font-size:13px}
@@ -224,4 +226,5 @@ gap:2px 8px;min-height:0;padding:8px 6px}
 .emt-swrow{padding:8px 6px}
 .emt-indent{margin-left:6px}
 .emt-subtabs{margin:8px}
+.emt-subtab{padding:6px 7px;font-size:12px}
 }

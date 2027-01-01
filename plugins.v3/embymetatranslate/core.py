@@ -592,7 +592,13 @@ def run_capped_scan(candidates: List[Tuple[str, Any, str]], cap: int,
 
 
 class RetryState:
-    """有界重试：失败不永久跳过，超过上限进冷却，状态可持久化。"""
+    """有界重试：失败不永久跳过，超过上限进冷却，状态可持久化。
+
+    1.0.16 起冷却指数退避：达上限后依次冷却 1/2/4/7 天（以
+    cooldown_seconds 为基数封顶 7 倍），源头长期缺失（如 TMDB
+    缺 credits）不再每天真失败刷日志，源头补齐后最迟 7 天内
+    自动重试恢复；手动 /process force 仍受冷却门控，避免误刷。
+    """
 
     def __init__(self, data: Optional[dict] = None, max_attempts: int = 3,
                  cooldown_seconds: int = 86400):
@@ -600,31 +606,45 @@ class RetryState:
         self.max_attempts = max_attempts
         self.cooldown = cooldown_seconds
 
+    def _next_try_at(self, row: dict) -> float:
+        if row.get("next_try_at"):
+            return float(row["next_try_at"])
+        # 旧版记录无 next_try_at：按旧口径 last_at+冷却 推导
+        if int(row.get("attempts") or 0) < self.max_attempts:
+            return 0.0
+        return float(row.get("last_at") or 0) + self.cooldown
+
     def should_try(self, key: str, now: Optional[float] = None) -> bool:
         row = self.data.get(key)
         if not row:
             return True
         if int(row.get("attempts") or 0) < self.max_attempts:
             return True
-        return (now or time.time()) - float(row.get("last_at") or 0) >= self.cooldown
+        return (now or time.time()) >= self._next_try_at(row)
 
-    def record_failure(self, key: str, error: str = ""):
+    def record_failure(self, key: str, error: str = "",
+                       now: Optional[float] = None):
         row = self.data.get(key) or {"attempts": 0}
         row["attempts"] = int(row.get("attempts") or 0) + 1
-        row["last_at"] = time.time()
+        row["last_at"] = int(now or time.time())
         row["error"] = str(error)[:200]
+        if row["attempts"] >= self.max_attempts:
+            factor = min(7, 2 ** min(row["attempts"] - self.max_attempts, 3))
+            row["next_try_at"] = int(row["last_at"] + self.cooldown * factor)
+        else:
+            row.pop("next_try_at", None)
         self.data[key] = row
 
     def record_success(self, key: str):
         self.data.pop(key, None)
 
     def cooling_count(self, now: Optional[float] = None) -> int:
-        """当前处于重试冷却（尝试达上限且未过冷却期）的条目数。"""
+        """当前处于重试冷却（尝试达上限且未到下次重试时间）的条目数。"""
         now = time.time() if now is None else now
         return sum(
             1 for row in self.data.values()
             if int(row.get("attempts") or 0) >= self.max_attempts
-            and now - float(row.get("last_at") or 0) < self.cooldown)
+            and now < self._next_try_at(row))
 
     def dump(self) -> dict:
         return self.data
@@ -899,8 +919,11 @@ def config_signature(cfg: dict) -> str:
 class ProcessedStore:
     """已成功处理条目指纹，存插件数据，有界（超上限删最旧）。
 
-    记录 {fp, cfg, people_residual, at, v}：
-    - fp/cfg/v 全匹配且 people_residual==0 才可整条跳过；
+    记录 {fp, cfg, people_residual, translation_residual, title, at, v}：
+    - fp/cfg/v 全匹配且两类残留都为 0 才可整条跳过；
+    - translation_residual>0（AI 503 等导致部分文本未译、已落盘
+      部分译文）必须全流程重跑补译，绝不被指纹冻结（1.0.16；
+      此前部分译文落盘后指纹照常落账，英文 character 被冻结）；
     - people_residual>0（Emby Person 英文名未清零）不得跳过 People，
       只走 People 回写、不刷新、不重翻；
     - 手动 /process 显式强制时调用方不查本表。
@@ -918,8 +941,9 @@ class ProcessedStore:
         （只覆盖本次目标文件）。dict 形态要求目标文件全部在记录中
         且哈希一致才可跳过：新集事件只处理新集时，旧集被外部改动
         不会被误记已处理，下次目标包含旧集时哈希对不上即重跑。
-        people_residual>0 只补 People（不重翻）；上次刷新失败
-        （refreshed=False）只补刷新；两者皆清才整条跳过。
+        translation_residual>0 全流程重跑补译；people_residual>0
+        只补 People（不重翻）；上次刷新失败（refreshed=False）
+        只补刷新；全部清零才整条跳过。
         """
         row = self.data.get(key)
         if not row or not fp:
@@ -934,6 +958,8 @@ class ProcessedStore:
                 return "run"
         elif row.get("fp") != fp:
             return "run"
+        if int(row.get("translation_residual") or 0) > 0:
+            return "run"
         if int(row.get("people_residual") or 0) > 0:
             return "people_only"
         if refresh_enabled and row.get("refreshed") is False:
@@ -941,7 +967,8 @@ class ProcessedStore:
         return "skip"
 
     def record(self, key: str, fp: Any, cfg_sig: str,
-               people_residual: int, refreshed: bool = True):
+               people_residual: int, refreshed: bool = True,
+               translation_residual: int = 0, title: str = ""):
         if not fp:
             return
         row = dict(self.data.get(key) or {})
@@ -955,14 +982,43 @@ class ProcessedStore:
             row["fp"] = fp
         row.update({"cfg": cfg_sig, "v": FINGERPRINT_VERSION,
                     "people_residual": max(0, int(people_residual or 0)),
+                    "translation_residual": max(
+                        0, int(translation_residual or 0)),
                     "refreshed": bool(refreshed),
                     "at": int(time.time())})
+        if title:
+            row["title"] = str(title)[:120]
         self.data[key] = row
         if len(self.data) > self.max_entries:
             oldest = sorted(self.data.items(),
                             key=lambda kv: int(kv[1].get("at") or 0))
             for k, _ in oldest[:len(self.data) - self.max_entries]:
                 self.data.pop(k, None)
+
+    def translation_residual_items(self, limit: int = 20,
+                                   before_ts: Optional[float] = None
+                                   ) -> List[dict]:
+        """待补译条目（最旧优先），供每日任务在回溯窗口外也能重试。
+
+        before_ts 过滤刚处理过的条目，避免同一轮每日任务里扫描
+        刚失败又立刻重跑一遍白耗 AI 调用。
+        """
+        rows = []
+        for key, row in self.data.items():
+            residual = int(row.get("translation_residual") or 0)
+            if residual <= 0 or ":" not in key:
+                continue
+            if before_ts is not None and \
+                    int(row.get("at") or 0) >= before_ts:
+                continue
+            media_type, tmdb_id = key.split(":", 1)
+            rows.append({"key": key, "media_type": media_type,
+                         "tmdb_id": tmdb_id,
+                         "title": row.get("title") or "",
+                         "translation_residual": residual,
+                         "at": int(row.get("at") or 0)})
+        rows.sort(key=lambda r: (r["at"], r["key"]))
+        return rows[:max(0, int(limit or 0))]
 
     def dump(self) -> dict:
         return self.data
@@ -1491,8 +1547,55 @@ class StatsStore:
         return dict(self.data)
 
 
+def failure_rows(history: Optional[list], limit: int = 50) -> List[dict]:
+    """从处理记录中取失败行（ok=false，新在前），供数据页失败页签。
+
+    调用方应传单独保留的失败记录（上限 100），而不是最近 50 条
+    混合记录的前端过滤——老失败会被正常记录挤出 50 条窗口埋掉。
+    """
+    rows = [r for r in (history or [])
+            if isinstance(r, dict) and r.get("ok") is False]
+    return rows[:max(0, int(limit or 0))]
+
+
+def classify_person_lookup(status: Any, person: Optional[dict],
+                           old_name: str) -> str:
+    """Emby Persons/{name} 查询结果分类：found / not_found / error。
+
+    实测 Emby 对不存在的 Person 名返回 500（非 404）：一周日志里
+    候选多、查到 0 时末次状态恒为 500，改名成功例的末次状态也
+    常为 500（后续候选查不到）。故 404/500 且无实体判 not_found
+    （已改中文名或实体不存在，不算残留）；其余状态判 error。
+    """
+    if person and person.get("Id") and person.get("Name") == old_name:
+        return "found"
+    if status in (404, 500):
+        return "not_found"
+    if status == 200:
+        # 查到了但名称不一致（已被改名/同名异实体），无事可做
+        return "not_found"
+    return "error"
+
+
+def ai_breaker_until(last_failure_at: float, cooldown_seconds: float = 120
+                     ) -> float:
+    """AI 调用失败后的熔断截止时间：短窗口内不再逐批重试。
+
+    AI 503 期间每个分集/批次都重试会一分钟内刷出几十次失败
+    调用（2026-12-31 实测 26 次）；熔断 120 秒让本轮剩余批次
+    直接留残留待重试，AI 恢复后下一轮处理自动补译。
+    """
+    if not last_failure_at:
+        return 0.0
+    return float(last_failure_at) + max(0.0, float(cooldown_seconds or 0))
+
+
 class HistoryStore:
-    """最近处理记录，存插件数据，上限 50 条滚动（新在前）。"""
+    """最近处理记录，存插件数据，上限 50 条滚动（新在前）。
+
+    失败记录单独存一份同构 HistoryStore（上限 100，插件数据键
+    failure_history），不被正常记录挤出保留窗口。
+    """
 
     def __init__(self, data: Optional[list] = None, max_entries: int = 50):
         self.max_entries = max(1, int(max_entries or 50))
@@ -1510,6 +1613,8 @@ class HistoryStore:
             "skipped": entry.get("skipped") or False,
             "people_updated": max(0, int(entry.get("people_updated") or 0)),
             "people_residual": max(0, int(entry.get("people_residual") or 0)),
+            "translation_residual": max(
+                0, int(entry.get("translation_residual") or 0)),
             "ok": bool(entry.get("ok", True)),
             "error": str(entry.get("error") or "")[:200],
         }

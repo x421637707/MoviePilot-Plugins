@@ -45,7 +45,8 @@ from .core import (
     normalize_media_type, override_path, people_mappings, plan_post_actions,
     quality_score, recheck_decision, source_cast_fingerprint,
     remaining_untranslated, write_new_override, write_override,
-    write_override_guarded,
+    write_override_guarded, failure_rows, classify_person_lookup,
+    ai_breaker_until,
 )
 
 _DEFAULTS = {
@@ -93,7 +94,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；支持快速/顾问翻译模式与自定义提示词，增量触发、带上限；剧集同步维护整剧/季层演职，演职不完整条目自动排队，源头补齐后混合补全（series 补人、豆瓣缓存补角色）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.15"
+    plugin_version = "1.0.16"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -110,6 +111,7 @@ class EmbyMetaTranslate(_PluginBase):
         self._merger = EventMerger(window_seconds=600)
         self._merger_lock = threading.Lock()
         self._ai_last = 0.0
+        self._ai_down_until = 0.0
         self._status: Dict[str, Any] = {}
 
     # ---------- 配置 ----------
@@ -141,6 +143,14 @@ class EmbyMetaTranslate(_PluginBase):
     def _history(self) -> HistoryStore:
         return HistoryStore(self.get_data("history") or [])
 
+    def _failures(self) -> HistoryStore:
+        # 失败单独保留最近 100 条，不被正常记录挤出 50 条窗口；
+        # 首次启用时从现有 history 播种已有失败
+        data = self.get_data("failure_history")
+        if data is None:
+            data = failure_rows(self.get_data("history") or [], limit=100)
+        return HistoryStore(data or [], max_entries=100)
+
     def _recheck(self) -> SourceRecheckStore:
         return SourceRecheckStore(self.get_data("source_recheck") or {})
 
@@ -151,7 +161,8 @@ class EmbyMetaTranslate(_PluginBase):
                     retry: Optional[RetryState] = None,
                     processed: Optional[ProcessedStore] = None,
                     stats: Optional[StatsStore] = None,
-                    history: Optional[HistoryStore] = None):
+                    history: Optional[HistoryStore] = None,
+                    failures: Optional[HistoryStore] = None):
         if cache is not None:
             self.save_data("translation_cache", cache.dump())
         if retry is not None:
@@ -162,6 +173,8 @@ class EmbyMetaTranslate(_PluginBase):
             self.save_data("stats", stats.dump())
         if history is not None:
             self.save_data("history", history.dump())
+        if failures is not None:
+            self.save_data("failure_history", failures.dump())
         self.save_data("status", self._status)
 
     def _finish_process(self, result: dict, key: str, media_type: Any,
@@ -174,21 +187,33 @@ class EmbyMetaTranslate(_PluginBase):
         每个返回路径只走一次，scan/事件/手动都经 process_item，
         计数不重复累加。
         """
-        stats, history = self._stats(), self._history()
+        stats, history, failures = self._stats(), self._history(), \
+            self._failures()
+        if result.get("cooldown"):
+            # 冷却拒绝不是新失败：不写历史/失败记录，避免同一条目
+            # 每天一条「重试冷却中」刷满失败页签掩盖真失败
+            self._save_state(cache, retry, processed, stats, history,
+                             failures)
+            return result
         stats.record_result(result)
-        history.record({
+        entry = {
             "key": key, "media_type": media_type, "tmdb_id": tmdb_id,
             "title": title or result.get("title") or "",
             "changed": result.get("changed") or 0,
             "skipped": result.get("skipped") or False,
             "people_updated": result.get("people_updated") or 0,
             "people_residual": result.get("people_residual") or 0,
+            "translation_residual": result.get(
+                "translation_residual") or 0,
             "ok": result.get("ok", True),
             "error": result.get("error") or "",
-        })
+        }
+        history.record(entry)
+        if entry["ok"] is False:
+            failures.record(entry)
         self._status = {"last_run": int(time.time()), "last_item": key,
                         "last_result": result}
-        self._save_state(cache, retry, processed, stats, history)
+        self._save_state(cache, retry, processed, stats, history, failures)
         return result
 
     # ---------- Emby ----------
@@ -267,45 +292,63 @@ class EmbyMetaTranslate(_PluginBase):
         """Emby People 回写：按原名查 Person 条目，名称一致才改名写回。
 
         返回 (改名数, 残留数)；残留=查到英文实体但改名失败，
-        指纹据此决定下次是否仍需走 People。查不到实体（已中文/不存在）
-        不算残留。
+        指纹据此决定下次是否仍需走 People。候选来自 override 的
+        original_name 映射，每次全流程都会带上已改名的演员，故
+        候选多、查到少是常态；Emby 对不存在的 Person 名返回 500
+        （实测，见 core.classify_person_lookup），查不到不算残留。
+        日志分开报查询/改名状态分布，不再用会被最后一个候选
+        覆盖的「末次状态」误导排查。
         """
         host, user, apikey = self._emby()
-        apikey = (self._cfg.get("emby_admin_key") or "").strip() or apikey
+        if self._cfg.get("emby_admin_key"):
+            apikey = self._cfg["emby_admin_key"]
         if not host or not apikey or not people:
             return 0, len(dict(people)) if people else 0
-        done = 0
-        found = 0
-        errors = 0
-        last_status = None
+        done = found = not_found = errors = 0
+        get_status: Dict[Any, int] = {}
+        post_status: Dict[Any, int] = {}
         for old, new in dict(people).items():
             try:
-                url = (f"{host}emby/Persons/{quote(old)}?api_key={apikey}")
-                with RequestUtils().get_res(url) as res:
-                    last_status = getattr(res, "status_code", None)
-                    person = res.json() if res and res.status_code == 200 else None
-                if not person or person.get("Name") != old or not person.get("Id"):
+                url = f"{host}emby/Persons/{quote(old)}"
+                with RequestUtils(headers={"X-Emby-Token": apikey}).get_res(url) as res:
+                    status = getattr(res, "status_code", None)
+                    person = res.json() if res and status == 200 else None
+                get_status[status] = get_status.get(status, 0) + 1
+                verdict = classify_person_lookup(status, person, old)
+                if verdict == "not_found":
+                    not_found += 1
+                    continue
+                if verdict == "error":
+                    errors += 1
+                    logger.warn(f"[Emby元数据翻译] People 查询异常 {old}："
+                                f"状态 {status}")
                     continue
                 found += 1
                 # 必须显式带 Content-Type：RequestUtils 默认头会冲掉
-                # json= 自动设置的头，Emby 绑不到 DTO 报 400 'source'
-                with RequestUtils(headers={"Content-Type": "application/json"}).post_res(
-                        f"{host}emby/Items/{person['Id']}?api_key={apikey}",
+                # json= 自动设置的头，Emby 绑不到 DTO 报 400 'source'；
+                # Key 走 X-Emby-Token 请求头，不进 URL 查询串进日志
+                with RequestUtils(headers={
+                        "Content-Type": "application/json",
+                        "X-Emby-Token": apikey}).post_res(
+                        f"{host}emby/Items/{person['Id']}",
                         json=build_person_payload(person, new)) as res:
-                    last_status = getattr(res, "status_code", None)
-                    if res and res.status_code in (200, 204):
+                    status = getattr(res, "status_code", None)
+                    post_status[status] = post_status.get(status, 0) + 1
+                    if res and status in (200, 204):
                         done += 1
                     else:
                         body = (getattr(res, "text", "") or "")[:120].replace("\n", " ")
                         logger.warn(f"[Emby元数据翻译] People 改名失败 {old}："
-                                    f"状态 {last_status} {body}")
+                                    f"状态 {status} {body}")
             except Exception as err:
                 errors += 1
                 logger.warn(f"[Emby元数据翻译] People 回写失败 {old}：{err}")
+        residual = found - done + errors
         logger.info(f"[Emby元数据翻译] People 回写：候选 {len(dict(people))}，"
-                    f"查到 {found}，改名 {done}，残留 {found - done + errors}，"
-                    f"末次状态 {last_status}")
-        return done, found - done + errors
+                    f"查到 {found}，改名 {done}，未找到 {not_found}，"
+                    f"残留 {residual}，查询状态 {get_status}，"
+                    f"改名状态 {post_status}")
+        return done, residual
 
     # ---------- 翻译 ----------
     def _prompts(self) -> dict:
@@ -393,6 +436,10 @@ class EmbyMetaTranslate(_PluginBase):
                       media_type: str = "movie") -> Dict[str, str]:
         if not texts:
             return {}
+        if time.time() < self._ai_down_until:
+            # AI 刚失败过（503 等）：熔断窗口内不再逐批重试刷调用，
+            # 本批留未译残留，恢复后由残留重试机制自动补译
+            return {}
         mode = self._cfg.get("ai_translate_mode") or "quality"
         system, user = build_ai_messages(
             mode, kind, texts, title=title, year=year,
@@ -418,6 +465,7 @@ class EmbyMetaTranslate(_PluginBase):
                           "messages": messages}) as res:
                 if not res or res.status_code != 200:
                     logger.warn(f"[Emby元数据翻译] AI 请求失败 status={getattr(res, 'status_code', None)}")
+                    self._ai_down_until = ai_breaker_until(time.time())
                     return {}
                 raw = ((res.json().get("choices") or [{}])[0]
                        .get("message", {}).get("content") or "")
@@ -456,6 +504,7 @@ class EmbyMetaTranslate(_PluginBase):
             return asyncio.run(_run())
         except Exception as err:
             logger.warn(f"[Emby元数据翻译] MP 自带 AI 调用失败：{err}")
+            self._ai_down_until = ai_breaker_until(time.time())
             return ""
 
     def _translate(self, grouped: Dict[str, List[str]], title: str,
@@ -947,7 +996,8 @@ class EmbyMetaTranslate(_PluginBase):
         remove_no_avatar = bool(self._cfg["remove_no_avatar"])
         out = {"changed": 0, "added": 0, "upgraded": 0, "conflicts": 0,
                "people": [], "hashes": {}, "created": [], "files": 0,
-               "incomplete": False, "needs_work": False, "stats": {}}
+               "incomplete": False, "needs_work": False, "stats": {},
+               "untranslated": 0}
         translated_cast = list(episode_cast or [])
         specs = [("series", series_override_path(cachepro, tmdb_id), None)]
         specs += [("season", season_override_path(cachepro, tmdb_id, sn), sn)
@@ -1007,6 +1057,7 @@ class EmbyMetaTranslate(_PluginBase):
                     translate_overview=switches["translate_overview"])
                 tr = self._translate(grouped, item_title, cache, ctx, "tv",
                                      year, imdb_id, alias)
+                out["untranslated"] += remaining_untranslated(grouped, tr)
                 data, changed, people = apply_series_translations(
                     data, tr, layer, bool(self._cfg["add_role_prefix"]),
                     max_actors, remove_no_avatar,
@@ -1107,6 +1158,7 @@ class EmbyMetaTranslate(_PluginBase):
         backup_root = root / "override" / ".embymetatranslate-backup"
         total_changed, people_all, files, created, skipped_new = 0, [], 0, [], 0
         source_added = source_upgraded = conflicts = 0
+        untranslated_total = 0
         processed_hashes: Dict[str, str] = {}
         assess_cast: List[dict] = []
         assess_title, assess_imdb = title, ""
@@ -1249,7 +1301,8 @@ class EmbyMetaTranslate(_PluginBase):
                     cache, retry, processed)
             if not retry.should_try(key):
                 return self._finish_process(
-                    {"ok": False, "error": "重试冷却中", "changed": 0},
+                    {"ok": False, "error": "重试冷却中", "changed": 0,
+                     "cooldown": True},
                     key, media_type, tmdb_id, title, cache, retry, processed)
             # 全流程：缺文件才自建（TMDB/豆瓣经 ctx 去重）
             targets: List[Tuple[Path, Optional[dict]]] = []
@@ -1349,6 +1402,7 @@ class EmbyMetaTranslate(_PluginBase):
                         translate_episode_overview=switches[
                             "translate_episode_overview"],
                         is_animation=animation)
+                untranslated_total += remaining_untranslated(grouped, tr)
                 if is_new:
                     # 自建文件只有译文基本齐了才落盘，避免英文 override
                     # 冻结神医后续联网刮削的中文结果
@@ -1414,6 +1468,8 @@ class EmbyMetaTranslate(_PluginBase):
                 people_all.extend(layer_result["people"])
                 processed_hashes.update(layer_result["hashes"])
                 layer_incomplete = bool(layer_result["incomplete"])
+                untranslated_total += int(
+                    layer_result.get("untranslated") or 0)
             if skipped_new and not files:
                 raise RuntimeError("自建 override 译文未取得，未落盘")
             calls["douban"] = sum(ctx["douban"].calls.values())
@@ -1432,14 +1488,23 @@ class EmbyMetaTranslate(_PluginBase):
                 people_done, residual = self._people_update(people_all)
             if do_refresh:
                 refreshed = self._emby_refresh(media_type, tmdb_id)
-            retry.record_success(key)
+            if untranslated_total:
+                # 部分译文已落盘但仍有未译：记失败进重试/失败页签，
+                # 指纹带 translation_residual 不冻结，AI 恢复后
+                # 每日残留重试自动补译（1.0.16，此前照常记成功）
+                retry.record_failure(
+                    key, f"仍有 {untranslated_total} 条文本未译")
+            else:
+                retry.record_success(key)
             # 指纹只按实际处理过的文件落账（冲突/未落盘文件不记）；
             # 刷新未触发（无改动）视为已消费，刷新失败记 False 只补刷新
             if processed_hashes:
                 processed.record(
                     key, processed_hashes, cfg_sig, residual,
                     refreshed=refreshed or not do_refresh
-                    or not self._cfg.get("refresh_after", True))
+                    or not self._cfg.get("refresh_after", True),
+                    translation_residual=untranslated_total,
+                    title=assess_title or title)
             post_source = source
             if self._source_enabled() and media_type == "tv" and not conflicts:
                 # 整剧层写入后源头指纹已变，基线取合并后重读值；
@@ -1459,7 +1524,12 @@ class EmbyMetaTranslate(_PluginBase):
                 added=source_added, upgraded=source_upgraded,
                 extra_incomplete=layer_incomplete
                 if media_type == "tv" else False)
-            result = {"ok": True, "changed": total_changed, "files": files,
+            result = {"ok": not untranslated_total,
+                      "error": (f"仍有 {untranslated_total} 条文本未译"
+                                "（AI/豆瓣未取得译文），已保留待重试"
+                                if untranslated_total else ""),
+                      "translation_residual": untranslated_total,
+                      "changed": total_changed, "files": files,
                       "created": created, "people_updated": people_done,
                       "people_residual": residual,
                       "source_added": source_added,
@@ -1474,6 +1544,7 @@ class EmbyMetaTranslate(_PluginBase):
         except Exception as err:
             retry.record_failure(key, str(err))
             result = {"ok": False, "error": str(err), "changed": total_changed,
+                      "translation_residual": untranslated_total,
                       "people_updated": people_done, "created": created}
             logger.error(f"[Emby元数据翻译] 处理 {key} 失败：{err}")
         return self._finish_process(result, key, media_type, tmdb_id, title,
@@ -1552,10 +1623,43 @@ class EmbyMetaTranslate(_PluginBase):
                                    + (f"，超上限跳过 {dropped} 条" if dropped else ""))
         return summary
 
+    def _retry_translation_residuals(self, cap: int = 20) -> dict:
+        """每日补译残留条目（AI 503 等留下的未译文本）。
+
+        不受每日回溯窗口限制，条目老出窗口也能在 AI 恢复后
+        自动补齐；只重试 1 小时前落账的，避免与本轮增量扫描
+        刚失败的条目同轮重复调用。重试冷却门控仍在
+        process_item 内生效，配额有界。
+        """
+        items = self._processed().translation_residual_items(
+            limit=cap, before_ts=time.time() - 3600)
+        summary = {"candidates": len(items), "retried": 0,
+                   "recovered": 0, "still_residual": 0, "cooldown": 0}
+        for item in items:
+            result = self.process_item(item["media_type"],
+                                       item["tmdb_id"],
+                                       item["title"] or "")
+            if result.get("cooldown"):
+                summary["cooldown"] += 1
+                continue
+            summary["retried"] += 1
+            if result.get("ok"):
+                summary["recovered"] += 1
+            else:
+                summary["still_residual"] += 1
+        if items:
+            logger.info(f"[Emby元数据翻译] 未译残留重试：{summary}")
+        return summary
+
     def daily_job(self):
         if self.get_state():
             self.scan_recent(int(self._cfg["daily_cap"]),
                              int(self._cfg["daily_days"]))
+            # 未译残留补译（窗口外条目也能恢复，配额独立）
+            try:
+                self._retry_translation_residuals()
+            except Exception as err:
+                logger.warn(f"[Emby元数据翻译] 未译残留重试失败：{err}")
             # 增量后跑源头补全复查（只查本地指纹，配额独立）
             try:
                 self.source_recheck_job()
@@ -1690,6 +1794,10 @@ class EmbyMetaTranslate(_PluginBase):
                         "translate_overview",
                         "translate_episode_overview")},
                 "processed_count": len(self._processed().data),
+                "failure_total": len(self._failures().data),
+                "translation_residual_count": len(
+                    self._processed().translation_residual_items(
+                        limit=10000)),
                 "source_recheck": {
                     "enabled": bool(self._cfg.get(
                         "source_recheck_enabled", True)),
@@ -1732,6 +1840,9 @@ class EmbyMetaTranslate(_PluginBase):
                 logger.warn(f"[Emby元数据翻译] 数据页查库名失败：{err}")
         status["library_names"] = [names.get(lib, lib) for lib in selected]
         status["history"] = self._history().dump()[:50]
+        failures = self._failures().dump()
+        status["failures"] = failure_rows(failures, limit=50)
+        status["failure_total"] = len(failures)
         status["cache"] = cache_stats(self._cache().data, recent_limit=50)
         items = sorted(
             (dict(v) for v in self._recheck().items.values()),

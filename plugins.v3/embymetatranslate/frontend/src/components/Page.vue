@@ -73,14 +73,15 @@
     <div class="emt-subtabs" role="tablist" aria-label="数据页签">
       <button type="button" v-for="t in tabs" :key="t.key" class="emt-subtab" role="tab"
         :aria-selected="tab === t.key" :class="{ on: tab === t.key }"
-        @click="tab = t.key; page = 1">{{ t.label }}</button>
+        @click="tab = t.key; page = 1">{{ t.label }}<span v-if="t.count !== undefined"
+          class="emt-tabcount" :class="{ err: t.count > 0 }">{{ t.count }}</span></button>
     </div>
 
     <div class="emt-main" style="padding-top:6px">
       <div class="emt-section">
         <template v-if="tab !== 'health'">
           <div v-if="!pageRows.length" class="emt-empty">
-            {{ loading ? '加载中…' : '暂无记录' }}
+            {{ loading ? '加载中…' : emptyText }}
           </div>
           <div v-for="(row, i) in pageRows" :key="i" class="emt-row">
             <span class="time">{{ row.time }}</span>
@@ -149,12 +150,17 @@ const messageErr = ref(false)
 const tab = ref('history')
 const page = ref(1)
 const PAGE_SIZE = 10
-const tabs = [
+const tabs = computed(() => [
   { key: 'history', label: '最近处理' },
+  { key: 'failures', label: '失败记录', count: failureTotal.value },
   { key: 'cache', label: '翻译缓存' },
   { key: 'recheck', label: '源头补全' },
   { key: 'health', label: '健康状态' },
-]
+])
+const failureTotal = computed(() =>
+  data.value?.failure_total ?? (data.value?.failures || []).length)
+const emptyText = computed(() =>
+  tab.value === 'failures' ? '暂无失败记录' : '暂无记录')
 
 const enabled = computed(() => !!data.value?.enabled)
 const stats = computed(() => data.value?.stats || {})
@@ -185,8 +191,8 @@ const attention = computed(() => {
   if (!libs.length) chips.push({ cls: 'warn', text: '未选择媒体库，不处理任何库' })
   const residual = (d.history || []).filter(h => (h.people_residual || 0) > 0).length
   if (residual) chips.push({ cls: 'warn', text: `近记录英文残留 ${residual} 条待复查` })
-  const failed = (d.history || []).filter(h => h.ok === false).length
-  if (failed) chips.push({ cls: 'err', text: `近记录失败 ${failed} 条` })
+  const failed = d.failure_total ?? (d.failures || []).length
+  if (failed) chips.push({ cls: 'err', text: `失败记录 ${failed} 条` })
   if ((health.value.retry_cooling || 0) > 0)
     chips.push({ cls: 'warn', text: `重试冷却中 ${health.value.retry_cooling} 条` })
   return chips
@@ -234,6 +240,22 @@ const rows = computed(() => {
       tagCls: '',
       status: h.ok === false ? '失败' : (h.skipped ? '跳过' : '完成'),
       statusCls: h.ok === false ? 'err' : (h.skipped ? 'warn' : 'ok'),
+    }))
+  }
+  if (tab.value === 'failures') {
+    return (d.failures || []).map(h => ({
+      time: fmtTs(h.at),
+      title: h.title || h.key || '未命名条目',
+      meta: `${h.media_type === 'tv' ? '剧集' : '电影'} · ${h.error || '处理失败'}` +
+        ((h.translation_residual || 0) > 0
+          ? ` · 未译残留 ${h.translation_residual}` : '') +
+        ((h.people_residual || 0) > 0
+          ? ` · 英文残留 ${h.people_residual}` : '') +
+        ` · 改动 ${h.changed || 0}`,
+      tag: h.key || '',
+      tagCls: '',
+      status: '失败',
+      statusCls: 'err',
     }))
   }
   if (tab.value === 'cache') {
