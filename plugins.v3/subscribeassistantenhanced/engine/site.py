@@ -12,7 +12,7 @@ from app.sdk.logging import logger
 from app.schemas.event import SubscribeEpisodesRefreshEventData
 from app.schemas.types import MediaSource, MediaType
 
-from .signals import check_e_signal
+from .signals import check_e_signal, has_scope_future_episode
 from .types import SeasonScope
 from ..shared.log import detail
 from ..shared.subscribe import (
@@ -782,12 +782,14 @@ def _event_identity_matches(data: SubscribeEpisodesRefreshEventData, subscribe) 
 
 
 def _has_high_confidence_tmdb_completion(mediainfo, subscribe, as_of: Optional[date] = None) -> bool:
-    """识别事件携带的 TMDB 高置信完结状态；缺少 scope 时仅使用剧级状态。"""
+    """识别事件携带的 TMDB 高置信完结状态；scope 内仍有未播分集时不算完结。"""
     tmdb_info = _field_value(mediainfo, "tmdb_info", None) or {}
     status = _field_value(tmdb_info, "status", None) or _field_value(mediainfo, "status", "")
+    scope = _scope_from_mediainfo(subscribe, mediainfo)
+    if scope is not None and has_scope_future_episode(scope, as_of=as_of):
+        return False
     if status in ("Ended", "Canceled"):
         return True
-    scope = _scope_from_mediainfo(subscribe, mediainfo)
     if not scope:
         return False
     signal = check_e_signal(_mediainfo_for_signal(mediainfo, tmdb_info), scope, as_of=as_of)

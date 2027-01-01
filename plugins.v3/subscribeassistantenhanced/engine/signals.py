@@ -68,9 +68,15 @@ def check_m_signal(scope: SeasonScope, as_of: Optional[date] = None) -> Optional
 
 def check_e_signal(mediainfo, scope: SeasonScope,
                    as_of: Optional[date] = None) -> Optional[CompletionSignal]:
-    """E：基线信号，按剧级状态或 SeasonScope 末集 finale 判断完结。"""
+    """E：基线信号，按剧级状态或 SeasonScope 末集 finale 判断完结。
+
+    TMDB 剧级状态可能早于排期更新（仍标 Ended 但本季还有未播分集），
+    此时以分集播出日期为准，不把目标范围当作已播完。
+    """
     status = _field(mediainfo.tmdb_info, "status", "")
     if status in ("Ended", "Canceled"):
+        if has_scope_future_episode(scope, as_of=as_of):
+            return None
         return CompletionSignal(
             completed=True, confidence="high",
             signals=[f"E:{status.lower()}"],
