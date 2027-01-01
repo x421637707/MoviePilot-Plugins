@@ -9,8 +9,10 @@
 
 import importlib.util
 import json
+import os
 import pathlib
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -114,11 +116,21 @@ class ResidualStubPlugin(MediaServerNotifyCore):
     def _residual_state_save(self, state):
         if self.fail_save:
             raise OSError("模拟写入失败")
+        # 镜像 __init__ 的唯一 tmp 名原子写（3.1.20 起）。
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False),
-                       encoding="utf-8")
-        tmp.replace(self.state_path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.state_path.parent),
+            prefix=self.state_path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(state, handle, ensure_ascii=False)
+            os.replace(tmp_name, self.state_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def _service_allowed(self, info):
         return True
@@ -329,6 +341,68 @@ class ResidualDedupTest(unittest.TestCase):
         plugin.now = T0 + 6 * HOUR
         plugin.fire(series_whole_raw())
         self.assertEqual(len(plugin.sent), 2)
+
+    def test_concurrent_gate_records_not_lost(self):
+        # 3.1.20 回归：webhook 线程并发删季，gate 的 load-modify-save
+        # 须串行，16 部剧的先行记录一条不丢、无写入失败日志。
+        # 修复前固定 tmp 名并发保存大概率 FileNotFound 且记录互相覆盖。
+        plugin = self.plugin()
+        context = {"title": "", "server": "家庭媒体库", "channel": "emby",
+                   "season_episode": "S01", "file_count": "12"}
+        barrier = threading.Barrier(16)
+
+        def worker(index):
+            raw = season_deleted_raw(series_id=f"series-{index}",
+                                     name=f"剧{index}")
+            barrier.wait()
+            plugin._residual_delete_gate(make_info(raw), context)
+
+        threads = [threading.Thread(target=worker, args=(i,))
+                   for i in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertFalse(any("状态写入失败" in line
+                             for line in plugin.infos))
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(state["records"]), 16)
+        self.assertEqual(
+            {record["display"] for record in state["records"]},
+            {f"剧{i}" for i in range(16)})
+        # 无 tmp 残留。
+        self.assertEqual(
+            [p.name for p in self.state_path.parent.iterdir()
+             if p.name.endswith(".tmp")], [])
+
+    def test_concurrent_save_unique_tmp_no_failure(self):
+        # 直接并发调用保存层（唯一 tmp 名）：全部成功，最终文件
+        # 是其中一份完整 JSON，无 tmp 残留。
+        plugin = self.plugin()
+        errors = []
+        barrier = threading.Barrier(16)
+
+        def worker(index):
+            barrier.wait()
+            try:
+                plugin._residual_state_save(
+                    {"version": 1, "records": [{"display": "剧" * 500,
+                                                "i": index}]})
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+
+        threads = [threading.Thread(target=worker, args=(i,))
+                   for i in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(state["records"]), 1)
+        self.assertEqual(
+            [p.name for p in self.state_path.parent.iterdir()
+             if p.name.endswith(".tmp")], [])
 
     def test_expired_records_pruned_on_write(self):
         plugin = self.plugin()

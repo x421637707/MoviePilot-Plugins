@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,7 +27,7 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
     plugin_name = "媒体库通知（X魔改版）"
     plugin_desc = "可自定义字段的媒体服务器通知；播放通知封面改为优先使用该集截图，取不到时回退整剧横图/海报。基于 changzhanghs 上游魔改"
     plugin_icon = "mediaplay.png"
-    plugin_version = "3.1.19"
+    plugin_version = "3.1.20"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
     plugin_config_prefix = "mediaservernotifyplus_"
@@ -295,13 +297,29 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
             logger.info(f"[wash-reconcile] 快照读取失败，重建基线：{error}")
             return {"corrupt": True}
 
-    def _wash_state_save(self, state: Dict[str, Any]) -> None:
-        path = self._wash_state_path()
+    @staticmethod
+    def _atomic_write_json(path: Path, state: Dict[str, Any]) -> None:
+        """唯一 tmp 名原子写 JSON：并发保存各写各的 tmp 再 replace，
+        不再共用固定 tmp 名互相踩踏（先完成者 replace 后，后者
+        的 tmp 已不存在而 FileNotFound，3.1.20 前残留状态两次
+        写入失败即此因）。失败时清理自己的 tmp 并原样抛错，
+        调用方 fail-open 语义不变。"""
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(state, handle, ensure_ascii=False)
-        tmp.replace(path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(state, handle, ensure_ascii=False)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _wash_state_save(self, state: Dict[str, Any]) -> None:
+        self._atomic_write_json(self._wash_state_path(), state)
 
     # 跨类型残留去重状态：与洗版快照同一模式，get_data_path 下独立
     # JSON + tmp 原子替换。读取损坏返回标记由 core fail-open，
@@ -322,12 +340,7 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
             return {"corrupt": True}
 
     def _residual_state_save(self, state: Dict[str, Any]) -> None:
-        path = self._residual_state_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(state, handle, ensure_ascii=False)
-        tmp.replace(path)
+        self._atomic_write_json(self._residual_state_path(), state)
 
     @staticmethod
     def _log_debug(message: str) -> None:

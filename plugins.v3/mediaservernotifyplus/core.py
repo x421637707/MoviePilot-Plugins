@@ -522,6 +522,10 @@ class MediaServerNotifyCore:
         self._wash_interval_minutes = 30
         self._wash_timer: Optional[threading.Timer] = None
         self._wash_running = False
+        # 残留去重 gate 由 webhook 事件线程并发调用，load-modify-save
+        # 必须串行，否则并发记录互相覆盖（丢失更新）且固定 tmp 名
+        # 原子写会互相踩踏（3.1.20 前真机两次状态写入失败）。
+        self._residual_lock = threading.Lock()
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         """可重复调用地读取配置并重建运行状态。"""
@@ -1012,6 +1016,16 @@ class MediaServerNotifyCore:
             return False
 
     def _residual_delete_gate(
+        self, info: Any, context: Mapping[str, Any]
+    ) -> bool:
+        """残留门入口：整段 load-modify-save 持锁串行，防并发丢失更新。"""
+        lock = getattr(self, "_residual_lock", None)
+        if lock is None:
+            lock = self._residual_lock = threading.Lock()
+        with lock:
+            return self._residual_delete_gate_locked(info, context)
+
+    def _residual_delete_gate_locked(
         self, info: Any, context: Mapping[str, Any]
     ) -> bool:
         """删除事件残留门：先行季/集删除只记录不拦截；窗口内同剧
