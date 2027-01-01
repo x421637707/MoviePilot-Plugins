@@ -22,6 +22,7 @@ from app.schemas import FileItem, MessageType
 from ..core.config import configer
 from ..core.i18n import i18n
 from ..core.message import post_message, upload_notifier
+from ..helper.transfer.stage_display import resolve_display_name
 
 
 class P115DiskCore:
@@ -200,7 +201,7 @@ class P115DiskCore:
 
             notifier.add(
                 success=success,
-                target_name=target_name,
+                target_name=display_name,
                 file_size=file_size,
                 elapsed_time=elapsed_time,
                 error_msg=error_msg,
@@ -212,6 +213,8 @@ class P115DiskCore:
 
         target_name = new_name or local_path.name
         target_path = Path(target_dir.path) / target_name
+        # 覆盖同名整理时上传名是宿主生成的临时暂存名，展示与通知还原成正式文件名
+        display_name = resolve_display_name(target_name, str(target_dir.path))
 
         # 获取目标目录ID
         target_dir_item = self._p115_api.get_folder(path=Path(target_dir.path))
@@ -324,7 +327,7 @@ class P115DiskCore:
 
                 # 检查是否秒传成功
                 if init_resp.get("reuse"):
-                    logger.info(f"【P115Disk】{target_name} 秒传成功")
+                    logger.info(f"【P115Disk】{display_name} 秒传成功")
                     return finish_by_secupload(perf_counter() - start_time)
 
                 # 判断是等待秒传还是直接上传
@@ -336,7 +339,7 @@ class P115DiskCore:
                     and file_size <= upload_module_skip_upload_wait_size
                 ):
                     logger.info(
-                        f"【P115Disk】文件大小 {file_size} 小于最低阈值，跳过等待流程: {target_name}"
+                        f"【P115Disk】文件大小 {file_size} 小于最低阈值，跳过等待流程: {display_name}"
                     )
                     break
 
@@ -344,7 +347,7 @@ class P115DiskCore:
                     configer.get_config("upload_module_wait_timeout")
                 ):
                     logger.warn(
-                        f"【P115Disk】等待秒传超时，自动进行上传流程: {target_name}"
+                        f"【P115Disk】等待秒传超时，自动进行上传流程: {display_name}"
                     )
                     break
 
@@ -356,7 +359,7 @@ class P115DiskCore:
                     and file_size >= upload_module_force_upload_wait_size
                 ):
                     logger.info(
-                        f"【P115Disk】文件大小 {file_size} 大于最高阈值，强制等待流程: {target_name}"
+                        f"【P115Disk】文件大小 {file_size} 大于最高阈值，强制等待流程: {display_name}"
                     )
                     sleep(int(configer.get_config("upload_module_wait_time")))
                 else:
@@ -380,11 +383,11 @@ class P115DiskCore:
                             configer.get_config("upload_module_wait_time")
                         )
                         logger.warn(
-                            f"【P115Disk】获取用户上传速度连续 3 次失败: {speed_error}，按固定时长休眠 {sleep_time} 秒，等待秒传: {target_name}"
+                            f"【P115Disk】获取用户上传速度连续 3 次失败: {speed_error}，按固定时长休眠 {sleep_time} 秒，等待秒传: {display_name}"
                         )
                     elif resp.status not in ("slow", "fast"):
                         logger.warn(
-                            f"【P115Disk】上传速度状态 {resp.status}，跳过秒传等待: {target_name}"
+                            f"【P115Disk】上传速度状态 {resp.status}，跳过秒传等待: {display_name}"
                         )
                         break
                     else:
@@ -405,11 +408,11 @@ class P115DiskCore:
                             sleep_time = int(wt)
 
                         logger.info(
-                            f"【P115Disk】休眠 {sleep_time} 秒，等待秒传: {target_name}"
+                            f"【P115Disk】休眠 {sleep_time} 秒，等待秒传: {display_name}"
                         )
 
                     if not send_wait:
-                        send_upload_wait(target_name)
+                        send_upload_wait(display_name)
                         send_wait = True
                     sleep(sleep_time)
 
@@ -420,7 +423,7 @@ class P115DiskCore:
                 if skip_upload_size and skip_upload_size > 0:
                     if file_size >= skip_upload_size:
                         logger.warn(
-                            f"【P115Disk】{target_name} 无法秒传，文件大小 {file_size} 大于等于阈值 {skip_upload_size}，跳过上传"
+                            f"【P115Disk】{display_name} 无法秒传，文件大小 {file_size} 大于等于阈值 {skip_upload_size}，跳过上传"
                         )
                         send_upload_result_notify(
                             success=False,
@@ -431,10 +434,10 @@ class P115DiskCore:
                         return None
                     else:
                         logger.info(
-                            f"【P115Disk】{target_name} 无法秒传，但文件大小 {file_size} 小于阈值 {skip_upload_size}，继续执行上传"
+                            f"【P115Disk】{display_name} 无法秒传，但文件大小 {file_size} 小于阈值 {skip_upload_size}，继续执行上传"
                         )
                 else:
-                    logger.warn(f"【P115Disk】{target_name} 无法秒传，跳过上传")
+                    logger.warn(f"【P115Disk】{display_name} 无法秒传，跳过上传")
                     send_upload_result_notify(
                         success=False,
                         target_name=target_name,
@@ -596,14 +599,14 @@ class P115DiskCore:
                             read_range_hash,
                         ):
                             logger.info(
-                                f"【P115Disk】{target_name} 分片上传期间命中秒传，"
+                                f"【P115Disk】{display_name} 分片上传期间命中秒传，"
                                 f"中止剩余分片"
                             )
                             try:
                                 bucket.abort_multipart_upload(object_name, upload_id)
                             except Exception as e:
                                 logger.warn(
-                                    f"【P115Disk】{target_name} 中止分片上传失败，"
+                                    f"【P115Disk】{display_name} 中止分片上传失败，"
                                     f"遗留分片交由 OSS 过期清理: {e}"
                                 )
                             return finish_by_secupload(perf_counter() - start_time)
@@ -623,7 +626,7 @@ class P115DiskCore:
             )
 
             if result.status == 200:
-                logger.info(f"【P115Disk】{target_name} 上传成功")
+                logger.info(f"【P115Disk】{display_name} 上传成功")
                 end_time = perf_counter()
                 elapsed_time = end_time - start_time
                 send_upload_result_notify(
@@ -646,7 +649,7 @@ class P115DiskCore:
                 return self._p115_api.get_item(target_path)
             else:
                 logger.error(
-                    f"【P115Disk】{target_name} 上传失败，状态码: {result.status}"
+                    f"【P115Disk】{display_name} 上传失败，状态码: {result.status}"
                 )
                 send_upload_result_notify(
                     success=False,

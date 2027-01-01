@@ -59,6 +59,7 @@ from ..core.i18n import i18n
 from ..core.message import post_message, upload_notifier
 from ..core.cache import idpathcacher
 from ..db_manager.oper import FileDbHelper, OpenFileOper
+from ..helper.transfer.stage_display import resolve_display_name
 from ..utils.sentry import sentry_manager
 from ..utils.exception import U115NoCheckInException, CanNotFindPathToCid
 from ..utils.path import PathUtils
@@ -378,7 +379,7 @@ class U115OpenHelper:
 
             notifier.add(
                 success=success,
-                target_name=target_name,
+                target_name=display_name,
                 file_size=file_size,
                 elapsed_time=elapsed_time,
                 error_msg=error_msg,
@@ -386,6 +387,8 @@ class U115OpenHelper:
 
         target_name = new_name or local_path.name
         target_path = Path(target_dir.path) / target_name
+        # 覆盖同名整理时上传名是宿主生成的临时暂存名，展示与通知还原成正式文件名
+        display_name = resolve_display_name(target_name, str(target_dir.path))
         # 计算文件特征值
         file_size = local_path.stat().st_size
         file_sha1 = self._calc_sha1(local_path)
@@ -498,7 +501,7 @@ class U115OpenHelper:
 
             # Step 3: 秒传
             if init_result.get("status") == 2:
-                logger.info(f"【P115Open】{target_name} 秒传成功")
+                logger.info(f"【P115Open】{display_name} 秒传成功")
                 end_time = perf_counter()
                 elapsed_time = end_time - start_time
                 send_upload_info(
@@ -520,7 +523,7 @@ class U115OpenHelper:
                 file_id = init_result.get("file_id", None)
                 if file_id:
                     logger.debug(
-                        f"【P115Open】{target_name} 使用秒传返回ID获取文件信息"
+                        f"【P115Open】{display_name} 使用秒传返回ID获取文件信息"
                     )
                     sleep(2)
                     info_resp = self._request_api(
@@ -573,7 +576,7 @@ class U115OpenHelper:
                 and file_size <= upload_module_skip_upload_wait_size
             ):
                 logger.info(
-                    f"【P115Open】文件大小 {file_size} 小于最低阈值，跳过等待流程: {target_name}"
+                    f"【P115Open】文件大小 {file_size} 小于最低阈值，跳过等待流程: {display_name}"
                 )
                 break
 
@@ -581,7 +584,7 @@ class U115OpenHelper:
                 configer.get_config("upload_module_wait_timeout")
             ):
                 logger.warn(
-                    f"【P115Open】等待秒传超时，自动进行上传流程: {target_name}"
+                    f"【P115Open】等待秒传超时，自动进行上传流程: {display_name}"
                 )
                 break
 
@@ -593,7 +596,7 @@ class U115OpenHelper:
                 and file_size >= upload_module_force_upload_wait_size
             ):
                 logger.info(
-                    f"【P115Open】文件大小 {file_size} 大于最高阈值，强制等待流程: {target_name}"
+                    f"【P115Open】文件大小 {file_size} 大于最高阈值，强制等待流程: {display_name}"
                 )
                 sleep(int(configer.get_config("upload_module_wait_time")))
             else:
@@ -617,11 +620,11 @@ class U115OpenHelper:
                         configer.get_config("upload_module_wait_time")
                     )
                     logger.warn(
-                        f"【P115Open】获取用户上传速度连续 3 次失败: {speed_error}，按固定时长休眠 {sleep_time} 秒，等待秒传: {target_name}"
+                        f"【P115Open】获取用户上传速度连续 3 次失败: {speed_error}，按固定时长休眠 {sleep_time} 秒，等待秒传: {display_name}"
                     )
                 elif resp.status not in ("slow", "fast"):
                     logger.warn(
-                        f"【P115Open】上传速度状态 {resp.status}，跳过秒传等待: {target_name}"
+                        f"【P115Open】上传速度状态 {resp.status}，跳过秒传等待: {display_name}"
                     )
                     break
                 else:
@@ -642,11 +645,11 @@ class U115OpenHelper:
                         sleep_time = int(wt)
 
                     logger.info(
-                        f"【P115Open】休眠 {sleep_time} 秒，等待秒传: {target_name}"
+                        f"【P115Open】休眠 {sleep_time} 秒，等待秒传: {display_name}"
                     )
 
                 if not send_wait:
-                    send_upload_wait(target_name)
+                    send_upload_wait(display_name)
                     send_wait = True
                 sleep(sleep_time)
 
@@ -657,7 +660,7 @@ class U115OpenHelper:
             if skip_upload_size and skip_upload_size > 0:
                 if file_size >= skip_upload_size:
                     logger.warn(
-                        f"【P115Open】{target_name} 无法秒传，文件大小 {file_size} 大于等于阈值 {skip_upload_size}，跳过上传"
+                        f"【P115Open】{display_name} 无法秒传，文件大小 {file_size} 大于等于阈值 {skip_upload_size}，跳过上传"
                     )
                     send_upload_result_notify(
                         success=False,
@@ -668,10 +671,10 @@ class U115OpenHelper:
                     return None
                 else:
                     logger.info(
-                        f"【P115Open】{target_name} 无法秒传，但文件大小 {file_size} 小于阈值 {skip_upload_size}，继续执行上传"
+                        f"【P115Open】{display_name} 无法秒传，但文件大小 {file_size} 小于阈值 {skip_upload_size}，继续执行上传"
                     )
             else:
-                logger.warn(f"【P115Open】{target_name} 无法秒传，跳过上传")
+                logger.warn(f"【P115Open】{display_name} 无法秒传，跳过上传")
                 send_upload_result_notify(
                     success=False,
                     target_name=target_name,
@@ -745,7 +748,7 @@ class U115OpenHelper:
 
             if not upload_id:
                 logger.error(
-                    f"【P115Open】{target_name} 初始化分片上传最终失败，上传终止。"
+                    f"【P115Open】{display_name} 初始化分片上传最终失败，上传终止。"
                 )
                 return None
 
@@ -767,7 +770,7 @@ class U115OpenHelper:
                             fileobj.seek(offset)
 
                             logger.info(
-                                f"【P115Open】开始上传 {target_name} 分片 {part_number}: {offset} -> {offset + num_to_upload}"
+                                f"【P115Open】开始上传 {display_name} 分片 {part_number}: {offset} -> {offset + num_to_upload}"
                             )
                             result = bucket.upload_part(
                                 object_name,
@@ -777,7 +780,7 @@ class U115OpenHelper:
                             )
                             parts.append(PartInfo(part_number, result.etag))
                             logger.info(
-                                f"【P115Open】{target_name} 分片 {part_number} 上传完成"
+                                f"【P115Open】{display_name} 分片 {part_number} 上传完成"
                             )
                             break
                         except OssError as e:
@@ -829,7 +832,7 @@ class U115OpenHelper:
                             sleep(2**attempt)
                     else:
                         logger.error(
-                            f"【P115Open】{target_name} 分片 {part_number} 达到最大重试次数，上传终止。"
+                            f"【P115Open】{display_name} 分片 {part_number} 达到最大重试次数，上传终止。"
                         )
                         return None
 
@@ -852,20 +855,20 @@ class U115OpenHelper:
                             file_preid,
                         ):
                             logger.info(
-                                f"【P115Open】{target_name} 分片上传期间命中秒传，"
+                                f"【P115Open】{display_name} 分片上传期间命中秒传，"
                                 f"中止剩余分片"
                             )
                             try:
                                 bucket.abort_multipart_upload(object_name, upload_id)
                             except Exception as e:
                                 logger.warn(
-                                    f"【P115Open】{target_name} 中止分片上传失败，"
+                                    f"【P115Open】{display_name} 中止分片上传失败，"
                                     f"遗留分片交由 OSS 过期清理: {e}"
                                 )
                             send_secupload_result(perf_counter() - start_time)
                             return U115OpenHelper._delay_get_item(target_path)
         except Exception as e:
-            logger.error(f"【P115Open】{target_name} 分块生成出现未知错误: {e}")
+            logger.error(f"【P115Open】{display_name} 分块生成出现未知错误: {e}")
             return None
         else:
             # 完成上传
@@ -887,10 +890,10 @@ class U115OpenHelper:
                     logger.debug(f"【P115Open】上传 Step 6 回调结果：{data}")
                     if data.get("state") is False:
                         if self._upload_fail_count():
-                            logger.warn(f"【P115Open】{target_name} 上传重试")
+                            logger.warn(f"【P115Open】{display_name} 上传重试")
                             return self.upload(target_dir, local_path, new_name)
                         error_msg = data.get("error", "上传失败")
-                        logger.error(f"【P115Open】{target_name} 上传失败")
+                        logger.error(f"【P115Open】{display_name} 上传失败")
                         send_upload_result_notify(
                             success=False,
                             target_name=target_name,
@@ -900,7 +903,7 @@ class U115OpenHelper:
                         return None
                 except Exception:
                     logger.warn("【P115Open】上传 Step 6 回调无结果")
-                logger.info(f"【P115Open】{target_name} 上传成功")
+                logger.info(f"【P115Open】{display_name} 上传成功")
                 end_time = perf_counter()
                 elapsed_time = end_time - start_time
                 send_upload_result_notify(
@@ -912,7 +915,7 @@ class U115OpenHelper:
             else:
                 error_msg = f"错误码: {result.status}"
                 logger.warn(
-                    f"【P115Open】{target_name} 上传失败，错误码: {result.status}"
+                    f"【P115Open】{display_name} 上传失败，错误码: {result.status}"
                 )
                 send_upload_result_notify(
                     success=False,
@@ -924,16 +927,16 @@ class U115OpenHelper:
         except OssError as e:
             if e.code == "InvalidAccessKeyId":
                 logger.warn(
-                    f"【P115Open】上传凭证失效，将重新获取凭证并继续上传: {target_name}"
+                    f"【P115Open】上传凭证失效，将重新获取凭证并继续上传: {display_name}"
                 )
                 return self.upload(target_dir, local_path, new_name)
 
             if e.code == "FileAlreadyExists":
-                logger.warn(f"【P115Open】{target_name} 已存在")
+                logger.warn(f"【P115Open】{display_name} 已存在")
             else:
                 error_msg = f"错误码: {e.code}, 详情: {e.message}"
                 logger.error(
-                    f"【P115Open】{target_name} 上传失败: {e.status}, 错误码: {e.code}, 详情: {e.message}"
+                    f"【P115Open】{display_name} 上传失败: {e.status}, 错误码: {e.code}, 详情: {e.message}"
                 )
                 send_upload_result_notify(
                     success=False,
@@ -944,7 +947,7 @@ class U115OpenHelper:
                 return None
         except Exception as e:
             error_msg = f"未知错误: {str(e)}"
-            logger.error(f"【P115Open】{target_name} 回调出现未知错误: {e}")
+            logger.error(f"【P115Open】{display_name} 回调出现未知错误: {e}")
             send_upload_result_notify(
                 success=False,
                 target_name=target_name,
