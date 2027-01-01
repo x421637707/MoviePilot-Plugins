@@ -240,7 +240,7 @@ const config = reactive({
   concurrency: 4,
   air_buffer_days: 1,
   include_specials: false,
-  scan_cron: '',
+  scan_cron: '0 3 * * *',
   auto_subscribe: false,
   batch_subscribe_limit: 20,
   auto_subscribe_limit: 20,

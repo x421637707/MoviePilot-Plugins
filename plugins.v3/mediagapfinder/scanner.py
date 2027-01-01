@@ -30,7 +30,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "concurrency": 4,
     "air_buffer_days": 1,       # 播出后缓冲天数，防时区/入库延迟误报
     "include_specials": False,  # 是否查第 0 季（特别篇）
-    "scan_cron": "",
+    "scan_cron": "0 3 * * *",  # 默认每天凌晨 3 点；配置页清空=关闭定时扫描
     "auto_subscribe": False,    # 定时扫描后自动给缺失季建 MP 订阅
     "batch_subscribe_limit": 20,   # 单次批量订阅最多新建数（护栏，超出留待下次）
     "auto_subscribe_limit": 20,    # 定时自动订阅单轮最多新建数（护栏）
@@ -85,7 +85,10 @@ def normalize_config(config: Optional[dict]) -> Dict[str, Any]:
         "concurrency": min(16, max(1, _as_int(raw.get("concurrency"), 4))),
         "air_buffer_days": max(0, _as_int(raw.get("air_buffer_days"), 1)),
         "include_specials": bool(raw.get("include_specials")),
-        "scan_cron": str(raw.get("scan_cron") or "").strip(),
+        # 配置里没有 scan_cron 键（新装/旧配置）→ 默认每天 03:00；
+        # 键存在但为空 = 用户主动清空关闭定时扫描，保持为空不回填。
+        "scan_cron": (str(raw.get("scan_cron") or "").strip()
+                      if "scan_cron" in raw else DEFAULT_CONFIG["scan_cron"]),
         "auto_subscribe": bool(raw.get("auto_subscribe")),
         "batch_subscribe_limit": min(200, max(1, _as_int(raw.get("batch_subscribe_limit"), 20))),
         "auto_subscribe_limit": min(200, max(1, _as_int(raw.get("auto_subscribe_limit"), 20))),
@@ -127,8 +130,9 @@ def normalize_ignore_rules(raw: Any) -> List[Dict[str, Any]]:
             "start_episode": max(1, _as_int(entry.get("start_episode"), 1))
             if rule_type == "from_episode" else 0,
             "created_at": str(entry.get("created_at") or ""),
-            # 来源：manual 手动屏蔽 / completed 完结免检 / scanner_merged 合并导入
-            "source": str(entry.get("source") or ""),
+            # 来源：manual 手动 / completed 完结免检 / marked_existing 标记存在 /
+            # legacy 历史规则（旧版手动忽略未写来源，空值规范化为 legacy 可审计）
+            "source": str(entry.get("source") or "").strip() or "legacy",
         }
     return sorted(by_key.values(), key=lambda r: r["created_at"], reverse=True)
 
@@ -346,13 +350,68 @@ def collection_missing(
     return missing
 
 
-def recount_report(report: Dict[str, Any]) -> Dict[str, Any]:
-    """按 units 重算报告计数（tv/collection/缺集总数），返回新 dict。"""
+def recount_report(report: Dict[str, Any],
+                   updated_at: Optional[str] = None) -> Dict[str, Any]:
+    """按 units 重算报告计数（tv/collection/缺集总数），返回新 dict。
+
+    updated_at 只在调用方真正落盘改报告时传入；只读展示路径不传，
+    避免每次打开页面都把「更新时间」刷成当前时刻。scanned_at 始终
+    表示最近一次全量扫描时间，不随单项重扫/忽略等局部更新变化。
+    """
     units = report.get("units") or []
-    return {**report,
-            "tv_units": sum(1 for u in units if u.get("kind") == "tv"),
-            "collection_units": sum(1 for u in units if u.get("kind") == "collection"),
-            "total_missing_episodes": sum(len(u.get("missing") or []) for u in units)}
+    result = {**report,
+              "tv_units": sum(1 for u in units if u.get("kind") == "tv"),
+              "collection_units": sum(1 for u in units if u.get("kind") == "collection"),
+              "total_missing_episodes": sum(len(u.get("missing") or []) for u in units)}
+    if updated_at:
+        result["updated_at"] = updated_at
+    return result
+
+
+def normalize_subscribe_records(raw: Any) -> List[Dict[str, Any]]:
+    """订阅审计记录规范化：旧记录补 status/revoked_at，不丢数据。
+
+    status: created 本插件新建且未撤销 / revoked 已撤销 /
+    unknown 历史记录（旧版未落状态，无法确认是否已撤销）。
+    """
+    if not isinstance(raw, list):
+        return []
+    records = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        if not str(entry.get("subscribe_id") or "").isdigit():
+            continue
+        record = dict(entry)
+        record["subscribe_id"] = int(entry["subscribe_id"])
+        status = str(entry.get("status") or "").strip()
+        record["status"] = status if status in ("created", "revoked") else "unknown"
+        record["revoked_at"] = str(entry.get("revoked_at") or "")
+        records.append(record)
+    return records[:500]
+
+
+def mark_stale_units(units: List[Dict[str, Any]], kind: str, tmdb_id: str,
+                     collection_id: str, stale_at: str):
+    """单项重扫发现条目已不在库中：给目标单元打 stale 标记（不删除）。
+
+    返回 (新 units, 被标记数)。前端据此提示「已不在库中」并提供
+    一键忽略/清退入口；下次全量扫描或重扫成功时新单元自然覆盖标记。
+    """
+    marked = 0
+    result = []
+    for unit in units or []:
+        if kind == "tv":
+            target = unit.get("kind") == "tv" and \
+                str(unit.get("tmdb_id")) == str(tmdb_id)
+        else:
+            target = unit.get("kind") == "collection" and \
+                str(unit.get("collection_id") or "") == str(collection_id)
+        if target and not unit.get("stale"):
+            unit = {**unit, "stale": True, "stale_at": stale_at}
+            marked += 1
+        result.append(unit)
+    return result, marked
 
 
 def merge_rescan_units(old_units: List[Dict[str, Any]], kind: str,
@@ -501,9 +560,10 @@ class EmbyReader:
 
     def _get(self, path: str, params: Optional[Dict[str, Any]] = None,
              timeout: int = 120) -> Any:
-        query: Dict[str, Any] = {"api_key": self.apikey}
-        query.update(params or {})
-        resp = self._session.get(f"{self.host}{path}", params=query, timeout=timeout)
+        # API Key 走 X-Emby-Token 请求头，不进 URL 查询串（防日志记录密钥）
+        resp = self._session.get(
+            f"{self.host}{path}", params=params or {},
+            headers={"X-Emby-Token": self.apikey}, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
 

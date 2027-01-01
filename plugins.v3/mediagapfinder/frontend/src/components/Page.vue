@@ -41,9 +41,9 @@
         <div class="mgf-stat-foot">{{ filteredCards.length }} 张卡 · 忽略规则 {{ ignoreRules.length }} 条</div>
       </div>
       <div class="mgf-statcard">
-        <div class="mgf-stat-label">上次扫描</div>
-        <div class="mgf-stat-value mgf-stat-time">{{ report.scanned_at || '—' }}</div>
-        <div class="mgf-stat-foot">耗时 {{ report.duration }} 秒 · 剧集 {{ report.stats?.series || 0 }} / 电影 {{ report.stats?.movies || 0 }}</div>
+        <div class="mgf-stat-label">更新时间</div>
+        <div class="mgf-stat-value mgf-stat-time">{{ report.updated_at || report.scanned_at || '—' }}</div>
+        <div class="mgf-stat-foot">扫描 {{ report.scanned_at || '—' }} · 耗时 {{ report.duration }} 秒 · 剧集 {{ report.stats?.series || 0 }} / 电影 {{ report.stats?.movies || 0 }}</div>
       </div>
     </div>
 
@@ -147,8 +147,8 @@
             </div>
             <div class="mgf-card-icons">
               <v-btn icon size="x-small" variant="tonal"
-                :title="card.kind === 'tv' ? '重新扫描该剧' : '重新扫描该系列'"
-                :loading="rescanningKey === card.key" :disabled="running && rescanningKey !== card.key"
+                :title="card.kind === 'tv' ? '重新扫描该剧（忙时排队逐个执行）' : '重新扫描该系列（忙时排队逐个执行）'"
+                :loading="rescanningKey === card.key"
                 @click="rescanCard(card)">
                 <v-icon size="16">mdi-refresh</v-icon></v-btn>
               <v-btn icon size="x-small" variant="tonal"
@@ -193,6 +193,8 @@
                     缺 {{ unit.missing.length }} 集</v-chip>
                   <v-chip v-if="doneKeys.includes(unit.key)" size="x-small"
                     color="success" variant="tonal">已处理</v-chip>
+                  <v-chip v-if="unit.stale" size="x-small" color="warning"
+                    variant="tonal" :title="`重扫发现已不在库中（${unit.stale_at || ''}），可一键忽略清退`">已不在库中</v-chip>
                 </div>
                 <div class="mgf-unit-actions">
                   <v-btn size="x-small" variant="tonal" rounded="pill"
@@ -209,6 +211,9 @@
                       ? '标记存在：已确认本季存在/误报，永久不再提示，可在忽略清单恢复'
                       : '标记存在：已确认这一部存在/误报，永久不再提示，可在忽略清单恢复'"
                     @click="confirmMarkUnit = unit">标记存在</v-btn>
+                  <v-btn v-if="unit.stale" size="x-small" variant="tonal" color="warning"
+                    rounded="pill" title="已不在库中，一键忽略清退（可在忽略清单恢复）"
+                    @click="openIgnore(unit)">清退</v-btn>
                   <v-btn icon size="x-small" variant="tonal"
                     :title="unit.kind === 'tv'
                       ? '忽略本季：不想补这一季，永久不再提示，可在忽略清单恢复'
@@ -491,9 +496,10 @@
             <v-list density="compact">
               <v-list-item v-for="rec in subscribeRecords" :key="rec.subscribe_id"
                 :title="`${rec.title}${rec.kind === 'tv' ? ` 第 ${rec.season} 季` : ''}`"
-                :subtitle="`${rec.created_at} · ${rec.source}${rec.start_episode > 1 ? ` · 从第 ${rec.start_episode} 集起订` : ''}`">
+                :subtitle="`${rec.created_at} · ${rec.source} · ${recordStatusLabel(rec)}${rec.start_episode > 1 ? ` · 从第 ${rec.start_episode} 集起订` : ''}`">
                 <template #prepend>
                   <v-checkbox-btn :model-value="selectedRecords.includes(rec.subscribe_id)"
+                    :disabled="rec.status === 'revoked'"
                     density="compact" hide-details
                     @update:model-value="toggleRecord(rec.subscribe_id, $event)" />
                 </template>
@@ -800,7 +806,13 @@ function toggleRecord(id, value) {
     : selectedRecords.value.filter(x => x !== id)
 }
 function selectAllRecords() {
-  selectedRecords.value = subscribeRecords.value.map(r => r.subscribe_id)
+  selectedRecords.value = subscribeRecords.value
+    .filter(r => r.status !== 'revoked').map(r => r.subscribe_id)
+}
+function recordStatusLabel(rec) {
+  if (rec.status === 'revoked') return `已撤销${rec.revoked_at ? ` ${rec.revoked_at}` : ''}`
+  if (rec.status === 'created') return '已创建'
+  return '历史记录（状态未知）'
 }
 
 function unwrap(response) {
@@ -949,9 +961,10 @@ async function markExisting(unit) {
 
 async function rescanCard(card) {
   const unit = card.units[0]
-  if (!unit || running.value) return
+  if (!unit) return
   rescanningKey.value = card.key
   try {
+    // 忙时后端串行排队逐个执行，不再拒绝/丢失；回执会说明队列位置
     unwrap(await props.api.post(`plugin/${props.pluginId}/rescan`,
       { unit_key: unit.key }))
     running.value = true
@@ -993,18 +1006,19 @@ async function saveIgnore() {
 }
 
 function ruleLabel(rule) {
+  const legacy = rule.source === 'legacy' ? '（历史规则）' : ''
   if (rule.source === 'marked_existing') {
     if (rule.type === 'show') return '标记存在（整剧永久）'
     if (rule.type === 'season') return `标记存在（第 ${rule.season} 季永久）`
     if (rule.type === 'collection') return '标记存在（整个系列永久）'
     return '标记存在（单片永久）'
   }
-  if (rule.type === 'show' && rule.source === 'completed') return '完结免检（整剧永久忽略）'
-  if (rule.type === 'show') return '屏蔽全剧（整剧永久忽略）'
-  if (rule.type === 'season') return `忽略第 ${rule.season} 季（永久）`
-  if (rule.type === 'movie') return '忽略合集缺片单片（永久）'
-  if (rule.type === 'collection') return '忽略整个合集（永久，含新续作）'
-  return `第 ${rule.season} 季从第 ${rule.start_episode} 集开始查`
+  if (rule.type === 'show' && rule.source === 'completed') return '完结免检（整剧永久忽略）' + legacy
+  if (rule.type === 'show') return '屏蔽全剧（整剧永久忽略）' + legacy
+  if (rule.type === 'season') return `忽略第 ${rule.season} 季（永久）${legacy}`
+  if (rule.type === 'movie') return '忽略合集缺片单片（永久）' + legacy
+  if (rule.type === 'collection') return '忽略整个合集（永久，含新续作）' + legacy
+  return `第 ${rule.season} 季从第 ${rule.start_episode} 集开始查${legacy}`
 }
 
 function toggleRule(key, value) {
