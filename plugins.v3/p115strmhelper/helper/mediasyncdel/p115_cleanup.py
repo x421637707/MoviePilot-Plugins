@@ -241,6 +241,73 @@ class P115Cleaner:
             return item
         raise RuntimeError("存储链不支持严格查询，无法区分不存在与查询失败")
 
+    @staticmethod
+    def _probe_child(storage: str, path: str) -> Optional[Any]:
+        """
+        构造仅用于反查父目录的探测子项（不落盘、不做任何写操作）
+
+        :param storage (str): 存储引用
+        :param path (str): 目标目录路径
+
+        :return Any: 探测子项，宿主结构不可用时返回 None
+        """
+        try:
+            from app.schemas.file import FileItem
+
+            name = ".__sync_del_parent_probe__"
+            return FileItem(
+                storage=storage,
+                path=f"{_posix(path)}/{name}",
+                type="file",
+                name=name,
+                basename=name,
+            )
+        except Exception:  # 宿主结构不可用（含单测独立加载）时回落路径查询
+            return None
+
+    def _get_dir_item(
+        self, storage: str, path: str, child: Optional[Any] = None
+    ) -> Optional[Any]:
+        """
+        按目录语义查询目录项
+
+        先走严格路径查询；仅当它返回「不存在」时，再由子项反查父目录补一次
+        （115 网盘提供方对不带尾斜杠的目录路径做严格查询会误判不存在：
+        get_id_to_path 在 ensure_file=None 时先解析出目录 id 又按文件复查，
+        而 get_parent_item 内部按目录语义解析，P115Disk 走 ensure_file=False）。
+        反查结果同样逐项校验，不一致一律抛错 fail-closed。
+
+        :param storage (str): 存储引用
+        :param path (str): 目录路径
+        :param Any child: 已确认存在的子项，缺省时构造探测子项
+
+        :return Any: 目录项，确认不存在时返回 None
+        """
+        item = self._get_item(storage, path)
+        if item is not None:
+            return item
+        getter = getattr(self.sc, "get_parent_item", None)
+        if not callable(getter):
+            return None
+        probe = child if child is not None else self._probe_child(storage, path)
+        if probe is None:
+            return None
+        try:
+            found = getter(probe)
+        except Exception as e:
+            logger.warning("【同步删除】由子项反查父目录失败 %s: %s", path, e)
+            return None
+        if found is None:
+            return None
+        if (
+            _posix(getattr(found, "path", "")) != _posix(path)
+            or getattr(found, "storage", None) != storage
+            or getattr(found, "type", None) != "dir"
+            or not getattr(found, "fileid", None)
+        ):
+            raise ValueError(f"父目录查询返回了不匹配的目录项: {path}")
+        return found
+
     def _list(self, item: Any) -> List[Any]:
         items = self.sc.list_files(item)
         if items is None:
@@ -321,7 +388,11 @@ class P115Cleaner:
             for attempt in range(1, attempts + 1):
                 if attempt > 1:
                     try:
-                        current = self._get_item(storage, path)
+                        current = (
+                            self._get_dir_item(storage, path)
+                            if getattr(item, "type", None) == "dir"
+                            else self._get_item(storage, path)
+                        )
                     except Exception as e:
                         raise RuntimeError(
                             f"删除重试前复核失败，停止删除 {name}: {e}"
@@ -422,7 +493,7 @@ class P115Cleaner:
             p.video_item = item
             p.video_present = item is not None
             parent_path = str(PurePosixPath(p.video_path).parent)
-            parent = self._get_item(storage, parent_path)
+            parent = self._get_dir_item(storage, parent_path, child=item)
             if parent is None:
                 if item is not None:
                     p.reason = "视频存在但父目录查询为空，状态矛盾，拒绝"
@@ -687,8 +758,9 @@ class P115Cleaner:
         if not getattr(d, "fileid", None):
             r.dir_stop_reason = f"目录缺少标识，保留: {dp}"
             return False
+        probe = files[0] if files else (dirs[0] if dirs else None)
         try:
-            current = self._get_item(storage, dp)
+            current = self._get_dir_item(storage, dp, child=probe)
             if current is None or self._identity(current) != self._identity(d):
                 raise ValueError("目录标识已变化")
             latest_files, latest_dirs = self._scan_tree(current)
@@ -705,7 +777,7 @@ class P115Cleaner:
             r.dir_stop_reason = "目录删除失败"
             return False
         try:
-            if self._get_item(storage, dp) is not None:
+            if self._get_dir_item(storage, dp) is not None:
                 r.errors.append(f"复核发现目录仍存在: {dp}")
                 return False
         except Exception as e:
@@ -713,7 +785,12 @@ class P115Cleaner:
             return False
         try:
             for child in files + dirs:
-                if self._get_item(storage, _posix(child.path)) is not None:
+                exists = (
+                    self._get_dir_item(storage, _posix(child.path))
+                    if getattr(child, "type", None) == "dir"
+                    else self._get_item(storage, _posix(child.path))
+                )
+                if exists is not None:
                     raise ValueError(f"子项仍存在: {child.path}")
         except Exception as e:
             r.errors.append(f"目录子项删除复核失败: {e}")
@@ -755,7 +832,7 @@ class P115Cleaner:
                     return
             parent_path = str(PurePosixPath(cur_path).parent)
             try:
-                parent = self._get_item(storage, parent_path)
+                parent = self._get_dir_item(storage, parent_path, child=cur)
                 if parent is None:
                     r.dir_stop_reason = "上级目录查询为空，停止"
                     return
@@ -791,7 +868,7 @@ class P115Cleaner:
             return p
         p.root = root_p
         try:
-            item = self._get_item(storage, p.dir_path)
+            item = self._get_dir_item(storage, p.dir_path)
             if item is None:
                 p.ok = True  # 已不存在：不写，但上层须告警未确认
                 p.absent_scope = "dir"
@@ -838,7 +915,7 @@ class P115Cleaner:
             return r
         if not plan.present:
             try:
-                if self._get_item(storage, plan.dir_path) is not None:
+                if self._get_dir_item(storage, plan.dir_path) is not None:
                     raise ValueError("目录在计划后重新出现")
             except Exception as e:
                 r.errors.append(f"缺失目录复核失败: {e}")
@@ -862,7 +939,7 @@ class P115Cleaner:
         r.files_deleted = [_posix(f.path) for f in files2]
         parent_path = str(PurePosixPath(plan.dir_path).parent)
         try:
-            parent = self._get_item(storage, parent_path)
+            parent = self._get_dir_item(storage, parent_path, child=plan.dir_item)
             if parent is None:
                 r.dir_stop_reason = "上级目录查询为空，停止"
                 r.ok = not r.errors

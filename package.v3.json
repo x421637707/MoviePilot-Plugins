@@ -93,7 +93,7 @@
     "name": "115网盘STRM助手（X魔改版）",
     "description": "115网盘STRM生成一条龙服务",
     "labels": "云盘",
-    "version": "3.1.20",
+    "version": "3.1.21",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png",
     "author": "x421637707",
     "release": true,
@@ -123,7 +123,8 @@
       "v3.1.9": "同步删除「绑定存储」下拉列出全部 115 命名存储自由选择（u115 与 115网盘Plus 双通道，标签带类型，排除 local 等非115）；后端放宽绑定类型一致校验，允许跨类型绑定并按绑定存储实际类型执行删除，整理记录异类型别名归一到绑定实例，绑定失效仍 fail-closed 不回落。",
       "v3.1.10": "修复网盘整理发现断链：分享转存文件夹只发 type17 new_folder 生活事件、无文件事件跟随，原逻辑命中待整理目录时静默跳过从不投递整理；现命中时查未识别目录与防重复后延迟3秒复用 media_transfer 文件夹递归投递，未命中/未识别/网盘整理关时行为不变。延迟仅缓解转存落盘未可见，内容晚落盘遍历可能不全且无重试，仍可手动触发兜底。",
       "v3.1.11": "同步删除兼顾同账号双通道整理记录：新增「同时放行同账号其他通道」白名单多选（sync_del_storage_ids，主绑定自动并入集合），网盘整理（115网盘Plus）与正常 MP 整理（u115）记录 dest 在主绑定+白名单内均放行并按记录自己的通道删除，集合外实例（含其他账号）仍拒绝，任一放行存储失效整体拒绝不回落；强制删除/后缀识别走主绑定，队列快照带白名单。修复 Plus 父目录列表 item.path 缺斜杠（文件夹名与文件名粘连）导致同步删除清理器严格校验拒绝：仅当列表 path 恰为父目录+文件名时归一化，后续 identity 全字段比对不变。",
-      "v3.1.12": "修复同步删除 Plus 记录仍被拒：115网盘Plus 严格查询 modify_time 取 mtime（整理 move 时刻）、目录列表取 ctime（转存创建时刻），转存后又被 move 的文件两值必不同，清理器 identity 逐字比对 modify_time 把同一文件误判状态矛盾拒绝删除（删除计数0）。identity 比对忽略 modify_time，path+type+fileid+storage+size+pickcode 仍唯一锁定文件，其余字段不一致照旧拒绝（fail-closed），pickcode 不做缺失降级；字幕复核与目录快照同受益。"
+      "v3.1.12": "修复同步删除 Plus 记录仍被拒：115网盘Plus 严格查询 modify_time 取 mtime（整理 move 时刻）、目录列表取 ctime（转存创建时刻），转存后又被 move 的文件两值必不同，清理器 identity 逐字比对 modify_time 把同一文件误判状态矛盾拒绝删除（删除计数0）。identity 比对忽略 modify_time，path+type+fileid+storage+size+pickcode 仍唯一锁定文件，其余字段不一致照旧拒绝（fail-closed），pickcode 不做缺失降级；字幕复核与目录快照同受益。",
+      "v3.1.21": "修复同步删除在 115网盘Plus 上必然失败（视频存在但父目录查询为空，状态矛盾，拒绝，零删除）：P115Disk 严格查询对不带尾斜杠的目录路径会误判不存在（p115client get_id_to_path 在 ensure_file=None 时先解析出目录 id 又按文件复查抛 FileNotFoundError），清理器的父目录/目录级查询改走宿主 get_parent_item 反查（提供方按目录语义解析），仅当严格查询返回不存在时才反查，反查结果照旧逐项校验、不一致 fail-closed；覆盖视频级父目录、空目录向上清理、目录级删除计划与删除前后复核。"
     }
   },
   "P115Disk": {
