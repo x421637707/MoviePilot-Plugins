@@ -1558,6 +1558,20 @@ def failure_rows(history: Optional[list], limit: int = 50) -> List[dict]:
     return rows[:max(0, int(limit or 0))]
 
 
+def emby_headers(apikey: str, extra: Optional[dict] = None) -> dict:
+    """Emby 鉴权请求头：Key 只走 X-Emby-Token，永不拼 URL 查询串。
+
+    查询串会被 MP 请求日志整行记录（api_key 明文落日志），
+    1.0.16 People 回写已改请求头并真机验证 GET 通，1.0.17
+    其余 Emby 调用（库列表/刷新/查库/分集枚举/扫描）统一走此
+    helper；extra 如 Content-Type 在此合并，调用方不要再自拼。
+    """
+    headers = {"X-Emby-Token": apikey or ""}
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 def classify_person_lookup(status: Any, person: Optional[dict],
                            old_name: str) -> str:
     """Emby Persons/{name} 查询结果分类：found / not_found / error。

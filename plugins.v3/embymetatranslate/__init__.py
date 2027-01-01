@@ -46,7 +46,7 @@ from .core import (
     quality_score, recheck_decision, source_cast_fingerprint,
     remaining_untranslated, write_new_override, write_override,
     write_override_guarded, failure_rows, classify_person_lookup,
-    ai_breaker_until,
+    ai_breaker_until, emby_headers,
 )
 
 _DEFAULTS = {
@@ -94,7 +94,7 @@ class EmbyMetaTranslate(_PluginBase):
     plugin_name = "Emby元数据翻译"
     plugin_desc = "豆瓣中文优先、AI 兜底翻译演员/角色/简介/分集简介（片名可选），写入神医元数据缓存根目录 override 并回写 Emby 演职人员；支持快速/顾问翻译模式与自定义提示词，增量触发、带上限；剧集同步维护整剧/季层演职，演职不完整条目自动排队，源头补齐后混合补全（series 补人、豆瓣缓存补角色）。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.16"
+    plugin_version = "1.0.17"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707/MoviePilot-Plugins"
     plugin_config_prefix = "embymetatranslate_"
@@ -240,13 +240,22 @@ class EmbyMetaTranslate(_PluginBase):
             host += "/"
         return host, user, apikey
 
+    @staticmethod
+    def _emby_req(apikey: str, extra: Optional[dict] = None):
+        """Emby 请求统一入口：Key 只走 X-Emby-Token 请求头。
+
+        禁止再把 api_key 拼进 URL 查询串——MP 请求日志会整行
+        记录 URL，Key 明文落日志（1.0.17 根治其余 7 处）。
+        """
+        return RequestUtils(headers=emby_headers(apikey, extra))
+
     def _emby_libraries(self) -> List[dict]:
         host, user, apikey = self._emby()
         if not host or not apikey:
             return []
         try:
-            with RequestUtils().get_res(
-                    f"{host}emby/Users/{user}/Views?api_key={apikey}") as res:
+            with self._emby_req(apikey).get_res(
+                    f"{host}emby/Users/{user}/Views") as res:
                 items = (res.json() or {}).get("Items") or [] if res else []
             return [{"title": i.get("Name") or i.get("Id"), "value": i.get("Id")}
                     for i in items if i.get("Id")]
@@ -269,17 +278,16 @@ class EmbyMetaTranslate(_PluginBase):
         try:
             url = (f"{host}emby/Users/{user}/Items?Recursive=true"
                    f"&IncludeItemTypes={item_type}"
-                   f"&AnyProviderIdEquals=tmdb.{tmdb_id}&Limit=1&api_key={apikey}")
-            with RequestUtils().get_res(url) as res:
+                   f"&AnyProviderIdEquals=tmdb.{tmdb_id}&Limit=1")
+            with self._emby_req(apikey).get_res(url) as res:
                 items = (res.json() or {}).get("Items") or [] if res else []
             if not items:
                 logger.info(f"[Emby元数据翻译] Emby 未找到 {media_type}:{tmdb_id}，跳过刷新")
                 return False
             refresh = (f"{host}emby/Items/{items[0]['Id']}/Refresh?Recursive=true"
                        f"&MetadataRefreshMode=FullRefresh&ImageRefreshMode=Default"
-                       f"&ReplaceAllMetadata=true&ReplaceAllImages=false"
-                       f"&api_key={apikey}")
-            with RequestUtils().post_res(refresh, data=b"") as res:
+                       f"&ReplaceAllMetadata=true&ReplaceAllImages=false")
+            with self._emby_req(apikey).post_res(refresh, data=b"") as res:
                 ok = bool(res and res.status_code in (200, 204))
             logger.info(f"[Emby元数据翻译] Emby 刷新 {media_type}:{tmdb_id} "
                         f"{'已触发' if ok else '失败'}")
@@ -310,7 +318,7 @@ class EmbyMetaTranslate(_PluginBase):
         for old, new in dict(people).items():
             try:
                 url = f"{host}emby/Persons/{quote(old)}"
-                with RequestUtils(headers={"X-Emby-Token": apikey}).get_res(url) as res:
+                with self._emby_req(apikey).get_res(url) as res:
                     status = getattr(res, "status_code", None)
                     person = res.json() if res and status == 200 else None
                 get_status[status] = get_status.get(status, 0) + 1
@@ -327,9 +335,8 @@ class EmbyMetaTranslate(_PluginBase):
                 # 必须显式带 Content-Type：RequestUtils 默认头会冲掉
                 # json= 自动设置的头，Emby 绑不到 DTO 报 400 'source'；
                 # Key 走 X-Emby-Token 请求头，不进 URL 查询串进日志
-                with RequestUtils(headers={
-                        "Content-Type": "application/json",
-                        "X-Emby-Token": apikey}).post_res(
+                with self._emby_req(apikey, {
+                        "Content-Type": "application/json"}).post_res(
                         f"{host}emby/Items/{person['Id']}",
                         json=build_person_payload(person, new)) as res:
                     status = getattr(res, "status_code", None)
@@ -613,9 +620,9 @@ class EmbyMetaTranslate(_PluginBase):
         for lib in libraries:
             url = (f"{host}emby/Users/{user}/Items?ParentId={lib}&Recursive=true"
                    f"&IncludeItemTypes={item_type}"
-                   f"&AnyProviderIdEquals=tmdb.{tmdb_id}&Limit=1&api_key={apikey}")
+                   f"&AnyProviderIdEquals=tmdb.{tmdb_id}&Limit=1")
             try:
-                with RequestUtils().get_res(url) as res:
+                with self._emby_req(apikey).get_res(url) as res:
                     items = (res.json() or {}).get("Items") or [] if res else []
                 if items:
                     found.append(str(lib))
@@ -631,16 +638,15 @@ class EmbyMetaTranslate(_PluginBase):
         try:
             url = (f"{host}emby/Users/{user}/Items?Recursive=true"
                    f"&IncludeItemTypes=Series&AnyProviderIdEquals=tmdb.{tmdb_id}"
-                   f"&Limit=1&api_key={apikey}")
-            with RequestUtils().get_res(url) as res:
+                   f"&Limit=1")
+            with self._emby_req(apikey).get_res(url) as res:
                 series = (res.json() or {}).get("Items") or [] if res else []
             if not series:
                 return []
             url = (f"{host}emby/Users/{user}/Items?ParentId={series[0]['Id']}"
                    f"&Recursive=true&IncludeItemTypes=Episode"
-                   f"&Fields=ParentIndexNumber,IndexNumber&Limit=200"
-                   f"&api_key={apikey}")
-            with RequestUtils().get_res(url) as res:
+                   f"&Fields=ParentIndexNumber,IndexNumber&Limit=200")
+            with self._emby_req(apikey).get_res(url) as res:
                 eps = (res.json() or {}).get("Items") or [] if res else []
             pairs = sorted({(int(e["ParentIndexNumber"]), int(e["IndexNumber"]))
                             for e in eps
@@ -1568,9 +1574,9 @@ class EmbyMetaTranslate(_PluginBase):
         for lib in libraries:
             url = (f"{host}emby/Users/{user}/Items?ParentId={lib}&Recursive=true"
                    f"&IncludeItemTypes=Movie,Series&SortBy=DateCreated&SortOrder=Descending"
-                   f"&Fields=ProviderIds,DateCreated&Limit={fetch_limit}&api_key={apikey}")
+                   f"&Fields=ProviderIds,DateCreated&Limit={fetch_limit}")
             try:
-                with RequestUtils().get_res(url) as res:
+                with self._emby_req(apikey).get_res(url) as res:
                     items = (res.json() or {}).get("Items") or [] if res else []
             except Exception as err:
                 logger.warn(f"[Emby元数据翻译] 扫描库 {lib} 失败：{err}")
