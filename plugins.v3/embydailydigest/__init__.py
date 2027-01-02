@@ -65,6 +65,10 @@ class PreviewData(BaseModel):
     channel: str = "wecom_app"
     chunk_count: int = 1
     chunk_bytes: List[int] = Field(default_factory=list)
+    card_description: str = ""
+    card_bytes: int = 0
+    card_included: int = 0
+    card_omitted: int = 0
 
 
 class EmbyReader:
@@ -146,7 +150,7 @@ class EmbyDailyDigest(_PluginBase):
     plugin_name = "入库日报"
     plugin_desc = "每天定点汇总 Emby 当日新入库（电影逐部、剧集按季聚合、随机横版头图），经独立企业微信应用直连推送（与 MP 通知剥离，可切复用 MP 渠道/群机器人/PushPlus），多人同一份；台账去重，洗版与多版本不误报，无新增静默。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_label = "Emby,入库,日报,企业微信,应用,群机器人,PushPlus,通知"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
@@ -274,8 +278,9 @@ class EmbyDailyDigest(_PluginBase):
         rendered = render_digest(agg, now, self._config["fold_limit"],
                                  backdrop["url"], backdrop["title"],
                                  channel=self._config["channel"])
-        channel_info = preview_channel_info(self._config["channel"],
-                                            rendered["content"])
+        channel_info = preview_channel_info(
+            self._config["channel"], rendered["content"],
+            card_description=rendered["card_description"])
         return PreviewData(
             title=rendered["title"], content=rendered["content"],
             backdrop_url=backdrop["url"],
@@ -285,7 +290,11 @@ class EmbyDailyDigest(_PluginBase):
             listing=full_listing(agg), note=note,
             channel=channel_info["channel"],
             chunk_count=channel_info["chunk_count"],
-            chunk_bytes=channel_info["chunk_bytes"])
+            chunk_bytes=channel_info["chunk_bytes"],
+            card_description=rendered["card_description"],
+            card_bytes=rendered["card_bytes"],
+            card_included=rendered["card_included"],
+            card_omitted=rendered["card_omitted"])
 
     # ---------- 主流程 ----------
 
@@ -382,7 +391,8 @@ class EmbyDailyDigest(_PluginBase):
                                    mp_post_fn=self._mp_wechat_post)
             ok, message, attempts = send_digest(
                 channel, preview.title, preview.content,
-                image_url=preview.backdrop_url)
+                image_url=preview.backdrop_url,
+                description=preview.card_description)
             if not ok:
                 state["last_error"] = f"{message}（已重试 {attempts} 次）"
                 self._record_history(state, {

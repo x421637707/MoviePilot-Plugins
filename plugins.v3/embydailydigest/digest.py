@@ -353,7 +353,95 @@ def render_digest(agg: Dict[str, Any], now: datetime, fold_limit: int = 50,
                 + f"《{group['title']}》" + (f" {detail}" if detail else "")
                 + (f"（{len(eps)}集）" if eps else ""))
         lines.extend(_fold_lines(series_lines, fold_limit, "部", channel))
-    return {"title": title, "content": "\n".join(lines)}
+    card = render_card_description(agg)
+    return {"title": title, "content": "\n".join(lines),
+            "card_description": card["description"],
+            "card_bytes": card["bytes"],
+            "card_included": card["included"],
+            "card_omitted": card["omitted"]}
+
+
+CARD_DESCRIPTION_MAX_BYTES = 512   # 企微 news 卡片 description 上限（字节）
+CARD_TITLE_MAX_BYTES = 128         # 企微 news 卡片 title 上限（字节）
+
+
+def _compact_episode_detail(group: Dict[str, Any]) -> str:
+    """剧+季精简明细：「S1 E4-6」；集号太散时退化为「S1 共81集」。"""
+    season = group.get("season")
+    season_text = f"S{season} " if season is not None else ""
+    eps = sorted(set(group.get("episodes") or []))
+    if not eps:
+        return season_text.strip()
+    ranges: List[str] = []
+    start = prev = eps[0]
+    for ep in eps[1:] + [None]:  # type: ignore[list-item]
+        if ep is not None and ep == prev + 1:
+            prev = ep
+            continue
+        ranges.append(f"E{start}" if start == prev else f"E{start}-{prev}")
+        if ep is not None:
+            start = prev = ep
+    range_text = "、".join(ranges)
+    if len(range_text.encode("utf-8")) > 24:
+        return f"{season_text}共{len(eps)}集".strip()
+    return f"{season_text}{range_text}".strip()
+
+
+def render_card_description(agg: Dict[str, Any],
+                            max_bytes: int = CARD_DESCRIPTION_MAX_BYTES
+                            ) -> Dict[str, Any]:
+    """单卡片精简版描述：首行汇总 + 每部一行，打包至 ≤512 字节。
+
+    装不下的合并标注「…其余 N 部，完整明细见插件数据页」（预留其字节，
+    必要时回退已装行）；不截断多字节字符。返回描述与装入/省略部数。
+    """
+    counts = []
+    if agg["movie_count"]:
+        counts.append(f"{agg['movie_count']} 部电影")
+    if agg["series_count"]:
+        counts.append(f"{agg['series_count']} 部剧（{agg['episode_count']} 集）")
+    summary = f"共 {'、'.join(counts) or '无新增'}"
+    detail_lines = [
+        f"《{m['title']}》" + (f"（{m['year']}）" if m.get("year") else "")
+        for m in agg["movies"]]
+    for group in agg["series"]:
+        detail = _compact_episode_detail(group)
+        detail_lines.append(f"《{group['title']}》"
+                            + (f" {detail}" if detail else ""))
+    total = len(detail_lines)
+
+    def _omit_line(omitted: int) -> str:
+        return f"…其余 {omitted} 部，完整明细见插件数据页"
+
+    def _bytes(lines: Sequence[str]) -> int:
+        return len("\n".join(lines).encode("utf-8"))
+
+    included = 0
+    lines = [summary]
+    for line in detail_lines:
+        remaining = total - included - 1
+        reserve = (_bytes([_omit_line(remaining)]) + 1) if remaining else 0
+        if _bytes(lines) + 1 + _bytes([line]) + reserve <= max_bytes:
+            lines.append(line)
+            included += 1
+        else:
+            break
+    omitted = total - included
+    while omitted and _bytes(lines + [_omit_line(omitted)]) > max_bytes \
+            and len(lines) > 1:
+        lines.pop()
+        included -= 1
+        omitted = total - included
+    if omitted:
+        lines.append(_omit_line(omitted))
+    description = "\n".join(lines)
+    if _bytes([description]) > max_bytes:
+        # 汇总行本身超限的极端情况：按字符边界硬截
+        description = description.encode("utf-8")[:max_bytes].decode(
+            "utf-8", errors="ignore")
+    return {"description": description, "included": included,
+            "omitted": omitted,
+            "bytes": len(description.encode("utf-8"))}
 
 
 def full_listing(agg: Dict[str, Any]) -> List[str]:
@@ -431,7 +519,7 @@ class PushPlusChannel:
         return requests.post(url, json=payload, timeout=20)
 
     def send(self, title: str, content: str,
-             image_url: str = "") -> Tuple[bool, str]:
+             image_url: str = "", description: str = "") -> Tuple[bool, str]:
         if not self._token:
             return False, "未配置 PushPlus token"
         payload: Dict[str, Any] = {
@@ -515,13 +603,17 @@ WECOM_APP_MAX_BYTES = 2048      # 企微应用 text/markdown 上限（UTF-8 字�
 PLAIN_HEADER = "🎬 今日入库（续 {i}/{n}）"
 
 
-def preview_channel_info(channel: str, content: str) -> Dict[str, Any]:
-    """预览用渠道信息：企微类给出分片数与每片字节数，PushPlus 单条。"""
+def preview_channel_info(channel: str, content: str,
+                         card_description: str = "") -> Dict[str, Any]:
+    """预览用渠道信息：企微应用单卡片报描述字节，其余报分片数与字节。"""
+    if channel == "wecom_app":
+        return {"channel": channel, "chunk_count": 1,
+                "chunk_bytes": [_utf8_len(card_description)]}
     if channel == "wecom_bot":
         chunks = split_markdown(content)
         return {"channel": channel, "chunk_count": len(chunks),
                 "chunk_bytes": [_utf8_len(c) for c in chunks]}
-    if channel in ("wecom_app", "mp_wechat"):
+    if channel == "mp_wechat":
         chunks = split_markdown(content, WECOM_APP_MAX_BYTES, PLAIN_HEADER)
         return {"channel": channel, "chunk_count": len(chunks),
                 "chunk_bytes": [_utf8_len(c) for c in chunks]}
@@ -596,7 +688,7 @@ class WeComChannel:
         return False, message
 
     def send(self, title: str, content: str,
-             image_url: str = "") -> Tuple[bool, str]:
+             image_url: str = "", description: str = "") -> Tuple[bool, str]:
         # image_url 已嵌在 markdown 正文首行，此处不用
         if not self._webhook:
             return False, "未配置企业微信群机器人 webhook"
@@ -619,12 +711,12 @@ WECOM_API_BASE = "https://qyapi.weixin.qq.com/cgi-bin"
 class WeComAppChannel:
     """独立企业微信应用直连（与 MoviePilot 现有通知彻底剥离）。
 
-    gettoken 缓存（提前 5 分钟过期）+ message/send；头图发 news 图文
-    卡片（标题+摘要+横版封面），明细发 text 分片（2048 字节/片，
-    兼容微信插件接收；应用 markdown 在微信侧不渲染，故不用）。
+    gettoken 缓存（提前 5 分钟过期）+ message/send；只发一条 news
+    图文卡片（标题+精简聚合明细描述≤512 字节+横版头图，1.1.1 起
+    不再另发 text 明细片；应用 markdown 在微信侧不渲染，故不用）。
     secret/access_token 只进请求参数，永不进日志/预览/异常信息
     （requests 异常字符串带完整 URL，故只报异常类型名）。
-    每片失败重试 3 次；token 失效（40001/42001）清缓存重取一次；
+    发送失败重试 3 次；token 失效（40001/42001）清缓存重取一次；
     60020 为出口 IP 不在该应用企业可信 IP 列表，报错带处置提示。
     """
 
@@ -730,41 +822,33 @@ class WeComAppChannel:
         return False, message
 
     def send(self, title: str, content: str,
-             image_url: str = "") -> Tuple[bool, str]:
+             image_url: str = "", description: str = "") -> Tuple[bool, str]:
         if not self._corp_id or not self._agent_id or not self._secret:
             return False, "未配置独立企微应用（企业 ID/AgentId/Secret）"
         if not self._agent_id.isdigit():
             return False, "企微应用 AgentId 应为数字"
-        agent_id = int(self._agent_id)
-        sent = 0
-        if image_url:
-            summary = next((line for line in content.split("\n")
-                            if line.startswith("共 ")), "")
-            description = summary.encode("utf-8")[:512].decode(
+        if not description:
+            # 兜底：从纯文本正文取汇总行（正常路径由渲染层打包描述）
+            description = next((line for line in content.split("\n")
+                                if line.startswith("共 ")), "")
+        description = description.encode(
+            "utf-8")[:CARD_DESCRIPTION_MAX_BYTES].decode(
                 "utf-8", errors="ignore")
-            ok, message = self._send_payload({
-                "touser": self._touser, "msgtype": "news",
-                "agentid": agent_id,
-                "news": {"articles": [{
-                    "title": title, "description": description,
-                    "picurl": image_url, "url": image_url}]}})
-            if not ok:
-                return False, f"企微应用头图卡片发送失败：{message}"
-            sent += 1
-            self._sleep_fn(self._pace_seconds)
-        chunks = split_markdown(content, WECOM_APP_MAX_BYTES, PLAIN_HEADER)
-        for index, chunk in enumerate(chunks, start=1):
-            if index > 1:
-                self._sleep_fn(self._pace_seconds)
-            ok, message = self._send_payload({
-                "touser": self._touser, "msgtype": "text",
-                "agentid": agent_id, "text": {"content": chunk},
-                "safe": 0, "enable_duplicate_check": 0})
-            if not ok:
-                return False, (f"企微应用第 {index}/{len(chunks)} 片"
-                               f"发送失败（已重试 3 次）：{message}")
-            sent += 1
-        return True, f"独立企微应用已发送（{sent} 条）"
+        card_title = title.encode("utf-8")[:CARD_TITLE_MAX_BYTES].decode(
+            "utf-8", errors="ignore")
+        article: Dict[str, Any] = {
+            "title": card_title, "description": description,
+            # url 必填：有头图点开看大图，无头图指向企微官网占位
+            "url": image_url or "https://work.weixin.qq.com"}
+        if image_url:
+            article["picurl"] = image_url
+        ok, message = self._send_payload({
+            "touser": self._touser, "msgtype": "news",
+            "agentid": int(self._agent_id),
+            "news": {"articles": [article]}})
+        if not ok:
+            return False, f"企微应用卡片发送失败（已重试 3 次）：{message}"
+        return True, "独立企微应用已发送（单卡片）"
 
 
 class MpWechatChannel:
@@ -783,7 +867,7 @@ class MpWechatChannel:
         self._post_fn = post_fn
 
     def send(self, title: str, content: str,
-             image_url: str = "") -> Tuple[bool, str]:
+             image_url: str = "", description: str = "") -> Tuple[bool, str]:
         if self._post_fn is None:
             return False, "MP 通知渠道不可用"
         try:
@@ -814,16 +898,18 @@ def make_channel(config: Dict[str, Any],
 
 
 def send_digest(channel: Any, title: str, content: str,
-                image_url: str = "",
+                image_url: str = "", description: str = "",
                 sleep_fn: Callable[[float], None] = time.sleep
                 ) -> Tuple[bool, str, int]:
-    """统一发送入口：自带分片重试的渠道只调一次，其余走整包重试。"""
+    """统一发送入口：自带重试的渠道只调一次，其余走整包重试。"""
     if getattr(channel, "self_retry", False):
-        ok, message = channel.send(title, content, image_url)
+        ok, message = channel.send(title, content, image_url,
+                                   description=description)
         return ok, message, 1
     message = ""
     for attempt in range(1, 4):
-        ok, message = channel.send(title, content, image_url)
+        ok, message = channel.send(title, content, image_url,
+                                   description=description)
         if ok:
             return True, message, attempt
         if attempt < 3:

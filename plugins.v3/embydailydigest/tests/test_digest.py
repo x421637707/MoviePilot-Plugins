@@ -331,9 +331,10 @@ class SplitMarkdownTest(unittest.TestCase):
         info = digest.preview_channel_info("wecom_bot", "汉" * 2000)
         self.assertGreaterEqual(info["chunk_count"], 2)
         self.assertTrue(all(b <= 4096 for b in info["chunk_bytes"]))
-        info = digest.preview_channel_info("wecom_app", "汉" * 2000)
-        self.assertGreaterEqual(info["chunk_count"], 3)
-        self.assertTrue(all(b <= 2048 for b in info["chunk_bytes"]))
+        info = digest.preview_channel_info("wecom_app", "汉" * 2000,
+                                           card_description="汉" * 100)
+        self.assertEqual(info["chunk_count"], 1)
+        self.assertEqual(info["chunk_bytes"], [300])
         info = digest.preview_channel_info("pushplus", "正文")
         self.assertEqual(info["chunk_count"], 1)
 
@@ -486,7 +487,7 @@ class WeComAppChannelTest(unittest.TestCase):
                 {"errcode": 0, "access_token": "TOK", "expires_in": 7200})),
             post_fn=post_fn, sleep_fn=lambda s: None)
 
-    def test_news_card_then_text_chunks(self):
+    def test_single_news_card_with_description(self):
         sent = []
 
         def fake_post(url, payload):
@@ -495,18 +496,31 @@ class WeComAppChannelTest(unittest.TestCase):
 
         channel = self._channel(fake_post)
         content = "🎬 今日入库 · 1月2日\n共 1 部电影\n\n【🎞 电影】\n《甲》"
-        ok, message = channel.send("🎬 今日入库 · 1月2日（1 部电影）",
-                                   content,
-                                   image_url="https://image.tmdb.org/x.jpg")
+        ok, message = channel.send(
+            "🎬 今日入库 · 1月2日（1 部电影）", content,
+            image_url="https://image.tmdb.org/x.jpg",
+            description="共 1 部电影\n《甲》（2026）")
         self.assertTrue(ok)
-        self.assertEqual([p["msgtype"] for _, p in sent], ["news", "text"])
+        self.assertEqual([p["msgtype"] for _, p in sent], ["news"])
         article = sent[0][1]["news"]["articles"][0]
         self.assertEqual(article["picurl"], "https://image.tmdb.org/x.jpg")
-        self.assertEqual(article["description"], "共 1 部电影")
-        self.assertEqual(sent[1][1]["touser"], "@all")
-        self.assertEqual(sent[1][1]["agentid"], 1000002)
+        self.assertEqual(article["url"], "https://image.tmdb.org/x.jpg")
+        self.assertEqual(article["description"], "共 1 部电影\n《甲》（2026）")
+        self.assertEqual(sent[0][1]["touser"], "@all")
+        self.assertEqual(sent[0][1]["agentid"], 1000002)
         self.assertNotIn("SECRET-VALUE", message)
         self.assertNotIn("TOK", message)
+
+    def test_single_card_without_image(self):
+        sent = []
+        channel = self._channel(
+            lambda u, p: sent.append(p) or FakeResponse({"errcode": 0}))
+        ok, _ = channel.send("标题", "共 1 部电影", description="共 1 部电影")
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 1)
+        article = sent[0]["news"]["articles"][0]
+        self.assertNotIn("picurl", article)
+        self.assertTrue(article["url"].startswith("https://"))
 
     def test_token_cached_across_sends(self):
         gets = {"n": 0}
@@ -601,6 +615,48 @@ class MpWechatChannelTest(unittest.TestCase):
     def test_unavailable(self):
         ok, _ = digest.MpWechatChannel(None).send("t", "c")
         self.assertFalse(ok)
+
+
+class CardDescriptionTest(unittest.TestCase):
+    def _agg(self, items):
+        return digest.aggregate(digest.normalize_items(items, SERIES_TMDB))
+
+    def test_compact_lines_and_summary(self):
+        items = [movie("电影甲", 1, 2025),
+                 episode("一年一度笑声大会", "s1", 1, 4, ep_end=6)]
+        card = digest.render_card_description(self._agg(items))
+        self.assertIn("共 1 部电影、1 部剧（3 集）", card["description"])
+        self.assertIn("《电影甲》（2025）", card["description"])
+        self.assertIn("《一年一度笑声大会》 S1 E4-6", card["description"])
+        self.assertEqual(card["included"], 2)
+        self.assertEqual(card["omitted"], 0)
+        self.assertLessEqual(card["bytes"], 512)
+
+    def test_packing_512_bytes_chinese_omits_rest(self):
+        items = [movie(f"中文电影标题第{i:02d}部", 100 + i) for i in range(40)]
+        card = digest.render_card_description(self._agg(items))
+        self.assertLessEqual(card["bytes"], 512)
+        self.assertEqual(card["bytes"],
+                         len(card["description"].encode("utf-8")))
+        self.assertGreater(card["omitted"], 0)
+        self.assertEqual(card["included"] + card["omitted"], 40)
+        self.assertIn(f"…其余 {card['omitted']} 部，完整明细见插件数据页",
+                      card["description"])
+        # 不截断多字节字符：每行完整可解码且无替换符
+        self.assertNotIn("\ufffd", card["description"])
+
+    def test_scattered_episodes_fallback_count(self):
+        items = [episode("散集剧", "s1", 2, ep) for ep in range(1, 60, 3)]
+        card = digest.render_card_description(self._agg(items))
+        self.assertIn("《散集剧》 S2 共20集", card["description"])
+
+    def test_render_digest_carries_card_fields(self):
+        agg = self._agg([movie("电影甲", 1, 2025)])
+        rendered = digest.render_digest(agg, datetime(2027, 1, 2),
+                                        channel="wecom_app")
+        self.assertIn("《电影甲》（2025）", rendered["card_description"])
+        self.assertLessEqual(rendered["card_bytes"], 512)
+        self.assertEqual(rendered["card_omitted"], 0)
 
 
 if __name__ == "__main__":

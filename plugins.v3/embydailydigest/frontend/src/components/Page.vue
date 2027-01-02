@@ -72,10 +72,20 @@
       <div v-if="previewData.note" class="edd-meta">{{ previewData.note }}</div>
       <div v-if="previewData.channel && previewData.channel !== 'pushplus'"
         class="edd-meta">
-        {{ previewChannelText }}：正文分 {{ previewData.chunk_count || 1 }} 片
-        （每片字节 {{ (previewData.chunk_bytes || []).join(' / ') }}）{{
-          previewData.backdrop_url && previewData.channel !== 'wecom_bot'
-            ? '，另发头图卡片/图片 1 条' : '' }}
+        <template v-if="previewData.channel === 'wecom_app'">
+          {{ previewChannelText }}：只发 1 条卡片，描述
+          {{ previewData.card_bytes || 0 }} 字节，装入
+          {{ previewData.card_included || 0 }} 部{{
+            previewData.card_omitted
+              ? `，省略 ${previewData.card_omitted} 部（完整明细见下方清单）`
+              : '' }}
+        </template>
+        <template v-else>
+          {{ previewChannelText }}：正文分 {{ previewData.chunk_count || 1 }} 片
+          （每片字节 {{ (previewData.chunk_bytes || []).join(' / ') }}）{{
+            previewData.backdrop_url && previewData.channel !== 'wecom_bot'
+              ? '，另发头图卡片/图片 1 条' : '' }}
+        </template>
       </div>
       <img v-if="previewData.backdrop_url" :src="previewData.backdrop_url"
         class="edd-backdrop" alt="日报头图" />
@@ -143,7 +153,7 @@ const channelFoot = computed(() => {
   }
 })
 const previewChannelText = computed(() => ({
-  wecom_app: '独立企微应用 text（上限 2048 字节/片）',
+  wecom_app: '独立企微应用单卡片（描述上限 512 字节）',
   mp_wechat: 'MP 企微渠道 text（宿主分片，上限 2048 字节/片）',
   wecom_bot: '群机器人 markdown_v2（上限 4096 字节/片）',
 }[previewData.value?.channel] || ''))
@@ -190,7 +200,9 @@ async function preview() {
       title: '🎬 今日入库 · 1月2日（1 部电影、1 部剧（2 集））',
       content: '## 🎬 今日入库 · 1月2日\n共 1 部电影、1 部剧（2 集）\n\n### 🎞 电影\n- 《示例电影》（2026）\n\n### 📺 剧集\n- 《示例剧集》 S01 E03–E04（2集）',
       backdrop_url: '', movie_count: 1, series_count: 1, episode_count: 2,
-      channel: 'wecom_app', chunk_count: 1, chunk_bytes: [180],
+      channel: 'wecom_app', chunk_count: 1, chunk_bytes: [96],
+      card_description: '共 1 部电影、1 部剧（2 集）\n《示例电影》（2026）\n《示例剧集》 S1 E3-4',
+      card_bytes: 96, card_included: 2, card_omitted: 0,
       listing: ['《示例电影》（2026）', '《示例剧集》 S01 E03–E04（2集）'], note: '本地预览样本',
     }
     return
