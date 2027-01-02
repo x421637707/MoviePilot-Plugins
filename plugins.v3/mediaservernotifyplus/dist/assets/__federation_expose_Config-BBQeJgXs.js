@@ -770,7 +770,7 @@ return (_ctx, _cache) => {
                 _createElementVNode("div", _hoisted_39, [
                   _createElementVNode("div", null, [
                     _createElementVNode("strong", null, "洗版对账"),
-                    _createElementVNode("span", null, "定时对比 Emby 条目文件变化识别洗版替换，默认只记日志")
+                    _createElementVNode("span", null, "定时对比 Emby 条目文件变化识别洗版替换；对账日志跟随下方「洗版汇总通知」开关")
                   ]),
                   _createVNode(_component_VSwitch, {
                     modelValue: draft.value.wash_reconcile_enabled,
@@ -799,7 +799,7 @@ return (_ctx, _cache) => {
                     }, [
                       _createElementVNode("div", null, [
                         _createElementVNode("strong", null, "洗版汇总通知"),
-                        _createElementVNode("span", null, "开启后每轮对账把洗版候选汇总成一条通知，场景沿用「已入库」的通知场景分流")
+                        _createElementVNode("span", null, "开启后每轮对账把洗版候选汇总成一条通知并记录对账日志，场景沿用「已入库」的通知场景分流；关闭后对账日志一并关闭，对账仍静默维护快照")
                       ]),
                       _createVNode(_component_VSwitch, {
                         modelValue: draft.value.wash_notify_enabled,

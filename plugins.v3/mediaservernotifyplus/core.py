@@ -313,7 +313,8 @@ class TemplateError(ValueError):
 # 洗版对账：Emby library.new 只报真新增，洗版替换已有条目文件不发
 # 事件。对账主动拉 Emby Items 与本地快照比对；3.1.14-3.1.18 只记日志
 # 观察误报率，3.1.19 起 wash_notify_enabled 开启后每轮一条汇总通知
-# （默认关，场景沿用 library_added 的 route_types 分流）。
+# （默认关，场景沿用 library_added 的 route_types 分流）；3.1.21 起
+# [wash-reconcile] 日志跟随同一开关，关则对账静默维护快照不记日志。
 WASH_LOG_PREFIX = "[wash-reconcile]"
 WASH_PAGE_SIZE = 1000
 WASH_OVERLAP_SECONDS = 300
@@ -1753,7 +1754,13 @@ class MediaServerNotifyCore:
                 return resolved
         return getattr(self, "_notification_type", None)
 
-    # 洗版对账：默认只记日志；wash_notify_enabled 开启后 candidate 汇总发一条。
+    # 洗版对账：wash_notify_enabled 开启后 candidate 汇总发一条通知；
+    # 3.1.21 起 [wash-reconcile] 日志跟随同一开关（关则全静默），
+    # 对账本身照常运行维护快照，重开通知不因快照过期爆发 candidate。
+    def _wash_log(self, message: str) -> None:
+        if getattr(self, "_wash_notify_enabled", False):
+            self._log_info(message)
+
     def _schedule_wash_reconcile(self, delay_seconds: float) -> None:
         with self._condition:
             if not (self._enabled and self._wash_enabled and self._accepting_events):
@@ -1778,7 +1785,7 @@ class MediaServerNotifyCore:
             try:
                 self._run_wash_reconcile(generation)
             except Exception as error:  # 单轮失败只记日志，不崩插件不重试
-                self._log_info(f"{WASH_LOG_PREFIX} 对账失败：{type(error).__name__}: {error}")
+                self._wash_log(f"{WASH_LOG_PREFIX} 对账失败：{type(error).__name__}: {error}")
             finally:
                 with self._condition:
                     self._wash_running = False
@@ -1794,16 +1801,16 @@ class MediaServerNotifyCore:
     def _run_wash_reconcile(self, generation: int) -> None:
         servers = self._wash_servers()
         if not servers:
-            self._log_info(f"{WASH_LOG_PREFIX} 无可用 Emby 服务器，跳过本轮")
+            self._wash_log(f"{WASH_LOG_PREFIX} 无可用 Emby 服务器，跳过本轮")
             return
         state = self._wash_state_load()
         if not isinstance(state, dict) or not isinstance(state.get("servers"), dict):
             if state is not None:
-                self._log_info(f"{WASH_LOG_PREFIX} 快照损坏或格式不符，重建基线")
+                self._wash_log(f"{WASH_LOG_PREFIX} 快照损坏或格式不符，重建基线")
             state = {"version": WASH_STATE_VERSION, "servers": {}}
         elif int(state.get("version") or 1) < WASH_STATE_VERSION:
             # 旧快照无第二键，增量无法匹配洗版新 Id，重建基线补齐。
-            self._log_info(f"{WASH_LOG_PREFIX} 快照版本升级，重建基线补第二键")
+            self._wash_log(f"{WASH_LOG_PREFIX} 快照版本升级，重建基线补第二键")
             state = {"version": WASH_STATE_VERSION, "servers": {}}
         changed = False
         for server_name in servers:
@@ -1822,7 +1829,7 @@ class MediaServerNotifyCore:
                     if server_state is None:
                         continue
             except Exception as error:
-                self._log_info(
+                self._wash_log(
                     f"{WASH_LOG_PREFIX} server={server_name} 对账失败："
                     f"{type(error).__name__}: {error}")
                 continue
@@ -1868,7 +1875,7 @@ class MediaServerNotifyCore:
         path_cov, size_cov = self._wash_field_coverage(items)
         if items and (path_cov < 0.5 or size_cov < 0.5):
             # 字段不足以区分洗版与刷新时拒绝假对账，不保存基线。
-            self._log_info(
+            self._wash_log(
                 f"{WASH_LOG_PREFIX} server={server_name} 基线中止：字段覆盖不足 "
                 f"path={path_cov:.2f} size={size_cov:.2f} items={len(items)}")
             return None
@@ -1882,7 +1889,7 @@ class MediaServerNotifyCore:
             snapshot[item_id] = entry
             max_modified = max(max_modified, entry["d"])
         watermark = max_modified or run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        self._log_info(
+        self._wash_log(
             f"{WASH_LOG_PREFIX} server={server_name} 基线建立 items={len(snapshot)} "
             f"path_cov={path_cov:.2f} size_cov={size_cov:.2f} "
             f"elapsed={time.monotonic() - started:.1f}s watermark={watermark}")
@@ -1982,18 +1989,18 @@ class MediaServerNotifyCore:
             max_modified, run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")) \
             if items else run_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
         for line in candidate_lines:
-            self._log_info(line)
+            self._wash_log(line)
         for line in noise_lines:
-            self._log_info(line)
+            self._wash_log(line)
         if counts["noise"] > len(noise_lines):
-            self._log_info(
+            self._wash_log(
                 f"{WASH_LOG_PREFIX} noise 明细已截断 "
                 f"shown={len(noise_lines)} total={counts['noise']}")
         if counts["candidate"] > len(candidate_lines):
-            self._log_info(
+            self._wash_log(
                 f"{WASH_LOG_PREFIX} candidate 明细已截断 "
                 f"shown={len(candidate_lines)} total={counts['candidate']}")
-        self._log_info(
+        self._wash_log(
             f"{WASH_LOG_PREFIX} server={server_name} 汇总 "
             f"candidate={counts['candidate']} noise={counts['noise']} "
             f"new={counts['new']} unchanged={counts['unchanged']} "
@@ -2046,11 +2053,11 @@ class MediaServerNotifyCore:
                 text="\n".join(lines),
                 image=DEFAULT_NOTIFICATION_IMAGE,
             )
-            self._log_info(
+            self._wash_log(
                 f"{WASH_LOG_PREFIX} 洗版汇总通知已发送 server={server_name} "
                 f"items={len(details)}")
         except Exception as error:
-            self._log_info(
+            self._wash_log(
                 f"{WASH_LOG_PREFIX} 洗版汇总通知发送失败 server={server_name} "
                 f"items={len(details)}：{type(error).__name__}: {error}")
 

@@ -830,8 +830,11 @@ class WashStubPlugin(RouteStubPlugin):
 class WashReconcileTest(unittest.TestCase):
     def make_plugin(self, pages, config=None):
         plugin = WashStubPlugin(pages)
+        # 3.1.21 起 [wash-reconcile] 日志跟随 wash_notify_enabled，
+        # 断言日志的对账用例默认开开关（candidate 时会发汇总通知）。
         plugin.init_plugin(config or {"enabled": True,
-                                      "wash_reconcile_enabled": False})
+                                      "wash_reconcile_enabled": False,
+                                      "wash_notify_enabled": True})
         plugin.infos = []
         return plugin
 
@@ -888,7 +891,7 @@ class WashReconcileTest(unittest.TestCase):
         plugin.run_round()
         plugin.run_round()
         self.assertEqual(plugin.sent, [])
-        summary = [line for line in plugin.infos if "汇总" in line]
+        summary = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=0 noise=1", summary[0])
         noise = [line for line in plugin.infos if "noise server=" in line]
         self.assertEqual(len(noise), 1)
@@ -920,8 +923,8 @@ class WashReconcileTest(unittest.TestCase):
         plugin.run_round()
         first_watermark = plugin.saved_state["servers"]["家庭媒体库"]["watermark"]
         plugin.run_round()
-        self.assertEqual(plugin.sent, [])
-        summary = [line for line in plugin.infos if "汇总" in line]
+        self.assertEqual(len(plugin.sent), 1)  # candidate=1 发汇总
+        summary = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertEqual(len(summary), 1)
         self.assertIn("candidate=1 noise=1 new=1", summary[0])
         candidate = [line for line in plugin.infos if "candidate server=" in line]
@@ -962,12 +965,13 @@ class WashReconcileTest(unittest.TestCase):
         plugin = self.make_plugin([baseline, washed])
         plugin.run_round()
         plugin.run_round()
-        summary = [line for line in plugin.infos if "汇总" in line]
+        summary = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=3 noise=0 new=0", summary[0])
         candidate = [line for line in plugin.infos if "candidate server=" in line]
         self.assertEqual(len(candidate), 3)
         self.assertIn("via=key", candidate[0])
         self.assertIn("S01E01.1080p.mkv->S01E01.2160p.mkv", candidate[0])
+        self.assertEqual(len(plugin.sent), 1)  # candidate=3 发汇总
         state = plugin.saved_state["servers"]["家庭媒体库"]
         self.assertTrue(state["items"]["old-1"].get("x"))  # superseded 宽限
         self.assertEqual(plugin.saved_state["version"], 2)
@@ -983,7 +987,7 @@ class WashReconcileTest(unittest.TestCase):
         ])
         plugin.run_round()
         plugin.run_round()
-        summary = [line for line in plugin.infos if "汇总" in line]
+        summary = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=0 noise=0 new=2", summary[0])
 
     def test_second_key_multi_version_coexist_not_candidate(self):
@@ -996,7 +1000,7 @@ class WashReconcileTest(unittest.TestCase):
         ])
         plugin.run_round()
         plugin.run_round()
-        summary = [line for line in plugin.infos if "汇总" in line]
+        summary = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=0 noise=0 new=1", summary[0])
 
     def test_superseded_grace_readd_old_file_not_candidate(self):
@@ -1012,7 +1016,7 @@ class WashReconcileTest(unittest.TestCase):
         plugin.run_round()
         plugin.run_round()
         plugin.run_round()
-        summaries = [line for line in plugin.infos if "汇总" in line]
+        summaries = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=1", summaries[0])
         self.assertIn("candidate=0", summaries[1])
         state = plugin.saved_state["servers"]["家庭媒体库"]
@@ -1040,7 +1044,7 @@ class WashReconcileTest(unittest.TestCase):
         self.assertEqual(state["items"]["ep-1"]["s"], 1000)  # 待定保留
         self.assertEqual(state["items"]["ep-1"].get("pz"), 1)
         plugin.run_round()
-        summaries = [line for line in plugin.infos if "汇总" in line]
+        summaries = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=0 noise=1", summaries[0])
         self.assertIn("candidate=1", summaries[1])
         candidate = [line for line in plugin.infos if "candidate server=" in line]
@@ -1054,7 +1058,7 @@ class WashReconcileTest(unittest.TestCase):
         plugin2.run_round()
         plugin2.run_round()
         plugin2.run_round()
-        summaries2 = [line for line in plugin2.infos if "汇总" in line]
+        summaries2 = [line for line in plugin2.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=0 noise=1", summaries2[1])
 
     def test_movie_second_key_tmdb(self):
@@ -1072,7 +1076,7 @@ class WashReconcileTest(unittest.TestCase):
         plugin = self.make_plugin([[movie], [washed]])
         plugin.run_round()
         plugin.run_round()
-        summary = [line for line in plugin.infos if "汇总" in line]
+        summary = [line for line in plugin.infos if " 汇总 candidate=" in line]
         self.assertIn("candidate=1 noise=0 new=0", summary[0])
 
     def test_old_snapshot_version_rebuilds_baseline(self):
@@ -1110,7 +1114,9 @@ class WashReconcileTest(unittest.TestCase):
         plugin = self._wash_notify_plugin([baseline, washed], notify=False)
         plugin.run_round(); plugin.run_round()
         self.assertEqual(plugin.sent, [])
-        self.assertTrue(any("candidate=2" in line for line in plugin.infos))
+        # 3.1.21：开关关时 [wash-reconcile] 日志一并关闭。
+        self.assertEqual(
+            [line for line in plugin.infos if "[wash-reconcile]" in line], [])
 
     def test_wash_notify_on_sends_one_summary_via_library_added_route(self):
         baseline, washed = self._baseline_and_wash()
@@ -1141,6 +1147,59 @@ class WashReconcileTest(unittest.TestCase):
         self.assertTrue(any("洗版汇总通知发送失败" in line
                             for line in plugin.infos))
         self.assertIsNotNone(plugin.saved_state)
+
+    # ---- 3.1.21 洗版日志跟随通知开关 ----
+    def test_wash_log_off_silent_but_snapshot_updates(self):
+        baseline, washed = self._baseline_and_wash()
+        plugin = self._wash_notify_plugin([baseline, washed], notify=False)
+        plugin.run_round(); plugin.run_round()
+        self.assertEqual(plugin.sent, [])
+        self.assertEqual(
+            [line for line in plugin.infos if "[wash-reconcile]" in line], [])
+        # 对账照常维护快照：洗版新条目已入快照、水位已推进。
+        state = plugin.saved_state["servers"]["家庭媒体库"]
+        self.assertIn("new-1", state["items"])
+        self.assertIn("new-2", state["items"])
+        self.assertTrue(state["items"]["old-1"].get("x"))  # superseded
+        self.assertTrue(state["watermark"])
+
+    def test_wash_log_on_logs_as_before(self):
+        baseline, washed = self._baseline_and_wash()
+        plugin = self._wash_notify_plugin([baseline, washed], notify=True)
+        plugin.run_round(); plugin.run_round()
+        wash_lines = [line for line in plugin.infos
+                      if "[wash-reconcile]" in line]
+        self.assertTrue(any("基线建立" in line for line in wash_lines))
+        self.assertTrue(any("candidate=2" in line for line in wash_lines))
+        self.assertTrue(any("洗版汇总通知已发送" in line
+                            for line in wash_lines))
+        self.assertEqual(len(plugin.sent), 1)
+
+    def test_wash_log_hot_toggle_follows_switch(self):
+        baseline, washed = self._baseline_and_wash()
+        plugin = self._wash_notify_plugin([baseline], notify=True)
+        plugin.run_round()
+        self.assertTrue(any("[wash-reconcile]" in line
+                            for line in plugin.infos))
+        # 热关：init_plugin 更新开关后下一轮零日志、不发通知。
+        plugin.init_plugin({"enabled": True,
+                            "wash_reconcile_enabled": False,
+                            "wash_notify_enabled": False})
+        plugin.infos = []; plugin.sent = []
+        plugin.pages.append(washed)
+        plugin.run_round()
+        self.assertEqual(plugin.sent, [])
+        self.assertEqual(
+            [line for line in plugin.infos if "[wash-reconcile]" in line], [])
+        # 热开：日志恢复（overlap 重抓同批判 noise/unchanged 仍记汇总）。
+        plugin.init_plugin({"enabled": True,
+                            "wash_reconcile_enabled": False,
+                            "wash_notify_enabled": True})
+        plugin.infos = []
+        plugin.pages.append(list(washed))
+        plugin.run_round()
+        self.assertTrue(any("[wash-reconcile]" in line and " 汇总 candidate=" in line
+                            for line in plugin.infos))
 
     def test_wash_notify_config_roundtrip(self):
         plugin = WashStubPlugin([])

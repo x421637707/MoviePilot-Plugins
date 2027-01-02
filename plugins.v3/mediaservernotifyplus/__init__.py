@@ -27,7 +27,7 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
     plugin_name = "媒体库通知（X魔改版）"
     plugin_desc = "可自定义字段的媒体服务器通知；播放通知封面改为优先使用该集截图，取不到时回退整剧横图/海报。基于 changzhanghs 上游魔改"
     plugin_icon = "mediaplay.png"
-    plugin_version = "3.1.20"
+    plugin_version = "3.1.21"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
     plugin_config_prefix = "mediaservernotifyplus_"
@@ -294,7 +294,9 @@ class MediaServerNotifyPlus(MediaServerNotifyCore, _PluginBase):
             with path.open("r", encoding="utf-8") as handle:
                 return json.load(handle)
         except Exception as error:
-            logger.info(f"[wash-reconcile] 快照读取失败，重建基线：{error}")
+            # 日志跟随 wash_notify_enabled（core._wash_log 门控）；
+            # 开关状态未初始化时默认关、静默重建基线。
+            self._wash_log(f"[wash-reconcile] 快照读取失败，重建基线：{error}")
             return {"corrupt": True}
 
     @staticmethod
