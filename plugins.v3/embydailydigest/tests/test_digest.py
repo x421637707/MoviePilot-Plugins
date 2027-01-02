@@ -226,9 +226,6 @@ class PushPlusTest(unittest.TestCase):
         self.assertEqual(attempts, 3)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DecideActionTest(unittest.TestCase):
     def test_empty_silent(self):
@@ -238,3 +235,373 @@ class DecideActionTest(unittest.TestCase):
         self.assertEqual(digest.decide_action(201, 200), "blocked")
         self.assertEqual(digest.decide_action(201, 0), "send")
         self.assertEqual(digest.decide_action(200, 200), "send")
+
+
+class WeComConfigTest(unittest.TestCase):
+    def test_default_channel_wecom_app(self):
+        cfg = digest.normalize_config(None)
+        self.assertEqual(cfg["channel"], "wecom_app")
+        self.assertEqual(cfg["wecom_webhook"], "")
+        self.assertEqual(cfg["wecom_touser"], "@all")
+        self.assertEqual(cfg["wecom_secret"], "")
+
+    def test_channel_switch_and_invalid_fallback(self):
+        self.assertEqual(
+            digest.normalize_config({"channel": "pushplus"})["channel"],
+            "pushplus")
+        self.assertEqual(
+            digest.normalize_config({"channel": "bogus"})["channel"], "wecom_app")
+        # 旧配置（无 channel 字段）默认独立企微应用，PushPlus 字段保留
+        cfg = digest.normalize_config({"pushplus_token": "t"})
+        self.assertEqual(cfg["channel"], "wecom_app")
+        # 开发期旧值 wecom 映射群机器人
+        self.assertEqual(
+            digest.normalize_config({"channel": "wecom"})["channel"],
+            "wecom_bot")
+        self.assertEqual(cfg["pushplus_token"], "t")
+
+    def test_make_channel(self):
+        self.assertIsInstance(
+            digest.make_channel({"channel": "wecom_bot",
+                                 "wecom_webhook": "k"}),
+            digest.WeComChannel)
+        self.assertIsInstance(
+            digest.make_channel({"channel": "wecom_app"}),
+            digest.WeComAppChannel)
+        self.assertIsInstance(
+            digest.make_channel({"channel": "mp_wechat"},
+                                mp_post_fn=lambda **kw: None),
+            digest.MpWechatChannel)
+        self.assertIsInstance(
+            digest.make_channel({"channel": "pushplus",
+                                 "pushplus_token": "t"}),
+            digest.PushPlusChannel)
+
+
+class WeComRenderTest(unittest.TestCase):
+    def test_wecom_fold_omits_rest_with_count(self):
+        items = [movie(f"片{i:02d}", 100 + i) for i in range(60)]
+        agg = digest.aggregate(digest.normalize_items(items, SERIES_TMDB))
+        content = digest.render_digest(
+            agg, datetime(2027, 1, 2), fold_limit=50, channel="wecom_bot",
+            backdrop_url="https://image.tmdb.org/t/p/w1280/x.jpg",
+            backdrop_title="片00")["content"]
+        self.assertTrue(content.startswith(
+            "![片00](https://image.tmdb.org/t/p/w1280/x.jpg)"))
+        self.assertIn("…其余 10 部未列出", content)
+        self.assertEqual(content.count("- 《片"), 50)
+        # PushPlus 口径不变
+        pp = digest.render_digest(agg, datetime(2027, 1, 2), fold_limit=50,
+                                  channel="pushplus")["content"]
+        self.assertIn("…等共 60 部", pp)
+
+
+class SplitMarkdownTest(unittest.TestCase):
+    def test_short_content_single_chunk(self):
+        self.assertEqual(digest.split_markdown("## 标题\n- 《甲》"),
+                         ["## 标题\n- 《甲》"])
+
+    def test_split_by_bytes_chinese(self):
+        lines = [f"- 《中文电影标题{i:03d}》 （2026）" for i in range(300)]
+        content = "## 🎬 今日入库\n" + "\n".join(lines)
+        chunks = digest.split_markdown(content)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk.encode("utf-8")), 4096)
+        # 续片带小标题，首片不带；不截断单行（每行完整出现）
+        self.assertNotIn("（续", chunks[0])
+        for i, chunk in enumerate(chunks[1:], start=2):
+            self.assertTrue(chunk.startswith(
+                f"### 🎬 今日入库（续 {i}/{len(chunks)}）\n"))
+        joined = "\n".join(chunks)
+        for line in lines:
+            self.assertIn(line, joined)
+
+    def test_boundary_exact_4096(self):
+        content = "汉" * 1365 + "a"          # 1365*3+1 = 4096 字节
+        self.assertEqual(len(content.encode("utf-8")), 4096)
+        self.assertEqual(len(digest.split_markdown(content)), 1)
+        over = content + "\n- 《乙》"
+        chunks = digest.split_markdown(over)
+        self.assertEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk.encode("utf-8")), 4096)
+
+    def test_preview_channel_info(self):
+        info = digest.preview_channel_info("wecom_bot", "汉" * 2000)
+        self.assertGreaterEqual(info["chunk_count"], 2)
+        self.assertTrue(all(b <= 4096 for b in info["chunk_bytes"]))
+        info = digest.preview_channel_info("wecom_app", "汉" * 2000)
+        self.assertGreaterEqual(info["chunk_count"], 3)
+        self.assertTrue(all(b <= 2048 for b in info["chunk_bytes"]))
+        info = digest.preview_channel_info("pushplus", "正文")
+        self.assertEqual(info["chunk_count"], 1)
+
+
+class WeComChannelTest(unittest.TestCase):
+    WEBHOOK = ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send"
+               "?key=SECRET-KEY-123")
+
+    def test_send_markdown_v2_payload(self):
+        captured = {}
+
+        def fake_post(url, payload):
+            captured["url"] = url
+            captured["payload"] = payload
+            return FakeResponse({"errcode": 0, "errmsg": "ok"})
+
+        channel = digest.WeComChannel(self.WEBHOOK, post_fn=fake_post,
+                                      sleep_fn=lambda s: None)
+        ok, message = channel.send("标题", "## 正文\n- 《甲》")
+        self.assertTrue(ok)
+        self.assertEqual(captured["url"], self.WEBHOOK)
+        self.assertEqual(captured["payload"]["msgtype"], "markdown_v2")
+        self.assertEqual(
+            captured["payload"]["markdown_v2"]["content"], "## 正文\n- 《甲》")
+        self.assertNotIn("SECRET-KEY-123", message)
+
+    def test_bare_key_accepted(self):
+        captured = {}
+        channel = digest.WeComChannel(
+            "onlykey",
+            post_fn=lambda u, p: captured.update(url=u) or FakeResponse(
+                {"errcode": 0}),
+            sleep_fn=lambda s: None)
+        ok, _ = channel.send("t", "c")
+        self.assertTrue(ok)
+        self.assertEqual(
+            captured["url"],
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=onlykey")
+
+    def test_failure_no_webhook_leak(self):
+        channel = digest.WeComChannel(
+            self.WEBHOOK,
+            post_fn=lambda u, p: FakeResponse(
+                {"errcode": 93000, "errmsg": "invalid webhook url"}),
+            sleep_fn=lambda s: None)
+        ok, message = channel.send("t", "c")
+        self.assertFalse(ok)
+        self.assertIn("93000", message)
+        self.assertNotIn("SECRET-KEY-123", message)
+        self.assertNotIn("qyapi", message)
+
+    def test_exception_no_webhook_leak(self):
+        def boom(url, payload):
+            raise ConnectionError(f"failed {url}")
+
+        channel = digest.WeComChannel(self.WEBHOOK, post_fn=boom,
+                                      sleep_fn=lambda s: None)
+        ok, message = channel.send("t", "c")
+        self.assertFalse(ok)
+        self.assertNotIn("SECRET-KEY-123", message)
+        self.assertNotIn("qyapi", message)
+
+    def test_unconfigured_and_http_rejected(self):
+        ok, message = digest.WeComChannel("").send("t", "c")
+        self.assertFalse(ok)
+        self.assertIn("未配置", message)
+        ok, _ = digest.WeComChannel(
+            "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x",
+            post_fn=lambda u, p: FakeResponse({"errcode": 0})).send("t", "c")
+        self.assertFalse(ok)
+
+    def test_multi_chunk_pace_and_retry_per_chunk(self):
+        calls = {"n": 0}
+        sleeps = []
+
+        def flaky(url, payload):
+            calls["n"] += 1
+            if calls["n"] == 2:      # 第二片首次失败，重试后成功
+                return FakeResponse({"errcode": 45009, "errmsg": "freq"})
+            return FakeResponse({"errcode": 0})
+
+        channel = digest.WeComChannel(self.WEBHOOK, post_fn=flaky,
+                                      sleep_fn=sleeps.append)
+        content = "\n".join(f"- 《中文电影{i:03d}》" for i in range(300))
+        ok, message = channel.send("t", content)
+        self.assertTrue(ok)
+        chunks = digest.split_markdown(content)
+        self.assertEqual(calls["n"], len(chunks) + 1)   # 多一次重试
+        self.assertIn(3.1, sleeps)                      # 片间隔守限频
+        self.assertIn(f"{len(chunks)} 片", message)
+
+    def test_chunk_failure_stops_and_reports(self):
+        calls = {"n": 0}
+
+        def fail_second(url, payload):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return FakeResponse({"errcode": 0})
+            return FakeResponse({"errcode": 93000, "errmsg": "bad"})
+
+        channel = digest.WeComChannel(self.WEBHOOK, post_fn=fail_second,
+                                      sleep_fn=lambda s: None)
+        content = "\n".join(f"- 《中文电影{i:03d}》" for i in range(300))
+        ok, message = channel.send("t", content)
+        self.assertFalse(ok)
+        self.assertIn("第 2/", message)
+        # 第二片重试 3 次后停，不再发后续片
+        self.assertEqual(calls["n"], 1 + 3)
+
+    def test_send_digest_no_whole_retry_for_wecom(self):
+        calls = {"n": 0}
+
+        def always_fail(url, payload):
+            calls["n"] += 1
+            return FakeResponse({"errcode": 93000, "errmsg": "bad"})
+
+        channel = digest.WeComChannel(self.WEBHOOK, post_fn=always_fail,
+                                      sleep_fn=lambda s: None)
+        ok, _, attempts = digest.send_digest(
+            channel, "t", "c", sleep_fn=lambda s: None)
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(calls["n"], 3)     # 只有片内 3 次，不整包重发
+
+
+
+class PlainRenderTest(unittest.TestCase):
+    def test_wecom_app_plain_no_markdown_no_image_embed(self):
+        items = [movie("电影甲", 1, 2025), episode("剧A", "s1", 2, 5)]
+        agg = digest.aggregate(digest.normalize_items(items, SERIES_TMDB))
+        content = digest.render_digest(
+            agg, datetime(2027, 1, 2), channel="wecom_app",
+            backdrop_url="https://image.tmdb.org/t/p/w1280/x.jpg",
+            backdrop_title="电影甲")["content"]
+        self.assertNotIn("![", content)
+        self.assertNotIn("##", content)
+        self.assertIn("【🎞 电影】", content)
+        self.assertIn("《电影甲》（2025）", content)
+        self.assertIn("《剧A》 S02 E05（1集）", content)
+
+
+class WeComAppChannelTest(unittest.TestCase):
+    def setUp(self):
+        digest.WeComAppChannel._token_cache.clear()
+
+    def _channel(self, post_fn, get_fn=None):
+        return digest.WeComAppChannel(
+            "corpX", "1000002", "SECRET-VALUE", "@all",
+            get_fn=get_fn or (lambda u, p: FakeResponse(
+                {"errcode": 0, "access_token": "TOK", "expires_in": 7200})),
+            post_fn=post_fn, sleep_fn=lambda s: None)
+
+    def test_news_card_then_text_chunks(self):
+        sent = []
+
+        def fake_post(url, payload):
+            sent.append((url, payload))
+            return FakeResponse({"errcode": 0, "invaliduser": ""})
+
+        channel = self._channel(fake_post)
+        content = "🎬 今日入库 · 1月2日\n共 1 部电影\n\n【🎞 电影】\n《甲》"
+        ok, message = channel.send("🎬 今日入库 · 1月2日（1 部电影）",
+                                   content,
+                                   image_url="https://image.tmdb.org/x.jpg")
+        self.assertTrue(ok)
+        self.assertEqual([p["msgtype"] for _, p in sent], ["news", "text"])
+        article = sent[0][1]["news"]["articles"][0]
+        self.assertEqual(article["picurl"], "https://image.tmdb.org/x.jpg")
+        self.assertEqual(article["description"], "共 1 部电影")
+        self.assertEqual(sent[1][1]["touser"], "@all")
+        self.assertEqual(sent[1][1]["agentid"], 1000002)
+        self.assertNotIn("SECRET-VALUE", message)
+        self.assertNotIn("TOK", message)
+
+    def test_token_cached_across_sends(self):
+        gets = {"n": 0}
+
+        def fake_get(url, params):
+            gets["n"] += 1
+            self.assertEqual(params["corpid"], "corpX")
+            return FakeResponse({"errcode": 0, "access_token": "TOK",
+                                 "expires_in": 7200})
+
+        channel = self._channel(
+            lambda u, p: FakeResponse({"errcode": 0}), get_fn=fake_get)
+        self.assertTrue(channel.send("t", "c")[0])
+        self.assertTrue(channel.send("t", "c")[0])
+        self.assertEqual(gets["n"], 1)
+
+    def test_trusted_ip_60020_hint_no_retry_no_leak(self):
+        calls = {"n": 0}
+
+        def fake_post(url, payload):
+            calls["n"] += 1
+            return FakeResponse(
+                {"errcode": 60020,
+                 "errmsg": "not allow to access from your ip, "
+                           "hint: [1.2.3.4]"})
+
+        ok, message = self._channel(fake_post).send("t", "c")
+        self.assertFalse(ok)
+        self.assertIn("60020", message)
+        self.assertIn("企业可信 IP", message)
+        self.assertEqual(calls["n"], 1)
+        self.assertNotIn("SECRET-VALUE", message)
+
+    def test_token_expired_refetch(self):
+        gets = {"n": 0}
+        posts = {"n": 0}
+
+        def fake_get(url, params):
+            gets["n"] += 1
+            return FakeResponse({"errcode": 0,
+                                 "access_token": f"TOK{gets['n']}",
+                                 "expires_in": 7200})
+
+        def fake_post(url, payload):
+            posts["n"] += 1
+            if posts["n"] == 1:
+                return FakeResponse({"errcode": 42001,
+                                     "errmsg": "access_token expired"})
+            return FakeResponse({"errcode": 0})
+
+        ok, _ = self._channel(fake_post, get_fn=fake_get).send("t", "c")
+        self.assertTrue(ok)
+        self.assertEqual(gets["n"], 2)
+        self.assertEqual(posts["n"], 2)
+
+    def test_invaliduser_is_failure(self):
+        channel = self._channel(lambda u, p: FakeResponse(
+            {"errcode": 0, "invaliduser": "zhangsan"}))
+        ok, message = channel.send("t", "c")
+        self.assertFalse(ok)
+        self.assertIn("zhangsan", message)
+
+    def test_unconfigured_and_bad_agent(self):
+        ok, message = digest.WeComAppChannel("", "", "").send("t", "c")
+        self.assertFalse(ok)
+        self.assertIn("未配置", message)
+        ok, _ = digest.WeComAppChannel("c", "abc", "s").send("t", "c")
+        self.assertFalse(ok)
+
+    def test_exception_no_secret_leak(self):
+        def boom(url, payload):
+            raise ConnectionError(f"failed {url} SECRET-VALUE")
+
+        ok, message = self._channel(boom).send("t", "c")
+        self.assertFalse(ok)
+        self.assertNotIn("SECRET-VALUE", message)
+        self.assertNotIn("TOK", message)
+
+
+class MpWechatChannelTest(unittest.TestCase):
+    def test_post_fn_called_with_image(self):
+        captured = {}
+        channel = digest.MpWechatChannel(
+            post_fn=lambda **kw: captured.update(kw))
+        ok, message = channel.send("标题", "正文",
+                                   image_url="https://image.tmdb.org/x.jpg")
+        self.assertTrue(ok)
+        self.assertEqual(captured["title"], "标题")
+        self.assertTrue(captured["native_image"])
+        self.assertIn("无投递确认", message)
+
+    def test_unavailable(self):
+        ok, _ = digest.MpWechatChannel(None).send("t", "c")
+        self.assertFalse(ok)
+
+
+if __name__ == "__main__":
+    unittest.main()

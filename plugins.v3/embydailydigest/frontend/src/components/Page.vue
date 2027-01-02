@@ -51,9 +51,9 @@
         <div class="edd-stat-foot">{{ status.server || 'Emby' }}</div>
       </div>
       <div class="edd-statcard">
-        <div class="edd-stat-label">PushPlus</div>
-        <div class="edd-stat-value edd-stat-time">{{ config.has_token ? '已配置' : '未配置' }}</div>
-        <div class="edd-stat-foot">{{ config.pushplus_topic ? '群组模式' : '未填群组编码' }}</div>
+        <div class="edd-stat-label">投送渠道</div>
+        <div class="edd-stat-value edd-stat-time">{{ channelLabel }}</div>
+        <div class="edd-stat-foot">{{ channelFoot }}</div>
       </div>
     </div>
 
@@ -70,6 +70,13 @@
     <div v-if="previewData" class="edd-card">
       <div class="edd-section-title">{{ previewData.title }}</div>
       <div v-if="previewData.note" class="edd-meta">{{ previewData.note }}</div>
+      <div v-if="previewData.channel && previewData.channel !== 'pushplus'"
+        class="edd-meta">
+        {{ previewChannelText }}：正文分 {{ previewData.chunk_count || 1 }} 片
+        （每片字节 {{ (previewData.chunk_bytes || []).join(' / ') }}）{{
+          previewData.backdrop_url && previewData.channel !== 'wecom_bot'
+            ? '，另发头图卡片/图片 1 条' : '' }}
+      </div>
       <img v-if="previewData.backdrop_url" :src="previewData.backdrop_url"
         class="edd-backdrop" alt="日报头图" />
       <pre class="edd-pre">{{ previewData.content }}</pre>
@@ -94,8 +101,8 @@
       </div>
     </div>
     <div v-else class="edd-empty">
-      还没有推送记录。启用并填好 PushPlus token 与群组编码后，
-      每天 {{ config.push_time || '22:00' }} 汇总当日新入库推送到微信；
+      还没有推送记录。启用并填好独立企微应用配置后，
+      每天 {{ config.push_time || '22:00' }} 汇总当日新入库推送到群；
       首次运行先登记现有全库基线，之后只报新入库。
     </div>
   </div>
@@ -118,9 +125,31 @@ const notice = ref('')
 const status = ref({})
 const previewData = ref(null)
 const config = computed(() => status.value.config || {})
+const channelLabel = computed(() => ({
+  wecom_app: '独立企微应用', mp_wechat: '复用 MP 通知',
+  wecom_bot: '群机器人', pushplus: 'PushPlus 群组',
+}[config.value.channel] || '独立企微应用'))
+const channelFoot = computed(() => {
+  switch (config.value.channel) {
+    case 'mp_wechat': return '走 MP 场景开关与绑定'
+    case 'wecom_bot':
+      return config.value.has_webhook ? 'webhook 已配置' : 'webhook 未配置'
+    case 'pushplus':
+      return config.value.has_token
+        ? (config.value.pushplus_topic ? 'token 已配置 · 群组模式' : 'token 已配置 · 未填群组编码')
+        : 'token 未配置'
+    default:
+      return config.value.has_secret ? '应用凭据已配置' : '应用凭据未配置'
+  }
+})
+const previewChannelText = computed(() => ({
+  wecom_app: '独立企微应用 text（上限 2048 字节/片）',
+  mp_wechat: 'MP 企微渠道 text（宿主分片，上限 2048 字节/片）',
+  wecom_bot: '群机器人 markdown_v2（上限 4096 字节/片）',
+}[previewData.value?.channel] || ''))
 
 const mockStatus = {
-  config: { enabled: true, push_time: '22:00', libraries: ['1', '2'], has_token: true, pushplus_topic: 'demo' },
+  config: { enabled: true, push_time: '22:00', libraries: ['1', '2'], channel: 'wecom_app', has_secret: true, has_webhook: false, has_token: false, pushplus_topic: '' },
   libraries: [{ id: '1', name: '电影' }, { id: '2', name: '国产剧集' }, { id: '3', name: 'NSFW' }],
   server: 'Emby', baseline_done: true, ledger_count: 35201,
   last_push_at: '2027-01-01 22:00:03', last_error: '',
@@ -161,6 +190,7 @@ async function preview() {
       title: '🎬 今日入库 · 1月2日（1 部电影、1 部剧（2 集））',
       content: '## 🎬 今日入库 · 1月2日\n共 1 部电影、1 部剧（2 集）\n\n### 🎞 电影\n- 《示例电影》（2026）\n\n### 📺 剧集\n- 《示例剧集》 S01 E03–E04（2集）',
       backdrop_url: '', movie_count: 1, series_count: 1, episode_count: 2,
+      channel: 'wecom_app', chunk_count: 1, chunk_bytes: [180],
       listing: ['《示例电影》（2026）', '《示例剧集》 S01 E03–E04（2集）'], note: '本地预览样本',
     }
     return

@@ -1,8 +1,9 @@
-"""入库日报：每天定点把 Emby 当日新入库汇总推送到个人微信（PushPlus 群组）。
+"""入库日报：每天定点把 Emby 当日新入库汇总推送到企业微信。
 
 定点查 Emby 已选媒体库，与已推送台账 diff 出真新入库（洗版/多版本/
 整库重建不误报），剧集按剧+季聚合，随机抽一部 TMDB 横版 backdrop
-作头图，经 PushPlus 群组发给所有订阅成员（同一份内容）。
+作头图，经独立企业微信应用直连发送（与 MP 现有通知剥离，多人同一份；
+亦可切复用 MP 通知渠道、群机器人 webhook 或 PushPlus 群组）。
 首次运行先把现存全库登记为基线，之后只报基线之后的新入库；
 新纳入范围的媒体库同样先静默登记基线，不把存量当新入库刷屏。
 """
@@ -19,16 +20,16 @@ from pydantic import BaseModel, Field
 
 from app.chain.tmdb import TmdbChain
 from app.schemas import Response
-from app.schemas.types import MediaType
+from app.schemas.types import MediaType, MessageType, NotificationChannel
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.sdk.services import MediaServerHelper
 
 from .digest import (
-    DEFAULT_CONFIG, PushPlusChannel, aggregate, entry_keys, filter_new_entries,
-    full_listing, new_library_ids, normalize_config, normalize_items,
-    decide_action, parse_push_time, pick_backdrop, render_digest,
-    send_with_retry,
+    DEFAULT_CONFIG, aggregate, entry_keys, filter_new_entries,
+    full_listing, make_channel, new_library_ids, normalize_config,
+    normalize_items, decide_action, parse_push_time, pick_backdrop,
+    preview_channel_info, render_digest, send_digest,
     suggest_library_ids, tmdb_id_of, window_start,
 )
 
@@ -61,6 +62,9 @@ class PreviewData(BaseModel):
     new_count: int = 0
     listing: List[str] = Field(default_factory=list)
     note: str = ""
+    channel: str = "wecom_app"
+    chunk_count: int = 1
+    chunk_bytes: List[int] = Field(default_factory=list)
 
 
 class EmbyReader:
@@ -140,10 +144,10 @@ class EmbyDailyDigest(_PluginBase):
     """入库日报插件主类。"""
 
     plugin_name = "入库日报"
-    plugin_desc = "每天定点汇总 Emby 当日新入库（电影逐部、剧集按季聚合、随机横版头图），经 PushPlus 群组推送到个人微信，多人同一份；台账去重，洗版与多版本不误报，无新增静默。"
+    plugin_desc = "每天定点汇总 Emby 当日新入库（电影逐部、剧集按季聚合、随机横版头图），经独立企业微信应用直连推送（与 MP 通知剥离，可切复用 MP 渠道/群机器人/PushPlus），多人同一份；台账去重，洗版与多版本不误报，无新增静默。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.0.0"
-    plugin_label = "Emby,入库,日报,微信,PushPlus,通知"
+    plugin_version = "1.1.0"
+    plugin_label = "Emby,入库,日报,企业微信,应用,群机器人,PushPlus,通知"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
     plugin_config_prefix = "embydailydigest_"
@@ -168,7 +172,8 @@ class EmbyDailyDigest(_PluginBase):
             f"入库日报：{'已启用' if self._enabled else '未启用'}，"
             f"推送时间 {self._config['push_time']}，"
             f"已选媒体库 {len(self._config['libraries'])} 个，"
-            f"PushPlus token {'已配置' if self._config['pushplus_token'] else '未配置'}")
+            f"渠道 {self._config['channel']}，"
+            f"渠道凭据 {'已配置' if (self._config['wecom_secret'] or self._config['wecom_webhook'] or self._config['pushplus_token']) else '未配置'}")
 
     def get_state(self) -> bool:
         return self._enabled
@@ -267,14 +272,20 @@ class EmbyDailyDigest(_PluginBase):
         agg = aggregate(new_entries)
         backdrop = pick_backdrop(agg["candidates"], self._fetch_backdrop_path)
         rendered = render_digest(agg, now, self._config["fold_limit"],
-                                 backdrop["url"], backdrop["title"])
+                                 backdrop["url"], backdrop["title"],
+                                 channel=self._config["channel"])
+        channel_info = preview_channel_info(self._config["channel"],
+                                            rendered["content"])
         return PreviewData(
             title=rendered["title"], content=rendered["content"],
             backdrop_url=backdrop["url"],
             movie_count=agg["movie_count"], series_count=agg["series_count"],
             episode_count=agg["episode_count"],
             new_count=len(entry_keys(new_entries)),
-            listing=full_listing(agg), note=note)
+            listing=full_listing(agg), note=note,
+            channel=channel_info["channel"],
+            chunk_count=channel_info["chunk_count"],
+            chunk_bytes=channel_info["chunk_bytes"])
 
     # ---------- 主流程 ----------
 
@@ -367,10 +378,11 @@ class EmbyDailyDigest(_PluginBase):
                 preview.note = message
                 return preview
 
-            channel = PushPlusChannel(self._config["pushplus_token"],
-                                      self._config["pushplus_topic"])
-            ok, message, attempts = send_with_retry(
-                channel, preview.title, preview.content)
+            channel = make_channel(self._config,
+                                   mp_post_fn=self._mp_wechat_post)
+            ok, message, attempts = send_digest(
+                channel, preview.title, preview.content,
+                image_url=preview.backdrop_url)
             if not ok:
                 state["last_error"] = f"{message}（已重试 {attempts} 次）"
                 self._record_history(state, {
@@ -424,9 +436,21 @@ class EmbyDailyDigest(_PluginBase):
 
     # ---------- API ----------
 
+    def _mp_wechat_post(self, title: str, text: str,
+                        image: Optional[str] = None,
+                        native_image: bool = False) -> None:
+        """复用 MP 现有企业微信应用通知渠道（备选渠道专用）。"""
+        self.post_message(channel=NotificationChannel.Wechat,
+                          mtype=MessageType.MediaServer,
+                          title=title, text=text, image=image,
+                          native_image=native_image)
+
     def _public_config(self) -> Dict[str, Any]:
+        # secret/webhook/token 只报是否已配置，绝不回显原文
         config = dict(self._config)
         config["has_token"] = bool(config.pop("pushplus_token", ""))
+        config["has_webhook"] = bool(config.pop("wecom_webhook", ""))
+        config["has_secret"] = bool(config.pop("wecom_secret", ""))
         return config
 
     def api_status(self) -> Response[StatusData]:
