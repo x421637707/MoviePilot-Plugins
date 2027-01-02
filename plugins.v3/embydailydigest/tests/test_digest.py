@@ -125,8 +125,11 @@ class AggregateRenderTest(unittest.TestCase):
             self._agg(), datetime(2027, 1, 2, 22, 0),
             backdrop_url="https://image.tmdb.org/t/p/w1280/x.jpg",
             backdrop_title="电影甲")
-        self.assertIn("今日入库 · 1月2日（2 部电影、2 部剧（5 集））",
+        self.assertIn("🎬 今日入库｜1月2日 · 2 部电影 · 2 部剧 5 集",
                       rendered["title"])
+        # 卡片正文不重复标题计数
+        self.assertNotIn("部电影", rendered["card_description"])
+        self.assertNotIn("共 ", rendered["card_description"])
         content = rendered["content"]
         self.assertTrue(content.startswith("![电影甲](https://image.tmdb.org"))
         self.assertIn("- 《电影甲》（2025）", content)
@@ -621,13 +624,14 @@ class CardDescriptionTest(unittest.TestCase):
     def _agg(self, items):
         return digest.aggregate(digest.normalize_items(items, SERIES_TMDB))
 
-    def test_compact_lines_and_summary(self):
+    def test_compact_lines_icons_no_summary(self):
         items = [movie("电影甲", 1, 2025),
                  episode("一年一度笑声大会", "s1", 1, 4, ep_end=6)]
         card = digest.render_card_description(self._agg(items))
-        self.assertIn("共 1 部电影、1 部剧（3 集）", card["description"])
-        self.assertIn("《电影甲》（2025）", card["description"])
-        self.assertIn("《一年一度笑声大会》 S1 E4-6", card["description"])
+        # 正文无汇总行（计数只在标题），直接明细行开始、带类型图标
+        self.assertNotIn("共 ", card["description"])
+        self.assertTrue(card["description"].startswith("🍿 《电影甲》（2025）"))
+        self.assertIn("📺 《一年一度笑声大会》 S1 E4-6", card["description"])
         self.assertEqual(card["included"], 2)
         self.assertEqual(card["omitted"], 0)
         self.assertLessEqual(card["bytes"], 512)
@@ -640,21 +644,23 @@ class CardDescriptionTest(unittest.TestCase):
                          len(card["description"].encode("utf-8")))
         self.assertGreater(card["omitted"], 0)
         self.assertEqual(card["included"] + card["omitted"], 40)
-        self.assertIn(f"…其余 {card['omitted']} 部，完整明细见插件数据页",
+        self.assertIn(f"📌 …其余 {card['omitted']} 部，完整明细见插件数据页",
                       card["description"])
+        # 图标字节计入预算：每装入行都带图标且总字节不超限
+        self.assertEqual(card["description"].count("🍿"), card["included"])
         # 不截断多字节字符：每行完整可解码且无替换符
         self.assertNotIn("\ufffd", card["description"])
 
     def test_scattered_episodes_fallback_count(self):
         items = [episode("散集剧", "s1", 2, ep) for ep in range(1, 60, 3)]
         card = digest.render_card_description(self._agg(items))
-        self.assertIn("《散集剧》 S2 共20集", card["description"])
+        self.assertIn("📺 《散集剧》 S2 共20集", card["description"])
 
     def test_render_digest_carries_card_fields(self):
         agg = self._agg([movie("电影甲", 1, 2025)])
         rendered = digest.render_digest(agg, datetime(2027, 1, 2),
                                         channel="wecom_app")
-        self.assertIn("《电影甲》（2025）", rendered["card_description"])
+        self.assertIn("🍿 《电影甲》（2025）", rendered["card_description"])
         self.assertLessEqual(rendered["card_bytes"], 512)
         self.assertEqual(rendered["card_omitted"], 0)
 

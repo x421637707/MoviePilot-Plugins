@@ -318,9 +318,9 @@ def render_digest(agg: Dict[str, Any], now: datetime, fold_limit: int = 50,
     if agg["movie_count"]:
         counts.append(f"{agg['movie_count']} 部电影")
     if agg["series_count"]:
-        counts.append(f"{agg['series_count']} 部剧（{agg['episode_count']} 集）")
-    count_text = "、".join(counts) or "无新增"
-    title = f"🎬 今日入库 · {now.month}月{now.day}日（{count_text}）"
+        counts.append(f"{agg['series_count']} 部剧 {agg['episode_count']} 集")
+    count_text = " · ".join(counts) or "无新增"
+    title = f"🎬 今日入库｜{now.month}月{now.day}日 · {count_text}"
 
     plain = channel in ("wecom_app", "mp_wechat")
     lines: List[str] = []
@@ -390,45 +390,46 @@ def _compact_episode_detail(group: Dict[str, Any]) -> str:
 def render_card_description(agg: Dict[str, Any],
                             max_bytes: int = CARD_DESCRIPTION_MAX_BYTES
                             ) -> Dict[str, Any]:
-    """单卡片精简版描述：首行汇总 + 每部一行，打包至 ≤512 字节。
+    """单卡片精简版描述：每部一行带类型图标，打包至 ≤512 字节。
 
-    装不下的合并标注「…其余 N 部，完整明细见插件数据页」（预留其字节，
-    必要时回退已装行）；不截断多字节字符。返回描述与装入/省略部数。
+    计数只在卡片标题出现，正文不再重复汇总行，省下的字节装更多明细。
+    装不下的合并标注「📌 …其余 N 部，完整明细见插件数据页」（预留其
+    字节，必要时回退已装行）；图标字节计入预算，不截断多字节字符。
+    返回描述与装入/省略部数。
     """
-    counts = []
-    if agg["movie_count"]:
-        counts.append(f"{agg['movie_count']} 部电影")
-    if agg["series_count"]:
-        counts.append(f"{agg['series_count']} 部剧（{agg['episode_count']} 集）")
-    summary = f"共 {'、'.join(counts) or '无新增'}"
     detail_lines = [
-        f"《{m['title']}》" + (f"（{m['year']}）" if m.get("year") else "")
+        f"🍿 《{m['title']}》" + (f"（{m['year']}）" if m.get("year") else "")
         for m in agg["movies"]]
     for group in agg["series"]:
         detail = _compact_episode_detail(group)
-        detail_lines.append(f"《{group['title']}》"
+        detail_lines.append(f"📺 《{group['title']}》"
                             + (f" {detail}" if detail else ""))
     total = len(detail_lines)
+    if not total:
+        description = "✨ 无新增"
+        return {"description": description, "included": 0, "omitted": 0,
+                "bytes": len(description.encode("utf-8"))}
 
     def _omit_line(omitted: int) -> str:
-        return f"…其余 {omitted} 部，完整明细见插件数据页"
+        return f"📌 …其余 {omitted} 部，完整明细见插件数据页"
 
     def _bytes(lines: Sequence[str]) -> int:
         return len("\n".join(lines).encode("utf-8"))
 
     included = 0
-    lines = [summary]
+    lines: List[str] = []
     for line in detail_lines:
         remaining = total - included - 1
         reserve = (_bytes([_omit_line(remaining)]) + 1) if remaining else 0
-        if _bytes(lines) + 1 + _bytes([line]) + reserve <= max_bytes:
+        added = _bytes([line]) + (1 if lines else 0)
+        if _bytes(lines) + added + reserve <= max_bytes:
             lines.append(line)
             included += 1
         else:
             break
     omitted = total - included
     while omitted and _bytes(lines + [_omit_line(omitted)]) > max_bytes \
-            and len(lines) > 1:
+            and lines:
         lines.pop()
         included -= 1
         omitted = total - included
@@ -436,7 +437,7 @@ def render_card_description(agg: Dict[str, Any],
         lines.append(_omit_line(omitted))
     description = "\n".join(lines)
     if _bytes([description]) > max_bytes:
-        # 汇总行本身超限的极端情况：按字符边界硬截
+        # 单行本身超限的极端情况：按字符边界硬截
         description = description.encode("utf-8")[:max_bytes].decode(
             "utf-8", errors="ignore")
     return {"description": description, "included": included,

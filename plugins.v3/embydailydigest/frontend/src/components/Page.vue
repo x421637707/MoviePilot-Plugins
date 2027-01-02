@@ -197,11 +197,11 @@ async function load() {
 async function preview() {
   if (!props.api || typeof props.api.post !== 'function') {
     previewData.value = {
-      title: '🎬 今日入库 · 1月2日（1 部电影、1 部剧（2 集））',
+      title: '🎬 今日入库｜1月2日 · 1 部电影 · 1 部剧 2 集',
       content: '## 🎬 今日入库 · 1月2日\n共 1 部电影、1 部剧（2 集）\n\n### 🎞 电影\n- 《示例电影》（2026）\n\n### 📺 剧集\n- 《示例剧集》 S01 E03–E04（2集）',
       backdrop_url: '', movie_count: 1, series_count: 1, episode_count: 2,
       channel: 'wecom_app', chunk_count: 1, chunk_bytes: [96],
-      card_description: '共 1 部电影、1 部剧（2 集）\n《示例电影》（2026）\n《示例剧集》 S1 E3-4',
+      card_description: '🍿 《示例电影》（2026）\n📺 《示例剧集》 S1 E3-4',
       card_bytes: 96, card_included: 2, card_omitted: 0,
       listing: ['《示例电影》（2026）', '《示例剧集》 S01 E03–E04（2集）'], note: '本地预览样本',
     }

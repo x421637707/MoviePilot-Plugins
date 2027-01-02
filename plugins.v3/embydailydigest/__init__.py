@@ -150,7 +150,7 @@ class EmbyDailyDigest(_PluginBase):
     plugin_name = "入库日报"
     plugin_desc = "每天定点汇总 Emby 当日新入库（电影逐部、剧集按季聚合、随机横版头图），经独立企业微信应用直连推送（与 MP 通知剥离，可切复用 MP 渠道/群机器人/PushPlus），多人同一份；台账去重，洗版与多版本不误报，无新增静默。"
     plugin_icon = "Emby_A.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.1.2"
     plugin_label = "Emby,入库,日报,企业微信,应用,群机器人,PushPlus,通知"
     plugin_author = "x421637707"
     author_url = "https://github.com/x421637707"
